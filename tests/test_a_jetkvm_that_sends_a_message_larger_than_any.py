@@ -1,7 +1,7 @@
 """A message on a JetKVM's data channel larger than any a JetKVM sends is not read, and ends the connection.
 
-The WebRTC library hands the wall a data channel message of any size, past the 64 KiB the wall says it takes
-(a=max-message-size): the review's probe had one of 32 MiB delivered, and parsed on the event loop, its contents kept as the
+The WebRTC library hands the wall a data channel message of any size, past the size the wall says it takes
+(a=max-message-size, 256 KiB since aiortc 1.17): the review's probe had one of 32 MiB delivered, and parsed on the event loop, its contents kept as the
 video's state. What a JetKVM says there is a few hundred bytes (its answers, and events such as videoInputState), its list of
 machines saved for Wake-on-LAN a few kilobytes: the stand-in says what the real one does (tests/fake_jetkvm.py).
 """

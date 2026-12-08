@@ -3899,7 +3899,7 @@ async function mediaTab(refresh, does) {
 
 const SITE = 'https://qkvm.com';
 const REPO = 'https://github.com/qkvm/qkvm';
-const DOCS = 'https://docs.qkvm.com';
+const DOCS = 'https://qkvm.com/docs/';
 const PYPV = 'https://pypv.com';
 const COPYRIGHT = '© 2026 qKVM, part of ';
 const LICENCE = 'https://www.gnu.org/licenses/agpl-3.0.html';

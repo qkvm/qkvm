@@ -4,42 +4,42 @@
     "cpython": {
       "minimum": "3.13.18",
       "source": "The base image (python:3.13-slim, pinned by digest in the Dockerfile) builds CPython from source; it is no Debian package.",
-      "reason": "The security release of 3.13 that the base image of 0.2.1 carries (python:3.13-slim as Docker Hub served it on 2026-11-01, PYTHON_VERSION 3.13.18 on amd64 and arm64). 3.13.16, in the image of 0.2.0, lacks its security fixes (for Expat, CVE-2026-77214 and CVE-2026-102633; ssl refusing the compromised eMudhra intermediates; tarfile). When python.org publishes a security release of 3.13, raise this to it and move the Dockerfile's base image to a digest that has it."
+      "reason": "The security release of 3.13 that the base image carries since 0.2.1 (python:3.13-slim as Docker Hub served it on 2026-11-01, and on 2026-12-08 for 0.4.1: PYTHON_VERSION 3.13.18 on amd64 and arm64). 3.13.16, in the image of 0.2.0, lacks its security fixes (for Expat, CVE-2026-77214 and CVE-2026-102633; ssl refusing the compromised eMudhra intermediates; tarfile). When python.org publishes a security release of 3.13, raise this to it and move the Dockerfile's base image to a digest that has it."
     },
     "ffmpeg": {
-      "minimum": "8.1.1",
-      "source": "PyAV (av 17.1.0) bundles FFmpeg's libraries in its wheel (av.libs).",
-      "reason": "What the image of 0.2.0 ships (read 2026-10-26). FFmpeg decodes what devices send: the video worker's H.264 and JPEG decoders are FFmpeg's own, in a process of their own. No advisory against 8.1.1 was known then; an FFmpeg security release means a PyAV that bundles it, and this raised to it."
+      "minimum": "8.1.3",
+      "source": "PyAV bundles FFmpeg's libraries in its wheel (av.libs): av 19.0.2 (FFmpeg 9.0.2) on Python 3.12 on and in the image, av 18.1.1 (FFmpeg 8.1.3) on Python 3.11, for which there is no av 19.",
+      "reason": "Raised for 0.4.1 to the oldest its wheels bundle (read 2026-12-08): 8.1.3, Python 3.11's; the image and Python 3.12 on have 9.0.2, by the lock. FFmpeg 8.1.1, in the images of 0.2.0 to 0.4.0, has known holes (CVE-2026-8461 and CVE-2026-30999, fixed in 8.1.2); six more fixed in 9.0 may still be in 8.1.3, none in the two decoders qKVM opens (CHANGELOG, Known). FFmpeg decodes what devices send: the video worker's H.264 and JPEG decoders are FFmpeg's own, in a process of their own. When Python 3.11 is no longer supported, raise this to 9.0.2; an FFmpeg security release means a PyAV that bundles it, and this raised to it."
     },
     "libvpx": {
-      "minimum": "1.16.0",
-      "source": "PyAV (av 17.1.0) bundles libvpx in its wheel (av.libs).",
-      "reason": "What the image of 0.2.0 ships (read 2026-10-26). aiortc decodes VP8 with it; qKVM asks a JetKVM for H.264 only, so no device's video reaches it today. Gated all the same, so that an older one cannot come back unseen."
+      "minimum": "1.17.0",
+      "source": "PyAV (av 19.0.2) bundles libvpx in its wheel (av.libs).",
+      "reason": "Raised for 0.4.1 to what its wheels bundle (read 2026-12-08). aiortc decodes VP8 with it; qKVM asks a JetKVM for H.264 only, so no device's video reaches it today. Gated all the same, so that an older one cannot come back unseen."
     },
     "libopus": {
       "minimum": "1.6.1",
-      "source": "PyAV (av 17.1.0) bundles libopus in its wheel (av.libs).",
-      "reason": "What the image of 0.2.0 ships (read 2026-10-26). aiortc decodes Opus audio with it; qKVM takes no audio from a device today. Gated all the same, so that an older one cannot come back unseen."
+      "source": "PyAV (av 19.0.2) bundles libopus in its wheel (av.libs).",
+      "reason": "What the images of 0.2.0 to 0.4.1 ship (read 2026-10-26 and 2026-12-08). aiortc decodes Opus audio with it; qKVM takes no audio from a device today. Gated all the same, so that an older one cannot come back unseen."
     },
     "libdav1d": {
-      "minimum": "1.5.3",
-      "source": "PyAV (av 17.1.0) bundles dav1d, FFmpeg's AV1 decoder, in its wheel (av.libs).",
-      "reason": "What the image of 0.2.0 ships (read 2026-10-26). qKVM decodes no AV1 today. Gated all the same, so that an older one cannot come back unseen."
+      "minimum": "1.5.4",
+      "source": "PyAV (av 19.0.2) bundles dav1d, FFmpeg's AV1 decoder, in its wheel (av.libs).",
+      "reason": "Raised for 0.4.1 to what its wheels bundle (read 2026-12-08). qKVM decodes no AV1 today. Gated all the same, so that an older one cannot come back unseen."
     },
     "cryptography-openssl": {
-      "minimum": "4.0.3",
-      "source": "cryptography (50.0.2) links its own OpenSSL into its wheel; it is not Debian's libssl, which the scan sees.",
-      "reason": "What the image of 0.2.0 ships (read 2026-10-26). It makes the wall's certificates, seals the vault and checks the signatures of updates. No advisory against 4.0.3 was known then."
+      "minimum": "4.1.1",
+      "source": "cryptography (51.0.1) links its own OpenSSL into its wheel; it is not Debian's libssl, which the scan sees.",
+      "reason": "Raised for 0.4.1 to what its wheels bundle (read 2026-12-08). OpenSSL 4.0.3, in the images of 0.2.0 to 0.4.0, has 16 holes fixed by 4.0.4 and 4.1.1 (CVE-2026-123780 among them: a DTLS server keeps every ClientHello it is sent; qKVM is one to a JetKVM). It makes the wall's certificates, seals the vault and checks the signatures of updates. No advisory against 4.1.1 was known then."
     },
     "pylibsrtp-libsrtp": {
-      "minimum": "2.7.0",
-      "source": "pylibsrtp (1.0.0) links libsrtp into its extension.",
-      "reason": "What the image of 0.2.0 ships (read 2026-10-26). It decrypts a JetKVM's media (SRTP). No advisory against 2.7.0 was known then."
+      "minimum": "2.8.2",
+      "source": "pylibsrtp (1.1.0) links libsrtp into its extension.",
+      "reason": "Raised for 0.4.1 to what its wheels bundle (read 2026-12-08). It decrypts a JetKVM's media (SRTP). No advisory against 2.8.2 was known then."
     },
     "pylibsrtp-openssl": {
-      "minimum": "3.5.4",
-      "source": "pylibsrtp (1.0.0) links an OpenSSL of its own into its extension, beside libsrtp; it is neither Debian's libssl nor cryptography's.",
-      "reason": "What the image of 0.2.0 ships (read 2026-10-26), used for libsrtp's ciphers (AES counter mode and GCM, HMAC-SHA1). OpenSSL releases after 3.5.4 fix advisories in other parts of the library (CMS, PKCS#12, QUIC and TLS among them); none in the ciphers libsrtp calls was known then, and no pylibsrtp with a newer OpenSSL was in the image. When one is, raise this to it."
+      "minimum": "3.5.9",
+      "source": "pylibsrtp (1.1.0) links an OpenSSL of its own into its extension, beside libsrtp; it is neither Debian's libssl nor cryptography's.",
+      "reason": "Raised for 0.4.1 to what its wheels bundle (read 2026-12-08). Used for libsrtp's ciphers (AES counter mode and GCM, HMAC-SHA1). 3.5.10 fixes 13 low advisories in other parts of the library (QUIC, CMS, DANE, AES-SIV and X.509 among them); none in the ciphers libsrtp calls is known, and no pylibsrtp with a newer OpenSSL exists yet (1.1.0 is the newest). When one does, raise this to it."
     }
   }
 }

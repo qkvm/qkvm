@@ -550,8 +550,10 @@ def test_d2_when_the_wall_vanishes_the_jetkvm_lets_go_of_a_held_key_within_a_ten
         held = await wall.input_ready()
         assert isinstance(held, jetkvm._Session)
         wall.say("keyboardReport", {"modifier": 0x02, "keys": [0x04]}, on=held)
-        await asyncio.sleep(0.5)
-        assert jet.state.down == [0x04]
+        # (Down, and the wall gone at once: that its keep-alives hold a key is test_b1's. Held here for half a second
+        # first, a busy runner's one late keep-alive let it go before the wall went: Windows, Python 3.11, 0.4.1.)
+        await settled(lambda: jet.state.down == [0x04])
+        assert jet.state.down == [0x04] and jet.state.auto_released == []
         held.held.clear()  # (the wall is gone: nothing more of it goes, no keep-alive)
         if held.keeping is not None:
             held.keeping.cancel()

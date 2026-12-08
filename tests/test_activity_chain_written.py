@@ -400,9 +400,17 @@ def test_a_wall_that_writes_all_the_time_is_sealed_every_so_often_too(tmp_path: 
     monkeypatch.setattr(store, "SEAL_EVERY", 0.3)
     kept = Kept()
     log = AuditLog(tmp_path / "audit.log", key=KEY, held=lambda: kept.at)
-    log.on_sealed = kept.keep
-    until = time.monotonic() + 1.5
-    while time.monotonic() < until:
+    sealed: list[str] = []
+
+    def keep(why: str, number: int, head: bytes) -> None:
+        sealed.append(why)
+        kept.keep(why, number, head)
+
+    log.on_sealed = keep
+    # Writing all the while, until three seals came (some five in 1.5 s; a Windows computer running eight test files at once
+    # gave two in 1.5 s): a writer sealed only where it waits for a line gives none however long.
+    until = time.monotonic() + 15
+    while time.monotonic() < until and sealed.count("hourly") < 3:
         log.write("alert", "", device="rack1-node02", state="online")
         time.sleep(0.02)
     log.flush(30)

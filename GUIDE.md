@@ -33,8 +33,6 @@ folder `.qkvm` in your home folder (on Windows `%USERPROFILE%\.qkvm`), whatever 
 start it from; `--data-dir` puts them elsewhere. This is "the data folder" below, and qKVM
 says where it is every time it starts. Its independent server storage key is kept outside
 that directory, by default in `<data-directory>.keys/vault.key`. Back up that key separately.
-For an existing installation, follow [vault migration](SECURITY.md#migrating-an-existing-data-folder)
-before upgrading; the protected format cannot be read by older versions.
 
 Where the system's Python refuses `pip install` outside an environment of its own (Debian,
 Ubuntu and others do), `pipx install qkvm` does the same and makes that environment for you.
@@ -2191,7 +2189,7 @@ Who signed in, changed what, and did what to which machine: *Settings > Activity
   `audit.log.1` to `audit.log.9`, the oldest last. One entry a line, in JSON: `time` (seconds
   since 1970), `event`, `ip`, `user` (the account, or a token's name with " (token)"), and what
   it concerned: a machine by its name (`device`) and, since 0.2.0, its id (`device_id`). They
-  are written first, by a thread of their own, as they were in 0.1.x; never rewritten; what
+  are written first, by a thread of their own; never rewritten; what
   `--audit-syslog` sends on; what grep and tail read when qKVM is down. When the newest is
   full it becomes `audit.log.1`, each of the others one older, and the oldest goes; a step of
   that which fails (a file held open by another program, on Windows) is taken up again at the
@@ -2241,7 +2239,7 @@ Who signed in, changed what, and did what to which machine: *Settings > Activity
   Where two of the files begin with the same line (a copy made by hand), it steps aside until
   one of them goes, and is made again then. The newest file's last line counts once it has
   ended, for the index and the reading of the files alike (a line written into the file by
-  hand without its end is run into by qKVM's next entry, as in 0.1.x, and is no entry for
+  hand without its end is run into by qKVM's next entry, and is no entry for
   either; one cut off by a power cut is ended at the next start).
 - **In the page** the log is searched (under the names the page shows, or the ones in the
   file), narrowed to sign-ins, actions on machines, changes or alerts, to a machine (what was
@@ -2779,12 +2777,8 @@ A few things are worth knowing:
   answers there again. If it is the server this tile is for now (another board, or its controller
   set back to its factory settings, which may give its service another number), edit the tile and
   type its password; saved without being checked (*Save anyway*, password or not), the tile keeps
-  the server it was added for. A tile from qKVM 0.1 knows its server by the number it kept then
-  and takes its controller's at the first look that finds the server to be this one (the root's
-  number is taken only where the controller's manager, read under that session, names the same,
-  as the service it hosts or as itself; a controller whose manager names neither is known by its
-  computer's number alone);
-  a tile with neither (one kept beside its twin) takes the first it sees, as a certificate is
+  the server it was added for. A tile with no number kept (one kept beside its twin) takes the
+  first it sees, as a certificate is
   remembered on first contact. A board whose computer gives no number (all zeros) is known by its
   controller's alone; one that gives neither is not told apart this way.
 - **A rejected password is left alone.** Controllers lock an account after a few failed
@@ -3842,7 +3836,7 @@ taken as `docker-compose.yml` takes it, and updated with `docker compose -f <the
   about itself (name, model, numbers) is reduced to plain short text or a number before it is
   shown or logged. A device cannot send qKVM on to another address, and qKVM talks to it
   directly whatever proxy the computer is set to use for the web (that one is used for
-  alerts and for update checks). A broken or taken-over KVM can show a wrong picture; it
+  update checks; alerts go through no proxy, as Alerts says). A broken or taken-over KVM can show a wrong picture; it
   cannot fill the memory of the computer qKVM runs on, or of the browser looking at it, or
   put a page of its own in your browser. One part of that is not qKVM's own to promise: a
   JetKVM's video and its control channel come through a WebRTC library (aiortc), and what a
@@ -3931,7 +3925,7 @@ taken as `docker-compose.yml` takes it, and updated with `docker compose -f <the
   `--verify-vault` before starting the restored service. Then test private sign-in/MFA and
   device connectivity in an isolated acceptance environment. Accounts and their passwords
   are preserved. Account recovery codes cannot reconstruct a lost server storage key.
-  See [migration and recovery guidance](SECURITY.md#migrating-an-existing-data-folder).
+  See [the storage key](SECURITY.md#the-storage-key).
 - **How large:** the largest wall run so far had 13 real KVMs for a night, and 44 stand-ins for
   an hour with a picture a second each: about 40 % of one processor core and 130 MB of memory,
   steady. Each tile that is being looked at costs the KVM one picture a second and qKVM
@@ -4045,8 +4039,7 @@ for your password again.
   to you, unless it is started with `--allow-unsigned-updates`, which accepts a release
   checked by its checksum alone.
 - **If the new version won't start,** qKVM goes back to the previous one by itself.
-  `qkvm --roll-back` does the same by hand. (The move from 0.1.x to 0.2.0 is made with pip or a
-  new image instead: see below.)
+  `qkvm --roll-back` does the same by hand.
 - **It brings the libraries it needs** (since 0.3.0's updater). Each release lists, in a file its
   signature covers (`qkvm-<version>-libraries.json`), the exact wheels of every library it was tested
   with, for Python 3.11 to 3.14 on Linux x86-64 and ARM64 (glibc) and on Windows x86-64. A version
@@ -4106,83 +4099,6 @@ for your password again.
   has (a second alert destination, say) it does not see.
 
 There is no promise of a response time; see [Security](SECURITY.md) for how to report a problem.
-
-### From 0.1.x to 0.2.0, and back
-
-0.2.0 keeps the whole settings file encrypted with a **server storage key** that lives outside
-the data folder (see [Security](SECURITY.md#migrating-an-existing-data-folder)). A data folder
-of 0.1.x is converted once, with qKVM stopped, by `--migrate-vault`: 0.2.0 does not start on
-it before that, and says so. No password is asked for and no device is contacted. Accounts
-with their second step and recovery key, tokens and display links, browsers kept signed in,
-the KVMs and servers with their saved passwords and groups, the saved actions, the alert
-settings and the wall's settings are as they were.
-
-**Up, installed with pip** (the data folder is `~/.qkvm`, or what `--data-dir` names):
-
-1. Stop qKVM, and copy the data folder aside as it is, for example to `~/.qkvm-before-0.2.0`.
-   That copy is the way back. Keep it private: it holds the saved passwords as 0.1.x keeps them.
-2. `pip install --upgrade qkvm` (or `pipx upgrade qkvm`). Use this for the move from 0.1.x,
-   not *Settings > Updates*: an update installed from inside cannot take the offline step.
-   Where one was tried and qKVM did not come back, `qkvm --roll-back --data-dir <folder>`
-   returns to the version before.
-3. `qkvm --data-dir ~/.qkvm --vault-key-file ~/.qkvm.keys/vault.key --migrate-vault`, then the
-   same with `--verify-vault`. The key must be outside the data folder; `~/.qkvm.keys/vault.key`
-   is where qKVM looks for it when it is started without `--vault-key-file`. Both commands say
-   where the key is, never what it is. On Windows write the folders in full, as `~` is taken
-   as typed there: in cmd `--data-dir %USERPROFILE%\.qkvm --vault-key-file
-   %USERPROFILE%\.qkvm.keys\vault.key`, in PowerShell `$HOME\.qkvm` and `$HOME\.qkvm.keys\vault.key`.
-4. Back the key file up separately from the data folder and privately: an encrypted password
-   manager entry, or an encrypted offline copy. Without it the settings cannot be opened, and
-   no account password or recovery code can stand in for it.
-5. Start qKVM as before. A service that names another data folder names its key too, with
-   `--vault-key-file` or `QKVM_VAULT_KEY_FILE`.
-
-**Up, in a container.** The key needs a volume of its own, `qkvm-keys` here; a new key is made
-only in a folder that is a mount of its own, and qKVM refuses otherwise. The first command
-copies the data volume aside as it is (any small image with `cp` does, here `alpine`); that
-copy is the way back.
-
-```
-docker stop qkvm
-docker run --rm -v qkvm-data:/from:ro -v qkvm-data-before-0.2.0:/to alpine cp -a /from/. /to/
-docker run --rm -v qkvm-data:/data -v qkvm-keys:/keys qkvm/qkvm:0.2.0 --migrate-vault
-docker run --rm -v qkvm-data:/data -v qkvm-keys:/keys qkvm/qkvm:0.2.0 --verify-vault
-docker rm qkvm
-```
-
-Then run the container again as before, with `-v qkvm-keys:/keys` beside `-v qkvm-data:/data`
-(the command under [Run it](#run-it) has both). Back the key up as in step 4: copy
-`/keys/vault.key` out of the `qkvm-keys` volume straight into the encrypted backup, and keep no
-plain copy of it on the host.
-
-**With Compose** the volumes carry the project's name, which is that of the folder the compose
-file is in: `docker volume ls` shows them, `qkvm_qkvm-data` for a folder named `qkvm`. Take the
-`docker-compose.yml` of 0.2.0 (it adds the `qkvm-keys` volume to the same project), then
-`docker compose stop`, copy the data volume aside under its own name, for example
-`docker run --rm -v qkvm_qkvm-data:/from:ro -v qkvm-data-before-0.2.0:/to alpine cp -a /from/. /to/`,
-then `docker compose pull`, `docker compose run --rm qkvm --migrate-vault`, the same with
-`--verify-vault`, and `docker compose up -d`.
-
-At the first start the history (`history.sqlite`) begins. The activity log's index
-(`audit.sqlite`) is made from the text files 0.1.x wrote, and the log of qKVM says so, with how
-many entries: whatever those files still hold is searched from the first day. (What was written
-before 0.2.0 names a machine and gives no id: it is found by the name the machine has now.)
-
-**Back to 0.1.1** means the copy made before the conversion. 0.1.1 cannot read the converted
-folder and must not be started on it: it refuses it, and its advice to move the files aside
-would leave a new, empty wall that whoever reaches it first can claim. Instead:
-
-- **With pip:** `pip install qkvm==0.1.1` (and, where 0.2.0 came by *Install*, also `qkvm
-  --roll-back`), then start qKVM on the copy: `qkvm --data-dir ~/.qkvm-before-0.2.0` (on Windows
-  `%USERPROFILE%\.qkvm-before-0.2.0` in cmd, `$HOME\.qkvm-before-0.2.0` in PowerShell: 0.1.1 takes `~` as
-  typed, and would start a new, empty wall in a folder called `~`).
-- **In a container:** run `qkvm/qkvm:0.1.1` with `-v qkvm-data-before-0.2.0:/data` instead of
-  `qkvm-data`. With Compose, put the `docker-compose.yml` of 0.1.1 back and give it the copy:
-  under `volumes:`, `qkvm-data: {external: true, name: qkvm-data-before-0.2.0}`.
-
-What changed after the conversion (accounts, devices, settings, the activity of those days) is
-not in that copy. Keep the converted folder and its key private until you no longer need them:
-together they still open everything.
 
 ### Publishing releases
 
@@ -4438,7 +4354,6 @@ qkvm --trusted-proxy 172.18.0.0/16   # a reverse proxy in front of qKVM (see How
 qkvm --unlock-file /etc/qkvm/unlock.key   # keep the key that carries it on after a restart here, not in the data folder
 qkvm --locked-start                  # require sign-in after restart; the separate server storage key is still required
 qkvm --vault-key-file /secure/qkvm.key # separate server storage key; back it up separately
-qkvm --migrate-vault --vault-key-file /secure/qkvm.key # offline legacy migration
 qkvm --verify-vault --vault-key-file /secure/qkvm.key  # offline paired data/key verification
 qkvm --sso-header Remote-User        # sign in whoever the named proxy has signed in (see Accounts)
 qkvm --audit-syslog collector.example   # send the activity log on to a syslog collector as it is written
@@ -4468,12 +4383,19 @@ the maker's own emulator or capture* (a program or a recording the maker publish
 its controller answers, run on a developer's PC and on every push); *built from the standard*
 or from published source, and tried on a stand-in laid out like it.
 
+Beside these records, the maintainers have tested on their own devices, in the Web App and in
+the Desktop App: the GL.iNet Comet and Comet X, a Fingerbot paired with a Comet, PiKVM, the
+JetKVM with its ATX extension, and servers with AMI MegaRAC controllers of ASRock Rack and
+Gigabyte. Where a record below says something was not tried, it speaks of the run it records.
+Supported hardware in the documentation (https://qkvm.com/docs/web/limits) says what each app is
+tested with.
+
 | Device | State |
 |---|---|
-| GL.iNet Comet (GL-RM1, GL-RM10), GLKVM firmware | Used daily on real devices: picture, status, actions. ATX board, heard on the KVM's line for events, and keyboard and mouse in the live view: tried on a real device (see below). A Fingerbot paired with it: tried on a real Comet with a Fingerbot on a desk, pressing nothing (see below) |
+| GL.iNet Comet (GL-RM1, GL-RM10), GLKVM firmware | Used daily on real devices: picture, status, actions. ATX board, heard on the KVM's line for events, and keyboard and mouse in the live view: tried on a real device (see below). A Fingerbot paired with it: tried on a real Comet with a Fingerbot on a desk, pressing nothing (see below), and tested since by the maintainers on their own devices |
 | GL.iNet Comet X (four ports) | Real device: picture, status, port switching |
-| JetKVM | Real device: picture, status, sharing with its own page, restart, keys, typed text, saved actions, keep-awake, the live view with keyboard and mouse, over its `hidrpc` channel and over JSON-RPC; a key and a mouse button held as its own page takes the viewer and as a connection ends; the ATX extension's short press and its lights (see below); virtual media (see below); its long press and reset, Wake-on-LAN, a password, HTTPS, a firmware without `hidrpc` and typed text in a layout other than US only against a stand-in |
-| Stock PiKVM, and other KVMs with PiKVM's `kvmd` interface | kvmd's own test environment, kvmd 4.226 with ustreamer 6.67 (a video loopback and the GPIO mockup in place of a Pi's capture and pins): sign-in, the tile, its picture, the status, keys, typed text, keep-awake, the power and reset buttons and the power light, the network search, the live line with its pictures and with kvmd-media's H.264, keyboard and mouse over it, the history: see below. A real PiKVM V4: the tile, its picture, the status, the network search, the live line with its H.264, keys, typed text and the pointer, keep-awake, and virtual media; its power and reset buttons were not pressed, and its power light could not be read on the test machine's board (see below) |
+| JetKVM | Real device: picture, status, sharing with its own page, restart, keys, typed text, saved actions, keep-awake, the live view with keyboard and mouse, over its `hidrpc` channel and over JSON-RPC; a key and a mouse button held as its own page takes the viewer and as a connection ends; the ATX extension's short press and its lights (see below); virtual media (see below). Tested by the maintainers on their own JetKVM: the ATX extension's long press and reset, Wake-on-LAN, a password, HTTPS. A firmware without `hidrpc` and typed text in a layout other than US only against a stand-in |
+| Stock PiKVM, and other KVMs with PiKVM's `kvmd` interface | kvmd's own test environment, kvmd 4.226 with ustreamer 6.67 (a video loopback and the GPIO mockup in place of a Pi's capture and pins): sign-in, the tile, its picture, the status, keys, typed text, keep-awake, the power and reset buttons and the power light, the network search, the live line with its pictures and with kvmd-media's H.264, keyboard and mouse over it, the history: see below. A real PiKVM V4: the tile, its picture, the status, the network search, the live line with its H.264, keys, typed text and the pointer, keep-awake, and virtual media; in that run its power and reset buttons were not pressed (the maintainers have pressed them since, and started a computer from an image, on their own PiKVM), and its power light could not be read on the test machine's board (see below) |
 | Servers through Redfish, AMI MegaRAC controllers | Real boards of two makers: see below |
 | Servers through Redfish, Dell iDRAC9 | Dell's own capture of an iDRAC9 (firmware 7.20.10.05, from `dell/iDRAC-Redfish-Scripting`), served by DMTF's Redfish-Mockup-Server 1.3.0: sign-in and out, status, temperatures and fans, the locator light, the power actions it offers; no real iDRAC yet |
 | Servers through Redfish, HPE iLO 5 | HPE's own `ilo-redfish-emulator` v1.1.0 (an iLO 5 on a DL360 Gen10 Plus): the same, and the power actions carried out; no real iLO yet |
@@ -4551,7 +4473,8 @@ or from published source, and tried on a stand-in laid out like it.
   after the press and its screen came some seconds later, and the history has the press and the
   power coming on; a short press on the PC running, at its sign-in screen, changed nothing there,
   and one from the JetKVM's own page changed nothing either. The long
-  press and reset were not pressed. The screen came back on the connection the wall held in five
+  press and reset were not pressed in that run; the maintainers have pressed both since, on their
+  own JetKVM, in the Web App and in the Desktop App. The screen came back on the connection the wall held in five
   sleeps and wakes of it in a row, the picture 0.7 to 1.6 s after the key that woke it; once,
   before the rule the JetKVM chapter gives for it, the wall took such a moment for a JetKVM that
   had stopped, and a connection made while the PC was asleep sent no picture after it woke. The
@@ -4611,10 +4534,12 @@ or from published source, and tried on a stand-in laid out like it.
   tile, its picture and status, the network search, the live line with its H.264, keys, typed
   text and the pointer over the live line, keep-awake switched on and off, and virtual media (an
   image uploaded, its SHA-256 the same as the file's, mounted as a CD-ROM drive, unmounted and
-  deleted), each as it should be. Its ATX board's power and reset buttons were not pressed, and
-  its power light could not be read on the test machine's board: it said off while the computer
-  ran, which the tile now says (the power unknown, its wires probably not connected). Not tried:
-  starting the computer from an image, and its WebRTC.
+  deleted), each as it should be. In that run its ATX board's power and reset buttons were not
+  pressed, and its power light could not be read on the test machine's board: it said off while
+  the computer ran, which the tile now says (the power unknown, its wires probably not
+  connected). Not tried in that run: starting the computer from an image, and its WebRTC. The
+  maintainers have since pressed the power and reset buttons and started a computer from an
+  image on their own PiKVM, in the Web App and in the Desktop App.
 - Servers were built from what the controllers of an ASRock Rack and a Gigabyte board (both
   AMI MegaRAC) report about themselves, and tried on real boards of both makers. Signing in
   and out, the status with its temperatures and fans, and reading which power actions the
@@ -4753,7 +4678,9 @@ or from published source, and tried on a stand-in laid out like it.
   pressing, and what the Comet says when its Fingerbot is out of reach or its battery is empty,
   are not known; nor whether its "Failed to click" can come of a press the Fingerbot made after
   all (it was seen only for a press sent 0.3 s into another), or whether it says by itself that
-  a Fingerbot was paired since (the stand-in in the tests does).
+  a Fingerbot was paired since (the stand-in in the tests does). The maintainers have since
+  tested a Fingerbot paired with a Comet on their own devices, in the Web App and in the Desktop
+  App.
 - *Virtual media of a KVM* was tried on a real JetKVM, through a wall of qKVM on the same
   network: an image uploaded through the Media box (in a fraction of a second; its SHA-256 the
   same as the file's), mounted as a CD-ROM drive and then as a disk, both read-only (the disk in
@@ -4804,8 +4731,7 @@ or from published source, and tried on a stand-in laid out like it.
   takes as nothing to do, and the override waits for its next boot (the stand-in takes *On* to a
   server that is on as nothing to do, as a real controller is expected to).
 - *The server it was added for* (see [Servers](#servers)) was tried on that same real board for
-  the case that matters there, that the right server is never refused: a tile kept by qKVM 0.1
-  took its server's number from what it kept, took its controller's at the first look, and was
+  the case that matters there, that the right server is never refused: a tile was
   looked at, signed in to again, asked as before a button and as an edit without the password
   asks, also after a restart of the wall, and refused nothing. That board's service root says
   its controller's own number (the same as its manager's), not the computer's; OpenBMC's web
@@ -4813,9 +4739,7 @@ or from published source, and tried on a stand-in laid out like it.
   change (then edit the tile and type its password). Another server at the address was tried
   against a stand-in only. Reading the service root before a sign-in adds its time (some
   seconds to a quarter of a minute on that board) to each sign-in, which is once and then when
-  the controller's session has run out. The first sign-in after an upgrade from 0.1, where
-  only the computer's number is known, is not checked before the password goes (the computer
-  is, before anything is sent to it). The password of every sign-in goes on a connection of
+  the controller's session has run out. The password of every sign-in goes on a connection of
   qKVM's own, on which the controller's open service root is read and its number compared
   first; so does the console's own sign-in, a moment after the computer was asked, and with
   it the console's pass, the console itself (AMI's on that same connection, OpenBMC's on one

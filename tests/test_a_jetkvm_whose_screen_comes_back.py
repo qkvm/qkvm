@@ -26,6 +26,7 @@ import asyncio
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -173,11 +174,21 @@ class LateLooks:
 def test_the_last_picture_before_the_screen_went_is_not_taken_for_it_when_the_screen_comes_back_to_a_busy_wall(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The WebRTC library lets a picture go only once the first packet of the next has come: the last one before a JetKVM's
-    # screen went dark is let go of when the first one of the screen that came back arrives. A wall that looks at its
-    # pictures as they come takes it with the look it began before the screen came back, and lets it go (see _watch). A
-    # busy wall, whose look comes late, began the look after: stamped as it was let go of, the picture from before was
-    # taken for the screen until the next was let go of (how the stand-in's test below failed on GitHub's slow runner).
+    # The WebRTC library lets a picture that no marker bit ends go only once the first packet of the next has come: the last
+    # one before a JetKVM's screen went dark is let go of when the first one of the screen that came back arrives. A wall
+    # that looks at its pictures as they come takes it with the look it began before the screen came back, and lets it go
+    # (see _watch). A busy wall, whose look comes late, began the look after: stamped as it was let go of, the picture from
+    # before was taken for the screen until the next was let go of (how the stand-in's test below failed on GitHub's slow
+    # runner, with aiortc 1.15.0, which waited so for every picture).
+    from aiortc.rtp import RtpPacket
+
+    serialize = RtpPacket.serialize
+
+    def unmarked(packet: Any, *args: Any, **kwargs: Any) -> bytes:
+        packet.marker = 0  # (the stand-in as a sender that ends no picture with one: a receiver may not count on it, RFC 6184)
+        return serialize(packet, *args, **kwargs)
+
+    monkeypatch.setattr(RtpPacket, "serialize", unmarked)  # (only the stand-in sends RTP: the wall's video is receive only)
     late = LateLooks()
     on_track = jetkvm.JetKvmDevice._on_track
     monkeypatch.setattr(jetkvm.JetKvmDevice, "_on_track", lambda self, session, track: on_track(self, session, late.track(track)))
@@ -392,35 +403,74 @@ def test_frames_queued_before_the_signal_returns_are_not_new_pictures() -> None:
     asyncio.run(run())
 
 
-def test_a_frame_let_go_of_when_the_next_one_comes_is_stamped_with_when_its_own_packets_came() -> None:
-    # The WebRTC library lets a picture go to the decoder only once the first packet of the next one has come. Stamped as it
-    # was let go of, the last picture before a screen went dark bore the moment the first picture of the screen that came
-    # back arrived, and was taken for that screen until the next one was let go of: a real JetKVM sends nothing while its
-    # screen is dark, so at every return of its screen (seen with the stand-in, 0.4.0: the last picture from before was let
-    # go of 2.03 s after the screen came back, when its first picture came).
-    from aiortc import rtcrtpreceiver
+def _rtp(sequence: int, timestamp: int, marker: int = 0) -> Any:
+    """A packet of a picture, as the receiver hands it to the jitter buffer (its payload taken apart already)."""
     from aiortc.rtp import RtpPacket
 
-    from qkvm.video import BoundedDecoderQueue, install_aiortc_boundary
+    made = RtpPacket(payload_type=96, marker=marker, sequence_number=sequence, timestamp=timestamp)
+    made._data = b"\x00\x00\x00\x01\x41\x9a"  # type: ignore[attr-defined]  (a piece of a picture)
+    return made
+
+
+def _the_walls_jitter_buffer() -> Any:
+    from aiortc import rtcrtpreceiver
+
+    from qkvm.video import install_aiortc_boundary
 
     install_aiortc_boundary()  # (as the wall does before it connects to a JetKVM: the receiver's jitter buffer is the wall's)
-    buffer = rtcrtpreceiver.JitterBuffer(capacity=128, is_video=True)
+    return rtcrtpreceiver.JitterBuffer(capacity=512, is_video=True)  # (as the receiver of aiortc 1.17.2 makes it)
+
+
+def test_a_frame_let_go_of_when_the_next_one_comes_is_stamped_with_when_its_own_packets_came() -> None:
+    # The WebRTC library lets a picture that no marker bit ends go to the decoder only once the first packet of the next one
+    # has come. Stamped as it was let go of, the last picture before a screen went dark bore the moment the first picture of
+    # the screen that came back arrived, and was taken for that screen until the next one was let go of: a JetKVM sends
+    # nothing while its screen is dark (seen with the stand-in, 0.4.0: the last picture from before was let go of 2.03 s
+    # after the screen came back, when its first picture came).
+    from qkvm.video import BoundedDecoderQueue
+
+    buffer = _the_walls_jitter_buffer()
     decoding = BoundedDecoderQueue()
-
-    def packet(sequence: int, timestamp: int) -> RtpPacket:
-        made = RtpPacket(payload_type=96, sequence_number=sequence, timestamp=timestamp)
-        made._data = b"\x00\x00\x00\x01\x41\x9a"  # type: ignore[attr-defined]  (as the receiver leaves it: a piece of a picture)
-        return made
-
     for sequence in (1, 2):
-        assert buffer.add(packet(sequence, 9000))[1] is None  # the last picture before the screen went, in two packets: held
+        assert buffer.add(_rtp(sequence, 9000))[1] == []  # the last picture before the screen went, in two packets: held
     whole = time.monotonic()
     time.sleep(0.05)  # (the screen is dark: longer than a tick of the clock, so that a stamp made at the end is later)
-    _, last = buffer.add(packet(3, 18000))  # the first packet of the screen that came back lets it go
-    assert last is not None and last.timestamp == 9000
-    decoding.put(("video/H264", last))
+    _, let_go = buffer.add(_rtp(3, 18000))  # the first packet of the screen that came back lets it go
+    assert [frame.timestamp for frame in let_go] == [9000]
+    decoding.put(("video/H264", let_go[0]))
     _, _, stamped = decoding.get_nowait()
     assert stamped <= whole, (stamped - whole)
+
+
+def test_a_frame_held_for_a_lost_packet_is_stamped_with_when_its_first_packet_came() -> None:
+    # aiortc 1.17 lets a picture go as its last packet (the marker bit) comes, and holds one that lacks a packet until the
+    # packet comes again or a second of RTP time has gone by. Let go of late, it bears when its own first packet came, not
+    # when the packet that made it whole did.
+    buffer = _the_walls_jitter_buffer()
+    assert buffer.add(_rtp(1, 9000))[1] == []  # its first packet; the second is lost on the way
+    first = time.monotonic()
+    time.sleep(0.05)
+    assert buffer.add(_rtp(3, 9000, marker=1))[1] == []  # its last: held, the second is missing
+    _, let_go = buffer.add(_rtp(2, 9000), retransmitted=True)  # the lost one, sent again, makes it whole
+    assert [frame.timestamp for frame in let_go] == [9000]
+    assert let_go[0].came_at <= first, (let_go[0].came_at - first)
+    assert buffer.came == {}  # (nothing kept of a picture once it has gone)
+
+
+def test_a_frame_whose_packets_all_came_goes_at_its_marker_with_its_own_stamp() -> None:
+    buffer = _the_walls_jitter_buffer()
+    before = time.monotonic()
+    assert buffer.add(_rtp(10, 9000))[1] == []
+    _, let_go = buffer.add(_rtp(11, 9000, marker=1))  # its last packet lets it go: nothing of the next one is waited for
+    assert [frame.timestamp for frame in let_go] == [9000]
+    assert before <= let_go[0].came_at <= time.monotonic()
+
+
+def test_a_packet_too_late_for_its_picture_leaves_no_stamp_behind() -> None:
+    buffer = _the_walls_jitter_buffer()
+    assert buffer.add(_rtp(20, 9000, marker=1))[1] != []  # a whole picture, gone
+    assert buffer.add(_rtp(19, 4500))[1] == []  # a packet of a picture before it, too late: not kept
+    assert buffer.came == {}
 
 
 # --- the fourth review's lows and notes of R2 (register row 17) ------------------------------------------------------

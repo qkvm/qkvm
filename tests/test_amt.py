@@ -746,11 +746,12 @@ def sixtieth(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(amt, "RETRY_LOOK", amt.RETRY_LOOK / S)
 
 
-# The waits for an answer, and the answers that come late, a twentieth of what they are, not a sixtieth, as in
-# test_a_sign_in_that_gets_no_answer.py: the engine's answer "at once" has to come within them, and a sixtieth of the
-# eight seconds a look is given (0.13 s) was shorter than a busy computer took for one: the tile said "offline" of an
-# engine that answers everything but its sign-in (once, in a whole run beside other tracks).
-A = 20.0
+# The waits for an answer, and the answers that come late, a tenth of what they are, not a sixtieth: the engine's answer
+# "at once" has to come within them, and a sixtieth of the eight seconds a look is given (0.13 s) was shorter than a busy
+# computer took for one: the tile said "offline" of an engine that answers everything but its sign-in (once, in a whole
+# run beside other tracks). A twentieth (0.4 s), as in test_a_sign_in_that_gets_no_answer.py, was too short once on
+# GitHub's ARM runner with Python 3.12, at the release of 0.4.0, in "never anything in time".
+A = 10.0
 CHALLENGE =(401, {"WWW-Authenticate": 'Digest realm="Digest:0123456789ABCDEF", nonce="6c2a6f1b", qop="auth"', "Server": "Intel(R) Active Management Technology 99.2.10"}, b"")
 WATCHED = 375 / S
 LATE, NEVER = 12 / A, 60 / A  # (later than anything else is waited for, sooner than a sign-in is; and never: see A)

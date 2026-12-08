@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
+import sys
 import tomllib
 from pathlib import Path
 
 import pytest
+from packaging.requirements import Requirement
 
 PROJECT = tomllib.loads((Path(__file__).parent.parent / "pyproject.toml").read_text(encoding="utf-8"))["project"]
 
@@ -23,6 +25,7 @@ NEEDED = {
     "cryptography": "the vault, the signature on updates, qKVM's own certificate",
     "aiortc": "a JetKVM sends its picture as WebRTC video and nothing else; by far the largest of these, loaded only for a JetKVM",
     "av": "direct JPEG decoding and JetKVM video; enforce the audited native-library baseline",
+    "pylibsrtp": "used by aiortc to decrypt a JetKVM's media; named for a minimum version whose OpenSSL has fewer known holes",
     "anyio": "used by the above; named for a minimum version without a known hole",
     "idna": "used by the above; named for a minimum version without a known hole",
     "dnspython": "used by aiortc's ICE (a JetKVM's .local candidates); named for a minimum version without a known hole",
@@ -36,20 +39,37 @@ NEEDED = {
 # asked for on installing, and looked for at every start, is at least that (the dependency audit of 2026-11-01).
 PAST_KNOWN_HOLES = {
     "websockets": ((17, 4, 0), "GHSA-6m5v-9gmr-5665: endless empty continuation frames, and the client side every device connection uses was not capped"),
-    "cryptography": ((50, 0, 2), "50.0.0 and 50.0.1 bundle OpenSSL 4.0.1 and 4.0.2 (CVE-2026-84782 in DTLS, and four more); 50.0.2 bundles 4.0.3"),
+    "cryptography": ((51, 0, 1), "50.0.2 and older bundle OpenSSL 4.0.3 or older (CVE-2026-123780: a DTLS server keeps every ClientHello, and 15 more); 51.0.1 bundles 4.1.1"),
+    "av": (
+        (19, 0, 2) if sys.version_info >= (3, 12) else (18, 1, 1),
+        "17.1.0 bundles FFmpeg 8.1.1 (CVE-2026-8461, CVE-2026-30999 and six more fixed by 9.0); 19.0.2 bundles 9.0.2 (Python 3.12 on; "
+        "on 3.11, 18.1.1 bundles 8.1.3, past the two fixed in 8.1.x)",
+    ),
+    "pylibsrtp": ((1, 1, 0), "1.0.0 links OpenSSL 3.5.4, with every hole fixed since (none known in the ciphers libsrtp calls); 1.1.0 links 3.5.9"),
     "dnspython": ((2, 9, 0), "CVE-2026-114605: excessive CPU in dns.name.from_wire_parser(), reached through aioice's mDNS lookup of a JetKVM's .local candidates"),
 }
 
 
 def names(requirements: list[str]) -> list[str]:
-    return sorted(re.split(r"[\s<>=!~\[;]", requirement, maxsplit=1)[0].lower() for requirement in requirements)
+    return sorted({Requirement(requirement).name.lower() for requirement in requirements})
+
+
+def here() -> list[Requirement]:
+    """The requirements pip takes on this Python (one whose marker does not hold here is passed over, as pip passes it)."""
+    return [found for found in map(Requirement, PROJECT["dependencies"]) if found.marker is None or found.marker.evaluate()]
+
+
+def lowest(requirement: Requirement) -> str:
+    """The version a requirement asks for at the least (>= or ==, the one each of ours has)."""
+    (specifier,) = [each for each in requirement.specifier if each.operator in (">=", "==")]
+    return specifier.version
 
 
 def floors() -> dict[str, tuple[int, ...]]:
-    """The lowest version of each package asked for on installing, as three numbers."""
+    """The lowest version of each package asked for on installing, on this Python, as three numbers."""
     found = {}
-    for requirement in PROJECT["dependencies"]:
-        name, _, version = re.split(r"(>=|==)", requirement.split("#")[0].strip(), maxsplit=1)
+    for requirement in here():
+        name, version = requirement.name, lowest(requirement)
         numbers = tuple(int(part) for part in version.split("."))
         found[name.strip().lower()] = numbers + (0,) * (3 - len(numbers))
     return found
@@ -57,6 +77,11 @@ def floors() -> dict[str, tuple[int, ...]]:
 
 def test_the_packages_asked_for_are_the_few_that_are_needed() -> None:
     assert names(PROJECT["dependencies"]) == sorted(NEEDED)
+    # (One package asked for twice, by marker, asks for it on every Python, once: av by the Python's version.)
+    for name in NEEDED:
+        markers = [str(found.marker) for found in map(Requirement, PROJECT["dependencies"]) if found.name.lower() == name]
+        assert len(markers) == 1 or len(markers) == len(set(markers)) == 2, (name, markers)
+    assert len([found for found in here() if found.name.lower() == "av"]) == 1
     # Nothing is left for "extras": whoever installs qKVM can add every device it knows. A JetKVM that
     # answered "install another package first" was the first thing its owner met.
     assert "optional-dependencies" not in PROJECT
@@ -65,9 +90,20 @@ def test_the_packages_asked_for_are_the_few_that_are_needed() -> None:
 def test_each_package_has_a_lowest_version_it_is_known_to_work_with() -> None:
     for requirement in PROJECT["dependencies"]:
         if requirement.startswith("aiortc"):
-            assert requirement == "aiortc==1.15.0", "review the decoder boundary before changing its receiver"
+            assert requirement.split("#")[0].strip() == "aiortc==1.17.2", "review the decoder boundary before changing its receiver"
         else:
             assert ">=" in requirement, f"{requirement}: say from which version on"
+
+
+def test_the_aiortc_asked_for_is_the_one_the_video_boundary_was_reviewed_against() -> None:
+    # The boundary replaces aiortc's decoder thread and jitter buffer by name (video.install_aiortc_boundary), and refuses
+    # any other aiortc at run time. pip installing another would leave every JetKVM without a picture.
+    from qkvm.video import AIORTC_REVIEWED
+
+    assert f"aiortc=={AIORTC_REVIEWED}" in [requirement.split("#")[0].strip() for requirement in PROJECT["dependencies"]]
+    # (cryptography 51 bundles OpenSSL 4.1, whose DTLS 1.3 handshake aiortc 1.15.0 could not finish: 0.4.0 held it below 51.
+    # No cap is left, nor may one come back without a reason here.)
+    assert not [str(found) for found in map(Requirement, PROJECT["dependencies"]) if any(each.operator in ("<", "<=", "!=", "~=") for each in found.specifier)]
 
 
 def test_the_page_brings_everything_it_needs() -> None:
@@ -84,7 +120,7 @@ def test_the_versions_looked_for_at_start_are_the_ones_asked_for_on_installing()
     # together some other way, or grown old, is told so. Two lists that say the same thing have to.
     from qkvm.cli import SAFE_FROM
 
-    asked = {re.split(r"[\s<>=!~\[;]", requirement, maxsplit=1)[0].lower(): re.split(r">=|==", requirement, maxsplit=1)[1] for requirement in PROJECT["dependencies"]}
+    asked = {requirement.name.lower(): lowest(requirement) for requirement in here()}
     for name, minimum in SAFE_FROM.items():
         numbers = tuple(int(part) for part in asked[name].split("."))
         assert numbers + (0,) * (3 - len(numbers)) == minimum, name
@@ -122,9 +158,10 @@ def test_a_version_of_two_numbers_is_the_same_as_with_a_third_of_nought(monkeypa
         ("websockets", "17.3.post1", True), ("websockets", "17.3+deb12", True), ("websockets", "17.4+local", False),
         ("websockets", "1!17.0", False), ("websockets", "18.0rc1", False), ("websockets", "17.10", False),
         ("websockets", "17.4-custom-build", True),
-        ("cryptography", "50.0.2", False), ("cryptography", "50.0.1", True), ("cryptography", "50.0", True),
-        ("cryptography", "50.0+local3", True), ("cryptography", "50.0.1+cust2", True), ("cryptography", "50.0.2rc1", True),
-        ("cryptography", "50.0.2.dev0", True), ("cryptography", "50.0.1.post9", True), ("cryptography", "50.1", False),
+        ("cryptography", "51.0.1", False), ("cryptography", "51.0.0", True), ("cryptography", "51.0", True),
+        ("cryptography", "51.0+local3", True), ("cryptography", "51.0.0+cust2", True), ("cryptography", "51.0.1rc1", True),
+        ("cryptography", "51.0.1.dev0", True), ("cryptography", "51.0.0.post9", True), ("cryptography", "51.1", False),
+        ("cryptography", "50.0.2", True),
         ("dnspython", "2.9.0", False), ("dnspython", "2.9", False), ("dnspython", "2.9.0.dev0", True),
         ("dnspython", "2.9.0rc1", True), ("dnspython", "2.8.0.post2", True), ("dnspython", "2.8+9", True), ("dnspython", "2.10", False),
     ],

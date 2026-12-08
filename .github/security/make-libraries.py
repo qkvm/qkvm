@@ -4,10 +4,12 @@ gives for it. Run by the release workflow's job `libraries`, with pip and packag
 
     python -I .github/security/make-libraries.py --version X --wheel release/qkvm-X-py3-none-any.whl --work DIR --out libraries
 
-For each target, pip resolves the built wheel's closure as it would install it there (`--dry-run --report`, the target's
-platforms, Python and implementation, wheels only), and the markers of every dependency are judged again by the target's
-own (pip judges them by the Python that runs it, whatever target it is told): what pip left out that the target needs is
-asked of it by name, and what it took that the target does not need is left out. Every wheel of each version that fits
+For each target, pip resolves the closure of the built wheel's own requirements, those the target's markers take (pip
+judges markers by the Python that runs it, whatever target it is told: given the wheel itself on 3.13, it asked a 3.11
+target for the PyAV of 3.12 and later, which has no build for 3.11), as it would install them there (`--dry-run --report`,
+the target's platforms, Python and implementation, wheels only), and the markers of every dependency are judged again by
+the target's own: what pip left out that the target needs is asked of it by name, and what it took that the target does
+not need is left out. Every wheel of each version that fits
 the target is then listed (both
 glibc builds where a project makes two, so that a wall takes what pip would take there), from PyPI's own listing of that
 version, downloaded, held to the SHA-256 PyPI gives (and the one pip chose to the hash in its report), and measured.
@@ -25,6 +27,7 @@ Python's own library, packaging and pip only. Nothing of a wheel is run here.
 from __future__ import annotations
 
 import argparse
+import email.parser
 import hashlib
 import json
 import subprocess
@@ -107,20 +110,42 @@ def needed(items: list[dict[str, Any]], target: str) -> tuple[set[str], list[str
     return needs, sorted(missing)
 
 
+def requires(wheel: Path) -> list[str]:
+    """The wheel's own requirements (the Requires-Dist lines of its METADATA), as it says them."""
+    with zipfile.ZipFile(wheel) as archive:
+        [name] = [member for member in archive.namelist() if member.count("/") == 1 and member.endswith(".dist-info/METADATA")]
+        metadata = email.parser.Parser().parsestr(archive.read(name).decode("utf-8"))
+    return [str(line) for line in metadata.get_all("Requires-Dist") or []]
+
+
+def taken(requirements: list[str], target: str) -> list[str]:
+    """Of the wheel's own requirements, those `target` takes by its own markers, without them: what pip is asked for on
+    its behalf, in place of the wheel, whose markers pip would judge by the Python that runs it."""
+    asked = []
+    for text in requirements:
+        requirement = Requirement(text)
+        marker, requirement.marker = requirement.marker, None
+        if marker is None or any(marker.evaluate({**env, "extra": ""}) for env in environments(target)):
+            asked.append(str(requirement))
+    return asked
+
+
 def resolved(wheel: Path, target: str, work: Path) -> list[dict[str, Any]]:
     """pip's resolution of the wheel's closure for `target`, by the target's markers: (name, version, the file pip chose, its
     hash) of each library."""
     python, system = target.split("-", 1)
     report = work / f"report-{target}.json"
+    root = {"metadata": {"name": "qkvm", "requires_dist": requires(wheel)}}  # (what `needed` walks from)
+    own = taken(root["metadata"]["requires_dist"], target)
     asked: list[str] = []
     for _round in range(MOST_ROUNDS):
         command = [
             sys.executable, "-m", "pip", "install", "--dry-run", "--ignore-installed", "--no-cache-dir", "--quiet", "--disable-pip-version-check",
             "--report", str(report), "--only-binary", ":all:", "--implementation", "cp", "--python-version", f"3.{python[3:]}", "--abi", python,
-            *(option for platform in PLATFORMS[system] for option in ("--platform", platform)), str(wheel), *asked,
+            *(option for platform in PLATFORMS[system] for option in ("--platform", platform)), *own, *asked,
         ]  # fmt: skip
         subprocess.run(command, check=True)
-        items = json.loads(report.read_text(encoding="utf-8"))["install"]
+        items = [root, *json.loads(report.read_text(encoding="utf-8"))["install"]]
         needs, missing = needed(items, target)
         if not missing:
             break

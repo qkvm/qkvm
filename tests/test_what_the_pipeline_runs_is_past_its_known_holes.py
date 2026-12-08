@@ -1,5 +1,5 @@
 """What the release and the tests run of other people's is named exactly, and at a version past every advisory known
-against it when it was last looked at (the dependency audit of 2026-11-01).
+against it when it was last looked at (the dependency audits of 2026-11-01 and 2026-12-08).
 
 An action is named by the commit it is at, with its version in a comment (a tag can be moved to other code, a commit
 cannot), and one action is at one commit in every file. Where a version had a known hole, the version past it and the
@@ -26,9 +26,10 @@ ACTIONS = {
         "GHSA-5xjx-3w67-w9x9 (critical): up to 1.14.2 it trusted the emSign roots, with their compromised intermediates, for the upload and its signing",
     ),
     "docker/login-action": (
-        "v4.7.0",
-        "81c6f93d4bc991e510b342a00b419b3bb4efc5c6",
-        "v4.6.0 bundles undici 6.27.0 (GHSA-rfgv-xxqx-mfg5 and GHSA-2m5v-pch6-74hx among others, fixed by 6.28.1 and 6.29.1); v4.7.0 bundles 6.29.1",
+        "v4.8.0",
+        "8aa5831fb8d48d8f76594c7ddde61ae58019f550",
+        "v4.6.0 bundles undici 6.27.0 (GHSA-rfgv-xxqx-mfg5 and GHSA-2m5v-pch6-74hx among others, fixed by 6.28.1 and 6.29.1); "
+        "v4.8.0 is the newest release there is (2026-12-08)",
     ),
     "actions/setup-python": (
         "v7.1.0",
@@ -58,20 +59,21 @@ PACKAGES = {
         "26.4.0",
         "25.3.0 has GHSA-5pwr-322w-8jr4 (a DTLS cookie callback overflows its buffer) and GHSA-vp96-hxj8-p424, fixed in 26.0.0; 26.4.0 takes cryptography 50",
     ),
-    "multipart": (WORKFLOWS / "tests.yml", "1.3.1", "1.3.0 has GHSA-p2m9-wcp5-6qw3 (ReDoS in parse_options_header()), fixed in 1.3.1"),
+    "multipart": (WORKFLOWS / "tests.yml", "1.3.2", "1.3.0 has GHSA-p2m9-wcp5-6qw3 (ReDoS in parse_options_header()), fixed in 1.3.1; 1.3.2 is the newest of 1.x"),
 }
 
 # image: (its tag, the digest of that tag's index, why no earlier one will do)
 BUILD_IMAGES = {
     "moby/buildkit": (
-        "v0.34.1",
-        "sha256:99368f3e46177c6405b9740e4461d91cee004128daeecca78d4ceac50ec1da5c",
-        "v0.33.1 is built with a Go that trusts the compromised eMudhra intermediates (CVE-2026-111943) for the registries it pulls from; v0.34.1 with Go 1.26.10",
+        "v0.35.1",
+        "sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c",
+        "v0.33.1 is built with a Go that trusts the compromised eMudhra intermediates (CVE-2026-111943) for the registries it pulls from; "
+        "v0.35.1 is the newest release there is (2026-12-08)",
     ),
     "docker/buildkit-syft-scanner": (
-        "1.12.1",
-        "sha256:873a7458c3c8ac8e32c7b796c10e1600b07b963d2aa000a72a2d97aaaa2d6315",
-        "1.12.0 decodes archives with a brotli older than 1.2.7 (CVE-2026-111497)",
+        "1.13.0",
+        "sha256:a190379321cf51fba8c284a1834555b55e7bf58d577d574db23370461defc430",
+        "1.12.0 decodes archives with a brotli older than 1.2.7 (CVE-2026-111497); 1.13.0 is the newest release there is (2026-12-08)",
     ),
 }
 

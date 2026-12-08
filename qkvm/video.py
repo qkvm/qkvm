@@ -395,6 +395,18 @@ class Worker:
             return seconds
         return _proc_cpu_seconds(process.pid)
 
+    def interrupt(self) -> None:
+        """End its process at once and wait for nothing: from the event loop, where a stream stops. The thread in an
+        exchange with it then reads its end and lets go, rather than holding the loop (the receiver joins that thread there)
+        for up to WORK_WITHIN twice: the wait for the worker, then the exchange (the review of 0.4.1's aiortc move, L1).
+        Whoever used it still closes it."""
+        process = self._process
+        if process is not None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+
     def close(self) -> None:
         process, self._process = getattr(self, "_process", None), None
         if process is None:
@@ -621,21 +633,155 @@ class H264Decoder:
             self.worker.close()
 
 
+# The one aiortc whose receiver this boundary was written and reviewed against: its decoder thread's arguments, its jitter
+# buffer's `add`, the decoder queue it fills (see jetkvm's `_hold`). Another is refused until it has been read the same way.
+AIORTC_REVIEWED = "1.17.2"
+
+
+# How many sources (SSRCs) the packets of one connection may come from: a JetKVM sends its picture and its resends of it,
+# from one each. Every new one cost the wall a libsrtp stream (they are looked up one by one, so each packet's cost grew
+# with them) and an entry in each of the receiver's tables, for as long as the connection lasted (the review of 0.4.1's
+# aiortc move, M1).
+SOURCES_PER_CONNECTION = 8
+# The largest packet opened: pylibsrtp's own buffer. It raised ValueError for a longer one, which aiortc does not take as a
+# packet refused: the connection ended, at one datagram from anybody who could send from the device's address and port
+# (the recheck of 0.4.1's aiortc move, L2). A packet on a network of 1500-byte frames is never longer.
+MOST_PACKET = 1500
+
+
 def install_aiortc_boundary() -> None:
     """aiortc has no public decoder factory hook; fail closed for every video codec."""
     receiver: Any = importlib.import_module("aiortc.rtcrtpreceiver")
+    dtls: Any = importlib.import_module("aiortc.rtcdtlstransport")
 
-    if importlib.metadata.version("aiortc") != "1.15.0":
+    if importlib.metadata.version("aiortc") != AIORTC_REVIEWED:
         raise VideoError("this WebRTC version has not been verified for video isolation")
+    # (Where each of the library's own is looked up, by name, when it is used: so that each put in its place below is the
+    # one used, in a copy that says it is the reviewed version too. The review of 0.4.1's aiortc move, L2.)
+    rate: Any = importlib.import_module("aiortc.rate")
+    _looks_up(receiver.RTCRtpReceiver.__init__, "JitterBuffer", "NackGenerator", "RemoteBitrateEstimator", "_RTCRtpReceiver__decoder_queue")
+    _looks_up(receiver.RTCRtpReceiver.receive, "decoder_worker")
+    _looks_up(dtls.RTCDtlsTransport._setup_srtp, "Session")
+    _looks_up(rate.RemoteBitrateEstimator.__init__, "RateCounter")
 
     # Never preserve an alternate video fallback, including a future codec added by
     # aiortc. qKVM only negotiates H.264; no audio receiver is configured here.
     receiver.get_decoder = isolated_decoder
     receiver.decoder_worker = decoder_worker
     receiver.JitterBuffer = _stamping(importlib.import_module("aiortc.jitterbuffer").JitterBuffer)
+    receiver.NackGenerator = _bounded_nack(receiver.NackGenerator, receiver)
+    rate.RateCounter = _bounded_rate(rate.RateCounter)
+    pylibsrtp: Any = importlib.import_module("pylibsrtp")
+    dtls.Session = _from_few_sources(pylibsrtp.Session, pylibsrtp.Error)
     sctp: Any = importlib.import_module("aiortc.rtcsctptransport")
     if not isinstance(sctp.asyncio, _SctpAsyncio):
         sctp.asyncio = _SctpAsyncio()
+
+
+def _looks_up(function: Any, *names: str) -> None:
+    """Refuse a WebRTC library whose `function` does not look up each of `names` (a global, or an attribute, by name)."""
+    code = getattr(function, "__code__", None)
+    if code is None or not set(names) <= set(code.co_names):
+        raise VideoError("this WebRTC version has not been verified for video isolation")
+
+
+_NACKING: Any = None
+
+
+def _bounded_nack(base: Any, receiver: Any) -> Any:
+    """aiortc's tracker of the packets missing from a stream (`base`: `receiver`'s `NackGenerator`), but for a jump of the sequence
+    number past what it keeps track of (the last RTP_HISTORY_SIZE, 128): it went through every number jumped over, up to
+    32,766 a packet, then through each again to forget all but those last 128. About 10 ms of the event loop a packet,
+    which a JetKVM could send a hundred times a second (the review of 0.4.1's aiortc move, H1). What lies before them is
+    now passed over at once: what it keeps track of after each packet, and what it asks to be sent again, are as before."""
+    global _NACKING
+    if _NACKING is None:
+        history = receiver.RTP_HISTORY_SIZE
+        later, step = receiver.uint16_gt, receiver.uint16_add
+        _looks_up(base.add, "max_seq", "missing", "truncate")
+
+        class BoundedNackGenerator(base):  # type: ignore[misc]
+            max_seq: int | None  # (the newest sequence number it has had: the library's own)
+
+            def add(self, packet: Any) -> bool:
+                if self.max_seq is not None:
+                    kept_from = step(packet.sequence_number, -history)  # (the oldest number it would keep track of)
+                    if later(packet.sequence_number, self.max_seq) and later(kept_from, self.max_seq):
+                        self.max_seq = step(kept_from, -1)
+                return bool(super().add(packet))
+
+        _NACKING = BoundedNackGenerator
+    return _NACKING
+
+
+_RATING: Any = None
+
+
+def _bounded_rate(base: Any) -> Any:
+    """aiortc's rate counter (`base`: rate.RateCounter, of the bitrate estimator the receiver keeps), but for the first
+    packet after a silence of its whole window or more: it went through every millisecond of the silence, one by one, on
+    the event loop. A JetKVM sends nothing while its computer's screen is dark: 3 s of the wall's loop after a night of
+    that (the recheck of 0.4.1's aiortc move, M1). Its window is now emptied at once, as the library leaves it."""
+    global _RATING
+    if _RATING is None:
+        _looks_up(base._erase_old, "_buckets", "_origin_index", "_origin_ms", "_total", "_window_size")
+
+        class BoundedRateCounter(base):  # type: ignore[misc]
+            _origin_ms: int | None  # (the library's own: the first millisecond its window holds, and where it is kept)
+            _origin_index: int
+
+            def _erase_old(self, now_ms: int) -> None:
+                origin = now_ms - self._window_size + 1  # (what the library moves its window's start to)
+                if self._origin_ms is not None and origin - self._origin_ms >= self._window_size:
+                    for bucket in self._buckets:  # (each a millisecond of the window: all of them pass)
+                        self._total.count -= bucket.count
+                        self._total.value -= bucket.value
+                        bucket.count = bucket.value = 0
+                    self._origin_index = (self._origin_index + origin - self._origin_ms) % self._window_size
+                    self._origin_ms = origin
+                    return
+                super()._erase_old(now_ms)
+
+        _RATING = BoundedRateCounter
+    return _RATING
+
+
+_FEW_SOURCES: Any = None
+
+
+def _from_few_sources(base: Any, refused: type[Exception]) -> Any:
+    """pylibsrtp's session (`base`) as aiortc's DTLS transport makes it (its module's `Session`), but the packets it opens
+    come from SOURCES_PER_CONNECTION sources at the most: a packet from one more is refused (`refused`, as libsrtp refuses
+    one: aiortc lets go of it and goes on) before libsrtp sees it. A source counts once a packet from it has opened, so
+    packets made up by somebody on the way, which never open, take up none of the places."""
+    global _FEW_SOURCES
+    if _FEW_SOURCES is None:
+
+        class FewSourcesSession(base):  # type: ignore[misc]
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                self.sources: set[int] = set()
+
+            def unprotect(self, packet: bytes) -> bytes:
+                return self._from_few(packet, 8, super().unprotect)
+
+            def unprotect_rtcp(self, packet: bytes) -> bytes:
+                return self._from_few(packet, 4, super().unprotect_rtcp)
+
+            def _from_few(self, packet: bytes, at: int, unprotect: Callable[[bytes], bytes]) -> bytes:
+                if len(packet) > MOST_PACKET:
+                    raise refused(f"longer than {MOST_PACKET} bytes")
+                # (Where a packet says its source, in the clear: RTP in its bytes 8 to 12, RTCP in 4 to 8.)
+                source = int.from_bytes(packet[at : at + 4], "big") if len(packet) >= at + 4 else None
+                if source is not None and source not in self.sources and len(self.sources) >= SOURCES_PER_CONNECTION:
+                    raise refused(f"from more than {SOURCES_PER_CONNECTION} sources")
+                opened = unprotect(packet)
+                if source is not None:
+                    self.sources.add(source)
+                return opened
+
+        _FEW_SOURCES = FewSourcesSession
+    return _FEW_SOURCES
 
 
 def _sctp_task_ended(task: asyncio.Future[Any]) -> None:
@@ -690,12 +836,14 @@ _STAMPING: Any = None
 def _stamping(base: Any) -> Any:
     """aiortc's jitter buffer, whose every picture says when its first packet came (`came_at`, the parent's clock).
 
-    The buffer lets a picture go to the decoder only once the first packet of the next one has come. A JetKVM sends nothing
-    while its computer's screen is dark, so the last picture from before was let go of when the first one of the screen that
-    came back arrived, seconds or minutes later, and, stamped as it was let go of, it was taken for that screen until the
-    next one was let go of (found for 0.4.0: 2.03 s after the screen came back, with the stand-in). Only a packet the
-    buffer keeps counts (one that came too late for its picture is let go of), and the first one: a stamp errs early, which
-    can make a picture count as from before, never one from before count as new."""
+    The buffer lets a picture go to the decoder once its last packet has come (the marker bit), or, from a sender that sets
+    none, once the first packet of the next picture has come; a picture missing a packet waits for it up to a second of
+    RTP time. A JetKVM sends nothing while its computer's screen is dark, so a picture let go of late (the last from
+    before, where no marker ended it; or one waiting for a lost packet) bore, stamped as it was let go of, the moment the
+    screen came back, and was taken for that screen until the next one was let go of (found for 0.4.0: 2.03 s after the
+    screen came back, with the stand-in). Only a packet the buffer keeps counts (one that came too late for its picture is
+    let go of, as is one whose picture was given up on), and the first one: a stamp errs early, which can make a picture
+    count as from before, never one from before count as new."""
     global _STAMPING
     if _STAMPING is None:
 
@@ -704,21 +852,25 @@ def _stamping(base: Any) -> Any:
                 super().__init__(*args, **kwargs)
                 self.came: dict[int, float] = {}  # a picture's RTP timestamp -> when the first packet of it that was kept came
 
-            def add(self, packet: Any) -> Any:
+            def add(self, packet: Any, retransmitted: bool = False) -> Any:
                 first = packet.timestamp not in self.came
                 if first:
                     self.came[packet.timestamp] = time.monotonic()
-                asked, frame = super().add(packet)
-                # (Kept: it is in the buffer, or it was, and made a picture whole that went with it. Not kept: it came too late.)
-                kept = frame is not None or self._packets[packet.sequence_number % self._capacity] is packet
+                asked, frames = super().add(packet, retransmitted=retransmitted)
+                # (Kept: it is in the buffer, or its picture was made whole and went with those let go of. Not kept: it came
+                # too late, or its picture was given up on.)
+                kept = self._packets[packet.sequence_number % self._capacity] is packet or any(
+                    frame.timestamp == packet.timestamp for frame in frames
+                )
                 if first and not kept:
                     del self.came[packet.timestamp]
-                if frame is not None:
-                    frame.came_at = self.came.get(frame.timestamp, time.monotonic())
-                if frame is not None or len(self.came) > self._capacity:
+                now = time.monotonic()
+                for frame in frames:
+                    frame.came_at = self.came.get(frame.timestamp, now)
+                if frames or len(self.came) > self._capacity:
                     held = {waiting.timestamp for waiting in self._packets if waiting is not None}
                     self.came = {timestamp: at for timestamp, at in self.came.items() if timestamp in held}
-                return asked, frame
+                return asked, frames
 
         _STAMPING = StampingJitterBuffer
     return _STAMPING
@@ -768,13 +920,13 @@ class BoundedDecoderQueue(queue.Queue[Any]):
         self._asked_at = float("-inf")
 
     def put(self, item: Any, block: bool = True, timeout: float | None = None) -> None:
-        ask, kept = False, True
+        ask, kept, stopping = False, True, False
         with self.not_full:
             if self.stopped:
                 return
             if item is None or len(item[1].data) > MAX_COMPRESSED:
                 self.ended = self.ended or ("ended" if item is None else "too_large")  # (the first word on it stands)
-                self.stopped = True
+                self.stopped = stopping = True
                 self.queue.clear()
                 item = None
             else:
@@ -797,6 +949,12 @@ class BoundedDecoderQueue(queue.Queue[Any]):
                 self._put(item)
                 self.unfinished_tasks += 1
                 self.not_empty.notify()
+        if stopping:
+            # (The decoder thread may be in an exchange with the worker, or waiting for it: the receiver that stops the
+            # stream then joins that thread on the event loop. Its worker is ended here, so that it lets go at once.)
+            interrupt = getattr(self.worker, "interrupt", None)
+            if interrupt is not None:
+                interrupt()
         if ask and self.ask_key_frame is not None:
             # (Outside the lock the decoder takes units under. Whatever asking meets is not the receiver's to hear: it puts
             # units from the middle of its handling of a packet.)
@@ -806,7 +964,12 @@ class BoundedDecoderQueue(queue.Queue[Any]):
                 pass
 
 
-def decoder_worker(loop: asyncio.AbstractEventLoop, input_q: Any, output_q: Any) -> None:
+def decoder_worker(loop: asyncio.AbstractEventLoop, input_q: Any, output_q: Any, decode_error: Any = None) -> None:
+    """The receiver's decoder thread, in aiortc's place: each unit to the isolated decoder, each picture to the track.
+
+    (`decode_error` is the receiver's flag for a unit that failed to decode, on which it asks the sender for a key frame. It
+    is left alone: the isolated decoder says of such a unit only that no picture came of it, as it says of a unit that
+    makes none yet, and BoundedDecoderQueue asks for key frames where decoding falls behind.)"""
     decoder = None
 
     def deliver(frame: VideoFrame | None) -> None:
@@ -835,7 +998,14 @@ def decoder_worker(loop: asyncio.AbstractEventLoop, input_q: Any, output_q: Any)
             input_q.ended = "failed"
     finally:
         if decoder is not None:
-            decoder.worker.close()
+            if getattr(input_q, "stopped", False):
+                # (The receiver stopped the stream, and joins this thread on the event loop: the worker, ended already,
+                # is waited for and given back apart. The recheck of 0.4.1's aiortc move, L3.)
+                worker = decoder.worker
+                del decoder.worker  # (or the decoder, let go of as this thread ends, closes it here: H264Decoder.__del__)
+                threading.Thread(target=worker.close, name="qkvm-video-close", daemon=True).start()
+            else:
+                decoder.worker.close()
         try:
             loop.call_soon_threadsafe(deliver, None)
         except RuntimeError:

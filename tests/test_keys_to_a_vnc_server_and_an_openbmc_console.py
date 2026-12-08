@@ -191,6 +191,12 @@ def test_a_line_that_asks_for_keyboard_and_mouse_of_a_vnc_server_that_went_away_
             line = wall.line(admin, device, max_fps=5)
             assert line.picture(timeout=20).kind == 2
             server.stop()  # gone, and nothing answers at its address
+            # Asked once the wall has noticed, as the line's state says. Asked in the moment before, the connection was still
+            # open as far as the wall knew, the ask was granted, and it was the first key that was told the machine had stopped
+            # taking them (one run in thousands, under load).
+            state = line.word("state", timeout=30)
+            while state["state"] == "online":
+                state = line.word("state", timeout=30)
             line.say(t="control", on=True)
             answer = line.word("control", timeout=30)
             assert answer["on"] is False and answer["code"] in ("unreachable", "dropped", "timeout", "no_stream"), answer

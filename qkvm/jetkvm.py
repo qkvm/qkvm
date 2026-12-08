@@ -1493,7 +1493,7 @@ class JetKvmDevice(Device):
                     # Decoding can finish after a signal change even when this
                     # receive starts after it. The time is the parent's, when the
                     # picture's first packet came (not when the WebRTC library let
-                    # it go, at the next picture's first packet: video._stamping),
+                    # it go, which can be much later: video._stamping),
                     # so neither can make an old frame look current. (Nor a frame
                     # stamped in the same tick of the clock: `_from_before`.)
                     continue

@@ -10,7 +10,7 @@ Self-hosted, open source, no cloud and no device limit.
 <a href="https://hub.docker.com/r/qkvm/qkvm"><img src="https://img.shields.io/docker/v/qkvm/qkvm?sort=semver&label=Docker&color=0b6bff" alt="The version on Docker Hub"></a>
 <a href="https://github.com/qkvm/qkvm/blob/main/LICENSE"><img src="https://img.shields.io/badge/licence-AGPL--3.0-0b6bff" alt="Licence: AGPL-3.0"></a>
 
-[Website](https://qkvm.com) · [Live demo](https://demo.qkvm.com) · [Documentation](https://docs.qkvm.com) · [Desktop App](https://qkvm.com/#desktop) · [Releases](https://github.com/qkvm/qkvm/releases)
+[Website](https://qkvm.com) · [Live demo](https://demo.qkvm.com) · [Documentation](https://qkvm.com/docs/) · [Desktop App](https://qkvm.com/#desktop) · [Releases](https://github.com/qkvm/qkvm/releases)
 
 <a href="https://demo.qkvm.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/qkvm/.github/main/profile/hero-dark.png"><img src="https://raw.githubusercontent.com/qkvm/.github/main/profile/hero-light.png" width="100%" alt="The wall: fifteen machines with their live screens, their names and their state, and one of them in a window of its own."></picture></a>
 
@@ -105,13 +105,13 @@ docker run -d --name qkvm --restart unless-stopped --read-only --tmpfs /tmp --ca
 
 Then open `https://<this machine>:8787/` with the setup code that `docker logs qkvm` shows. Back up the `qkvm-keys` volume apart from `qkvm-data`: the saved device passwords cannot be opened without it.
 
-The first visit takes four short steps: choose a password, keep the recovery key it shows, say where the wall may be reached from, and let qKVM find the KVMs on your network. Compose, a reverse proxy and the rest: **[Run it](https://docs.qkvm.com/run-it)**.
+The first visit takes four short steps: choose a password, keep the recovery key it shows, say where the wall may be reached from, and let qKVM find the KVMs on your network. Compose, a reverse proxy and the rest: **[Run it](https://qkvm.com/docs/web/run-it)**.
 
 ### qKVM Desktop App
 
 **[Download it for Windows](https://qkvm.com/#desktop)**, as a setup or a ZIP, and check it against SHA256SUMS on its [release page](https://github.com/qkvm/qkvm-desktop/releases/latest). The setup installs it for you alone, with no administrator rights; then start qKVM Desktop and choose its app password.
 
-Windows may say it protected your PC: the app is not yet signed with a certificate. Choose *More info*, then *Run anyway*. Step by step: **[Installing the Desktop App](https://docs.qkvm.com/desktop-install)**.
+Windows may say it protected your PC: the app is not yet signed with a certificate. Choose *More info*, then *Run anyway*. Step by step: **[Installing the Desktop App](https://qkvm.com/docs/desktop/install)**.
 
 ## What it works with
 
@@ -136,24 +136,24 @@ qKVM keeps the passwords of your KVMs and can press the power button of what is 
 - **A KVM that is taken over stays that KVM.** Its video is decoded in a locked-down process of its own, which is given no password.
 - **An update is installed only when it is signed** by the publisher, and never without you asking for it.
 
-How each of these works: **[How it is protected](https://docs.qkvm.com/how-it-is-protected)**.
+How each of these works: **[How it is protected](https://qkvm.com/docs/web/how-it-is-protected)**.
 
 ## Documentation
 
-Everything is at **[docs.qkvm.com](https://docs.qkvm.com)**, and the same text ships with the program as [GUIDE.md](https://github.com/qkvm/qkvm/blob/main/GUIDE.md).
+Everything is at **[qkvm.com/docs/web](https://qkvm.com/docs/web)**, and the same text ships with the program as [GUIDE.md](https://github.com/qkvm/qkvm/blob/main/GUIDE.md).
 
 | Start | Devices | Running it | Reference |
 | --- | --- | --- | --- |
-| [Run it](https://docs.qkvm.com/run-it) | [JetKVM](https://docs.qkvm.com/jetkvm) | [Accounts](https://docs.qkvm.com/accounts) | [The API](https://docs.qkvm.com/the-api) |
-| [Using it](https://docs.qkvm.com/using-it) | [Servers](https://docs.qkvm.com/servers) | [Alerts](https://docs.qkvm.com/alerts) | [Command line](https://docs.qkvm.com/command-line) |
-| [Live view and control](https://docs.qkvm.com/live-view-and-control) | [Intel AMT](https://docs.qkvm.com/intel-amt) | [Keeping it running](https://docs.qkvm.com/keeping-it-running) | [Metrics](https://docs.qkvm.com/metrics) |
-| [Virtual media](https://docs.qkvm.com/virtual-media) | [VNC servers](https://docs.qkvm.com/vnc-servers) | [Updates](https://docs.qkvm.com/updates) | [Limits](https://docs.qkvm.com/limits) |
-| [Export and import](https://docs.qkvm.com/export-and-import) | [Proxmox and VMs](https://docs.qkvm.com/proxmox-and-virtual-machines) | [How it is protected](https://docs.qkvm.com/how-it-is-protected) | [Changes](https://docs.qkvm.com/changes) |
+| [Run it](https://qkvm.com/docs/web/run-it) | [JetKVM](https://qkvm.com/docs/web/jetkvm) | [Accounts](https://qkvm.com/docs/web/accounts) | [The API](https://qkvm.com/docs/web/the-api) |
+| [Using it](https://qkvm.com/docs/web/using-it) | [Servers](https://qkvm.com/docs/web/servers) | [Alerts](https://qkvm.com/docs/web/alerts) | [Command line](https://qkvm.com/docs/web/command-line) |
+| [Live view and control](https://qkvm.com/docs/web/live-view-and-control) | [Intel AMT](https://qkvm.com/docs/web/intel-amt) | [Keeping it running](https://qkvm.com/docs/web/keeping-it-running) | [Metrics](https://qkvm.com/docs/web/metrics) |
+| [Virtual media](https://qkvm.com/docs/web/virtual-media) | [VNC servers](https://qkvm.com/docs/web/vnc-servers) | [Updates](https://qkvm.com/docs/web/updates) | [Limits](https://qkvm.com/docs/web/limits) |
+| [Export and import](https://qkvm.com/docs/web/export-and-import) | [Proxmox and VMs](https://qkvm.com/docs/web/proxmox-and-virtual-machines) | [How it is protected](https://qkvm.com/docs/web/how-it-is-protected) | [Changes](https://qkvm.com/docs/web/changes) |
 
 ## Help and contributing
 
 - **A question, a bug or an idea?** [Open an issue](https://github.com/qkvm/qkvm/issues).
-- **A security problem?** Please report it privately, as the [security policy](https://docs.qkvm.com/security-policy) says, and not in a public issue.
+- **A security problem?** Please report it privately, as the [security policy](https://qkvm.com/docs/web/security-policy) says, and not in a public issue.
 - **Want to help?** Read [CONTRIBUTING.md](https://github.com/qkvm/qkvm/blob/main/CONTRIBUTING.md) first.
 
 ## Licence

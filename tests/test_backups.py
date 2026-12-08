@@ -716,6 +716,9 @@ def test_a_folder_that_never_answers_holds_only_itself_and_what_waits_is_said_un
             # Moved to a healthy folder: backups are made there, the one waiting left as it is.
             assert admin.put("/api/v1/backups", json={"enabled": True, "folder": str(healthy), "hour": time.localtime().tm_hour, "keep": 7, "history": True}).status_code == 200
             time.sleep(1.05)
+            # (Each run keeps the bound it began with: half a second was too short for a whole one, with its history, on a
+            # Windows computer running eight test files at once.)
+            monkeypatch.setattr(server, "BACKUP_STUCK", 30)
             done = admin.post("/api/v1/backups/run").json()
             assert done["ok"] is True and (healthy / done["name"]).exists()
             assert (tmp_path / "data" / in_use).exists()  # (the copy the run waiting holds: never taken from under it)

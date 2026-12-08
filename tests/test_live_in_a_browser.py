@@ -681,9 +681,12 @@ def test_what_is_down_is_let_go_when_the_page_loses_the_keyboard(tmp_path: Path,
             page.wait_for_function("() => document.querySelector('#focus-live').dataset.down === '3'")
 
             # The window loses the keyboard (another window in front): every key and button is let go, and the
-            # whole machine is told to let go as well. Keyboard and mouse stay with this page.
+            # whole machine is told to let go as well. Keyboard and mouse stay with this page. (The page says all four
+            # at once, the `up` last: waited for too, as the stand-in may not have read it when the others are in.)
             page.evaluate("window.dispatchEvent(new Event('blur'))")
-            until(page, lambda: len(line.keys()) == 4 and len(line.said("mb")) == 2, f"not let go: {line.words}")
+            until(
+                page, lambda: len(line.keys()) == 4 and len(line.said("mb")) == 2 and line.said("up"), f"not let go: {line.words}"
+            )
             assert line.keys()[2:] == [(LEFT_SHIFT, False), (KEY_A, False)] and line.said("mb")[-1]["d"] is False
             assert line.said("up") == [{"t": "up"}]
             page.mouse.up()

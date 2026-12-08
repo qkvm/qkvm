@@ -1,5 +1,81 @@
 # Changes
 
+## 0.4.1
+
+A security and fix release: the WebRTC library a JetKVM's video goes through moves to aiortc 1.17.2, and with it
+cryptography and PyAV move to versions whose bundled OpenSSL and FFmpeg have no known holes; Debian's fixes in the
+Docker image; the documentation at its new address. Upgrade with `pip install --upgrade qkvm` or
+`docker pull qkvm/qkvm:0.4.1`; from 0.3.0, 0.3.1, 0.3.2 and 0.4.0 the app's own update installs it in place, with the
+libraries it brings.
+
+### Security
+
+- **aiortc 1.17.2, cryptography 51.0.1, PyAV 19.0.2 and pylibsrtp 1.1.0.** The OpenSSL inside cryptography 50.0.2
+  (4.0.3) has 16 holes fixed on 1 December 2026 by OpenSSL 4.0.4 and 4.1.1. One is reachable in qKVM: a DTLS client
+  can make the server keep every ClientHello it sends (CVE-2026-123780), and qKVM is the DTLS server of a JetKVM's
+  video. Only cryptography 51 bundles the fix, and aiortc 1.15.0 cannot finish a DTLS handshake with it (below). The
+  FFmpeg inside PyAV 17.1.0 (8.1.1) has eight known holes, CVE-2026-8461 among them, none in the H.264 and JPEG
+  decoders qKVM opens in its isolated video process; PyAV 19.0.2 bundles FFmpeg 9.0.2. pylibsrtp 1.1.0 links OpenSSL
+  3.5.9 in place of 3.5.4. On Python 3.11, for which there is no PyAV 19, qKVM asks for PyAV 18.1.1 (FFmpeg 8.1.3).
+- **The video isolation follows aiortc 1.17.2.** It replaces aiortc's decoder thread and stamps each picture with when
+  its first packet came; both were written again for 1.17.2's receiver and reviewed again, and qKVM refuses video with
+  any other aiortc, as it refused any but 1.15.0.
+- **A JetKVM can no longer hold up the wall.** The review of the move found, in aiortc and in 1.15.0 too: packets
+  whose numbers skip far ahead made it go through every number skipped (about 10 ms of the wall's one event loop
+  each); the first packet after a long silence, as after a night of a dark screen, went through every millisecond of
+  it (about 3 s after 8 hours); each new source a device sent from kept costing memory and time for as long as the
+  connection lasted; one packet over 1500 bytes ended the connection; and a stream that stopped while a picture was
+  being decoded held the wall until it was done. qKVM now passes over at once what is no longer needed, takes
+  packets from 8 sources a connection at the most, lets a long packet go, and ends the decoder at once.
+- **The Docker image takes Debian's OpenSSL 3.5.10**, which fixes CVE-2026-124709 and CVE-2026-107494 (both in
+  OpenSSL's QUIC code, which qKVM does not use): the two exceptions 0.4.0's image carried for them are gone. It builds
+  on python:3.13-slim as of 24 November 2026 (CPython 3.13.18), and its gate holds the libraries bundled in the wheels
+  (FFmpeg, libvpx, dav1d, both OpenSSLs, libsrtp) to the new versions.
+
+### Fixed
+
+- **JetKVM video with cryptography 51.** With cryptography 51, released on 1 December 2026, aiortc 1.15.0 could not
+  finish a DTLS handshake between two ends that both use it: qKVM's tests of a JetKVM, whose stand-in uses the same
+  library, got no picture. pip took cryptography 51 for every new installation and upgrade of 0.4.0 from that day; the
+  Docker image of 0.4.0 has 50.0.2. A real JetKVM answers over DTLS 1.2, which still connected when it was tried apart,
+  so real JetKVMs were probably not affected. aiortc 1.17.2 finishes the handshake over DTLS 1.3 and 1.2.
+- **The guide counts the maintainers' own tests.** The GL.iNet Comet and Comet X, a Fingerbot paired with a Comet,
+  PiKVM, the JetKVM's ATX extension and servers with AMI MegaRAC controllers were tested on the maintainers' devices in
+  the Web App and the Desktop App; the guide's records said parts of them were not tried. 0.4.0's Known said the
+  PiKVM V4's power and reset were not pressed and no computer was started from an image there: both were, since.
+
+### Changed
+
+- **A JetKVM's picture is decoded as soon as its last packet comes**, as aiortc 1.17 reads the end of a picture from
+  its packets, where 1.15.0 waited for the first packet of the next picture.
+- **The documentation is at qkvm.com/docs**, the Web App's at qkvm.com/docs/web; every old address on docs.qkvm.com
+  leads to its page there. The page's links, `qkvm --help`, the package's links, the README and the release's own text
+  point there. The guide and SECURITY.md no longer give the way from 0.1.x (the offline migration of its settings,
+  `--migrate-vault`, which 0.4.1 still has); it stays in those of 0.4.0.
+
+### Releasing
+
+- A test of Intel AMT that waited too short a time once on GitHub's ARM runner, at the release of 0.4.0, has twice the
+  room for an answer that comes at once.
+- The tools that lock, build and test a release are at their newest releases that were ten days old when pinned: pip
+  26.3 for the release's lock (26.0.1 has four known holes), packaging 26.4, hatchling 1.33.0, pytest 9.2.0, ruff
+  0.17.6, mypy 2.4.1, Playwright 1.65.2, docker/login-action 4.8.0, BuildKit 0.35.1 and its SBOM scanner 1.13.0, the
+  emulators' libraries; the documentation's Astro 7.4.13 (past two moderate advisories) and Starlight 0.43.2, and
+  wrangler 4.169.0.
+
+### Known
+
+- The Docker image keeps the three exceptions for SQLite's findings (its FTS5 search and secure delete, its session
+  extension; none reachable from qKVM), which Debian calls minor and has not fixed for trixie, until 2027-01-07 or
+  Debian's fixes, whichever comes first.
+- A scanner still finds some 40 findings in the image's Debian packages that Debian has not fixed for trixie (in glibc,
+  gcc, SQLite, OpenSSL and bzip2), none rated high but the three SQLite ones above. The image takes Debian's fixes at
+  every release.
+- On Python 3.11, PyAV 18.1.1's FFmpeg 8.1.3 may still have six holes fixed in FFmpeg 9.0, in decoders qKVM does not
+  open; Python 3.12 or newer, and the Docker image, have FFmpeg 9.0.2. pylibsrtp's OpenSSL 3.5.9 has 13 low advisories
+  fixed by 3.5.10, none in the ciphers libsrtp calls; there is no newer pylibsrtp yet.
+- The rest of 0.4.0's Known stands, but for its line on the PiKVM V4 (above).
+
 ## 0.4.0
 
 Be told where you work: alerts by mail, Slack, Microsoft Teams, Telegram, Discord, PagerDuty, ntfy and a signed

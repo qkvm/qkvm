@@ -825,7 +825,7 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --paginate --slurp > "$RUNNER_TEMP/artifacts.json"
           until=$(python3 .github/security/image-digests.py publish-before "$RUNNER_TEMP/artifacts.json" --margin-days 2 --artifact-id "amd64=$AMD64_ARTIFACT" --artifact-id "arm64=$ARM64_ARTIFACT")
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "qKVM ${TAG#v}" \
-            --notes "qKVM ${TAG#v}. What changed is in CHANGELOG.md. qkvm-${TAG#v}-sbom.cdx.json is its SBOM: every library installing it brings in, for each Python and system it is built for, with its version, licence and the SHA-256 of its wheels, in CycloneDX 1.5. SHA256SUMS lists it and SHA256SUMS.sig signs that list, as for the packages: how to check it is under Updates in the guide (docs.qkvm.com). Publish this draft before $until: the image archives it sends to the registries are kept until then." release/*
+            --notes "qKVM ${TAG#v}. What changed is in CHANGELOG.md. qkvm-${TAG#v}-sbom.cdx.json is its SBOM: every library installing it brings in, for each Python and system it is built for, with its version, licence and the SHA-256 of its wheels, in CycloneDX 1.5. SHA256SUMS lists it and SHA256SUMS.sig signs that list, as for the packages: how to check it is under Updates in the guide (qkvm.com/docs/web/updates). Publish this draft before $until: the image archives it sends to the registries are kept until then." release/*
           id=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate | jq --arg tag "$TAG" '.[] | select(.tag_name == $tag) | .id')
           test "$(wc -w <<< "$id")" -eq 1
           gh api "repos/$GITHUB_REPOSITORY/releases/$id" --jq '.draft' | grep --quiet --line-regexp true
@@ -1069,12 +1069,12 @@ jobs:
             done <<< "$IMAGES"
             echo "END"
           } >> "$GITHUB_OUTPUT"
-      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - uses: docker/login-action@81c6f93d4bc991e510b342a00b419b3bb4efc5c6 # v4.7.0
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         if: env.DOCKERHUB_IMAGE != ''
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}

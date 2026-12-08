@@ -25,7 +25,7 @@ SECURITY = part(APP / "SECURITY.md", "## Supported versions")
 
 def test_the_guide_puts_the_policy_under_updates() -> None:
     text = (APP / "GUIDE.md").read_text(encoding="utf-8")
-    assert text.index("## Updates\n") < text.index("### Which versions get fixes\n") < text.index("### From 0.1.x to 0.2.0, and back\n")
+    assert text.index("## Updates\n") < text.index("### Which versions get fixes\n") < text.index("### Publishing releases\n")
 
 
 def test_both_say_which_versions_get_fixes_and_for_how_long() -> None:

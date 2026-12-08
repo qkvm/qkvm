@@ -8,6 +8,7 @@ import json
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 SPEC = importlib.util.spec_from_file_location("make_libraries", Path(__file__).with_name("make-libraries.py"))
@@ -94,20 +95,46 @@ class TheLock(unittest.TestCase):
 
         def pip(command, check):
             report = Path(command[command.index("--report") + 1])
-            wanted = command[command.index(str(WHEEL)) + 1 :]
+            wanted = asked_of(command)
             asked.append(wanted)
-            items = [item("qkvm", ["top"]), item("top", ['winonly; sys_platform == "win32"', 'linuxonly; sys_platform == "linux"', 'old; python_version < "3.12"']), item("winonly")]
-            items += [item(name.split(">")[0]) for name in wanted]
+            items = [item("top", ['winonly; sys_platform == "win32"', 'linuxonly; sys_platform == "linux"', 'old; python_version < "3.12"']), item("winonly")]
+            items += [item(name.split(">")[0]) for name in wanted if name != "top"]
             report.write_text(json.dumps({"install": items}), encoding="utf-8")
 
         real, MAKE.subprocess.run = MAKE.subprocess.run, pip
         try:
             with tempfile.TemporaryDirectory() as work:
-                chosen = MAKE.resolved(WHEEL, "cp311-linux-x86_64", Path(work))
+                chosen = MAKE.resolved(wheel(Path(work), ["top"]), "cp311-linux-x86_64", Path(work))
         finally:
             MAKE.subprocess.run = real
         self.assertEqual(sorted(each["name"] for each in chosen), ["linuxonly", "old", "top"])
-        self.assertEqual(asked, [[], ["linuxonly", "old"]])
+        self.assertEqual(asked, [["top"], ["top", "linuxonly", "old"]])
+
+    def test_the_wheels_own_requirements_are_asked_of_pip_as_each_targets_markers_take_them(self):
+        # (0.4.1.) Given the wheel, pip judged its markers by the Python that ran it: on 3.13 it asked a 3.11 target for the
+        # PyAV of 3.12 and later, which has no build for 3.11, and the libraries job would have stopped there.
+        own = ['av>=19.0.2; python_version >= "3.12"', 'av>=18.1.1; python_version < "3.12"', "h11>=0.16", 'winonly; sys_platform == "win32"', 'extraonly; extra == "more"']
+        asked = {}
+
+        def pip(command, check):
+            report = Path(command[command.index("--report") + 1])
+            wanted = asked_of(command)
+            asked[command[command.index("--python-version") + 1], command[command.index("--platform") + 1]] = wanted
+            report.write_text(json.dumps({"install": [item(name.split(">")[0]) for name in wanted]}), encoding="utf-8")
+
+        real, MAKE.subprocess.run = MAKE.subprocess.run, pip
+        try:
+            with tempfile.TemporaryDirectory() as work:
+                built = wheel(Path(work), own)
+                old = MAKE.resolved(built, "cp311-linux-x86_64", Path(work))
+                new = MAKE.resolved(built, "cp313-win-amd64", Path(work))
+        finally:
+            MAKE.subprocess.run = real
+        self.assertEqual(asked[("3.11", MAKE.PLATFORMS["linux-x86_64"][0])], ["av>=18.1.1", "h11>=0.16"])
+        self.assertEqual(asked[("3.13", "win_amd64")], ["av>=19.0.2", "h11>=0.16", "winonly"])
+        self.assertFalse(any(str(built) in each for each in asked.values()))
+        self.assertEqual(sorted(each["name"] for each in old), ["av", "h11"])
+        self.assertEqual(sorted(each["name"] for each in new), ["av", "h11", "winonly"])
 
 
 class TheEnvironments(unittest.TestCase):
@@ -137,7 +164,19 @@ class TheEnvironments(unittest.TestCase):
         self.assertEqual(asked.splitlines(), ["h11==0.16.0 --hash=sha256:" + "a" * 64, f"qkvm @ {wheel.resolve().as_uri()} --hash=sha256:{hashlib.sha256(b'the wheel').hexdigest()}"])
 
 
-WHEEL = Path("qkvm-9.9.9-py3-none-any.whl")
+def wheel(folder, requires):
+    """A built wheel of qkvm whose METADATA says `requires`."""
+    path = folder / "qkvm-9.9.9-py3-none-any.whl"
+    lines = ["Metadata-Version: 2.4", "Name: qkvm", "Version: 9.9.9", *(f"Requires-Dist: {each}" for each in requires)]
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("qkvm/__init__.py", "")
+        archive.writestr("qkvm-9.9.9.dist-info/METADATA", "\n".join(lines) + "\n")
+    return path
+
+
+def asked_of(command):
+    """What a pip command asks for: its arguments after the last of its options (each target's last is a --platform)."""
+    return command[max(at for at, word in enumerate(command) if word == "--platform") + 2 :]
 
 
 def item(name, requires=()):

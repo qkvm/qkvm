@@ -737,9 +737,12 @@ def make_fake_jetkvm(state: JetState) -> FastAPI:
     app.state.tell_video, app.state.tell_video_in_turn = tell_video, tell_video_in_turn
 
     def say_on_rpc(text: str) -> None:
-        """Say something on the viewer's `rpc` channel, word for word (a test's: what a real one never says)."""
+        """Say something on the viewer's `rpc` channel, word for word (a test's: what a real one never says), of any size:
+        past the size the wall says it takes (a=max-message-size), as a device that ignores it would. The WebRTC library
+        refuses to send more than the other side says it takes (aiortc 1.17), but takes in any size itself."""
         rpc = current["rpc"]
         if rpc is not None and rpc.readyState == "open":
+            rpc.transport._remote_max_message_size = 0  # 0: no limit (rtcsctptransport._data_channel_send)
             rpc.send(text)
 
     app.state.say_on_rpc = say_on_rpc

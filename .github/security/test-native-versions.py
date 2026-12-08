@@ -27,21 +27,24 @@ MINIMUMS = json.loads((HERE / "native-minimums.json").read_text(encoding="utf-8"
 DOCKERFILE = HERE.parent.parent / "Dockerfile"
 
 # The base image the Dockerfile builds on, by digest, and the CPython in it: python:3.13-slim as Docker Hub served it on
-# 2026-11-16 (docker buildx imagetools inspect, read only), PYTHON_VERSION 3.13.18 in its config on amd64 and arm64.
-BASE_IMAGE = ("python:3.13-slim", "sha256:e48f59cdba69a3cbd9ed2cf0f348d90d45a8d350d98134cf1070bc106ee9ed90", "3.13.18")
+# 2026-12-08 (its index, manifests and configs, read only), PYTHON_VERSION 3.13.18 in its config on amd64 and arm64.
+BASE_IMAGE = ("python:3.13-slim", "sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7", "3.13.18")
 
-# What the image of 0.2.0 said of itself on both architectures (python -P - < native-versions.py, 2026-10-26), but for
-# CPython: the base image's since 0.2.1 (BASE_IMAGE below), which the image takes as it is.
+# What the wheels of 0.4.1 bundle (native-versions.py on Linux amd64, 2026-12-08: av 19.0.2, cryptography 51.0.1,
+# pylibsrtp 1.1.0), and CPython as the base image has it (BASE_IMAGE below), which the image takes as it is.
 SHIPPED = {
     "cpython": "3.13.18",
-    "ffmpeg": "8.1.1",
-    "libvpx": "v1.16.0",
+    "ffmpeg": "9.0.2",
+    "libvpx": "v1.17.0",
     "libopus": "libopus 1.6.1",
-    "libdav1d": "1.5.3",
-    "cryptography-openssl": "OpenSSL 4.0.3 29 Sep 2026",
-    "pylibsrtp-libsrtp": "libsrtp2 2.7.0",
-    "pylibsrtp-openssl": "OpenSSL 3.5.4 30 Sep 2025",
+    "libdav1d": "1.5.4",
+    "cryptography-openssl": "OpenSSL 4.1.1 1 Dec 2026",
+    "pylibsrtp-libsrtp": "libsrtp2 2.8.2",
+    "pylibsrtp-openssl": "OpenSSL 3.5.9 29 Sep 2026",
 }
+# What the wheels for Python 3.11 bundle: av 18.1.1, the newest PyAV for 3.11 (av 19 needs 3.12), has FFmpeg 8.1.3 (read
+# by the release's libraries_tested job, ubuntu-24.04-arm, Python 3.11, 2026-12-08); the rest as above.
+SHIPPED_ON_311 = {**SHIPPED, "ffmpeg": "8.1.3"}
 
 
 def recorded(arch="amd64", **raw):
@@ -68,11 +71,23 @@ class NativeVersions(unittest.TestCase):
         self.assertEqual(MINIMUMS["components"]["cpython"]["minimum"], cpython)
         self.assertEqual(SHIPPED["cpython"], cpython)
 
-    def test_the_kept_minimums_are_what_the_image_ships_today(self):
-        # Raised on purpose only, with its reason; never lowered to let an older library through.
+    def test_the_kept_minimums_are_the_oldest_that_the_wheels_ship_today(self):
+        # Raised on purpose only, with its reason; never lowered to let an older library through. FFmpeg's is what Python
+        # 3.11's wheels bundle (8.1.3); the image and Python 3.12 on have 9.0.2, by the lock.
         for name, text in SHIPPED.items():
             with self.subTest(component=name):
-                self.assertEqual(GATE.version_of(name, text), GATE.parse_version(MINIMUMS["components"][name]["minimum"]))
+                oldest = min(GATE.version_of(name, text), GATE.version_of(name, SHIPPED_ON_311[name]))
+                self.assertEqual(oldest, GATE.parse_version(MINIMUMS["components"][name]["minimum"]))
+
+    def test_what_the_python_311_wheels_ship_passes_as_an_update_in_place_and_0_4_0s_ffmpeg_does_not(self):
+        for arch in ("amd64", "arm64"):
+            with self.subTest(arch=arch):
+                record = recorded(arch, **{**SHIPPED_ON_311, "cpython": "3.11.15"})
+                _, blocked = GATE.evaluate(record, deepcopy(MINIMUMS), arch, wheels_only=True)
+                self.assertEqual(blocked, [])
+                record = recorded(arch, **{**SHIPPED_ON_311, "cpython": "3.11.15", "ffmpeg": "8.1.1"})
+                _, blocked = GATE.evaluate(record, deepcopy(MINIMUMS), arch, wheels_only=True)
+                self.assertTrue(len(blocked) == 1 and "ffmpeg" in blocked[0], blocked)
 
     def test_a_library_below_its_minimum_blocks(self):
         older = {
@@ -86,7 +101,7 @@ class NativeVersions(unittest.TestCase):
                 self.assertTrue(any(name in row and "below" in row for row in blocked), blocked)
 
     def test_a_newer_library_passes(self):
-        _, blocked = self.evaluate(recorded(ffmpeg="8.2", libvpx="v1.17.0", **{"pylibsrtp-openssl": "OpenSSL 3.6.1 1 Jan 2027"}))
+        _, blocked = self.evaluate(recorded(ffmpeg="9.1", libvpx="v1.18.0", **{"pylibsrtp-openssl": "OpenSSL 3.6.1 1 Jan 2027"}))
         self.assertEqual(blocked, [])
 
     def test_a_version_that_cannot_be_read_blocks(self):

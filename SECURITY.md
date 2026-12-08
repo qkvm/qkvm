@@ -131,63 +131,32 @@ secrets. Rotate affected device credentials and MFA/recovery material if an old 
 have been exposed. Removing an account does not erase backups outside qKVM's control.
 Audit/history/watch records and TLS private keys retain their separate OS-access requirements.
 
-## Migrating an existing data folder
+## The storage key
 
-This is an offline operation; a running server's instance lock prevents it. Plan a maintenance
-window, stop the old server, preserve your existing backup securely, and use the new version:
-
-```sh
-qkvm --data-dir /var/lib/qkvm --vault-key-file /var/lib/qkvm-keys/vault.key --migrate-vault
-qkvm --data-dir /var/lib/qkvm --vault-key-file /var/lib/qkvm-keys/vault.key --verify-vault
-```
-
-The key path must be outside the data directory. A new key is generated privately if none
-exists. The migration validates the legacy settings, saves and verifies an encrypted recovery
-archive, replaces the backup first and then the primary atomically, and removes archived
-legacy settings remnants. It preserves accounts, password wrappers, MFA state, recovery
-codes, device credentials, settings and unknown future fields. No account passwords are
-requested and no devices are contacted. Cleanup failures are reported as incomplete; rerun
-with the same key after resolving the reported file access problem.
-
-Back up the new storage key privately and separately before relying on the migrated data.
-Test a restore of the data and matching key into an isolated directory with `--verify-vault`;
-then test private sign-in and MFA in an isolated server. Do not run duplicate monitoring or
-input against production devices during that drill. Start the production service with the
-same `--vault-key-file` path, or set `QKVM_VAULT_KEY_FILE` in its service configuration.
+The settings are sealed with a storage key kept outside the data directory: by default in
+`<data-directory>.keys/vault.key`, or where `--vault-key-file` (or `QKVM_VAULT_KEY_FILE`) points.
+A new key is generated privately if none exists. Back it up privately and separately from the
+data folder. Test a restore of the data and matching key into an isolated directory with
+`--verify-vault`; then test private sign-in and MFA in an isolated server. Do not run duplicate
+monitoring or input against production devices during that drill.
 
 Docker deployments keep the key in a named volume of its own at `/keys`, beside the data
 volume at `/data`. The image declares no volume for `/keys`, and in a container qKVM makes a
 new key only in a folder that is a mount of its own and outlasts the container: not the
 container's own folder, a tmpfs, an anonymous volume or a pod's emptyDir, where it would be
-lost with it. Stop the serving container, copy the data volume aside, then run the new image
-once against both volumes, before starting it normally with both:
-
-```sh
-docker run --rm -v qkvm-data:/data -v qkvm-keys:/keys qkvm/qkvm:0.2.0 --migrate-vault
-docker run --rm -v qkvm-data:/data -v qkvm-keys:/keys qkvm/qkvm:0.2.0 --verify-vault
-```
-
-Do not remove or recreate the key volume on an update. A key file bind-mounted read-only can
-take its place, where it is a regular file (not a link) owned by uid 10001 with permissions
-0400 or 0600; Kubernetes secret volumes (links) and Docker swarm secrets (owned by root) are
-refused as they are. If a first start or a migration was cut off while the key was being
-made, the key file can be empty and qKVM says it is not a storage key. An empty key file holds
-no key, and nothing was sealed with it (a key is written to disk before anything is sealed):
-remove it and run the command again.
+lost with it. Do not remove or recreate the key volume on an update. A key file bind-mounted
+read-only can take its place, where it is a regular file (not a link) owned by uid 10001 with
+permissions 0400 or 0600; Kubernetes secret volumes (links) and Docker swarm secrets (owned by
+root) are refused as they are. If a first start was cut off while the key was being made, the
+key file can be empty and qKVM says it is not a storage key. An empty key file holds no key,
+and nothing was sealed with it (a key is written to disk before anything is sealed): remove it
+and start again.
 
 **Losing the storage key makes the protected settings unrecoverable.** Account passwords,
-authenticator codes and the existing owner recovery key cannot reconstruct it. A recovery
-archive also needs that same storage key. Earlier qKVM versions reject the protected format;
-do not downgrade the binary over migrated data or restore a legacy backup as an automatic
-fallback. A failed/interrupted migration can be rerun with the same key; old external backups
-remain sensitive even after migration succeeds.
+authenticator codes and the owner recovery key cannot reconstruct it. Old copies of the data
+folder stay sensitive for as long as they exist.
 
-An in-app update tried by an older supervisor can return to its previous binary only
-while the vault is still untouched legacy data and that update has never been proven.
-It tells the operator to perform this offline migration before upgrading. Once a
-migration archive, protected settings copy or migration remnant exists, this path
-is refused. Missing storage keys do not trigger an automatic downgrade. A direct
-upgrade through pip or a container requires the offline procedure above.
+## Other secrets
 
 **Tokens and display links** (*Settings > Tokens*) are credentials of their own: whoever has
 one can do what it was made for (look, or look and act, on the machines it is for) until it

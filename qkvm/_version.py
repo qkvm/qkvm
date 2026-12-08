@@ -1,3 +1,3 @@
 """The version of this copy of the program. Releases are tagged v<this> on GitHub."""
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
