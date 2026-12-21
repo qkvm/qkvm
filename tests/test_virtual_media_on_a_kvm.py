@@ -434,6 +434,57 @@ def test_an_image_is_carried_into_the_kvm_hashed_on_its_way_and_its_hash_follows
     assert comet.state.msd_never == []
 
 
+def test_a_carried_images_hash_is_said_only_by_a_size_and_a_time_said_both_times() -> None:
+    MEDIA_NOTES.carried("kvm", "b.iso", "ab12" * 16, 5000, None)
+    MEDIA_NOTES.carried("kvm", "c.iso", "cd34" * 16, 5000, 1.5)
+    assert MEDIA_NOTES.hash_of("kvm", "c.iso", 5000, 1.5) == "cd34" * 16
+    # Carried with no time, listed again with none: another of that name and size may have been put there since.
+    assert MEDIA_NOTES.hash_of("kvm", "b.iso", 5000, None) is None
+    assert MEDIA_NOTES.hash_of("kvm", "b.iso", 5000, 1.5) is None
+    for size, stamp in ((5000, None), (None, 1.5), (None, None), (4999, 1.5), (5000, 1.6)):
+        assert MEDIA_NOTES.hash_of("kvm", "c.iso", size, stamp) is None, (size, stamp)
+
+
+def test_an_image_listed_without_its_time_is_given_no_hash(live_wall: Wall, comet: FakeKvm) -> None:
+    # A KVM that lists its images without their times: one of the same name and size put there since, on its own page, would
+    # be given the hash of the one qKVM carried. So neither is given one: what passed is said once, by the upload's answer.
+    comet.state.msd_times = False
+    admin = live_wall.browser()
+    device = live_wall.add(admin, comet.url, name="glkvm")
+    wait_until(lambda: "media" in admin.get("/api/v1/status").json()[device].get("can", []), "the KVM's drive was never found", 10)
+    size = 3_000_000
+    reply = upload(admin, device, pieces(size), length=size)
+    assert reply.status_code == 200, reply.text
+    assert reply.json()["sha256"] == hash_of(size)
+    assert reply.json()["image"]["sha256"] is None
+    comet.state.msd_images["new.iso"]["sha256"] = hash_of(size, seed=b"another")  # (put there since, of the same size)
+    assert next(one for one in admin.get(media(device)).json()["images"] if one["id"] == "new.iso")["sha256"] is None
+    assert mount(admin, device, image="new.iso").status_code == 200
+    assert admin.get(media(device)).json()["mounted"]["sha256"] is None
+
+
+@pytest.mark.parametrize("listed", ["another size", "another time", "no size", "no time", "not whole"])
+def test_the_image_in_the_drive_is_given_its_hash_only_where_its_list_says_the_same(live_wall: Wall, comet: FakeKvm, listed: str) -> None:
+    # The drive's own word of its image, beside the list of images saying another size or time of it, or none, or that it is
+    # not whole: one of the two is not of the image that was carried, and the hash is not said.
+    admin = live_wall.browser()
+    device = live_wall.add(admin, comet.url, name="glkvm")
+    wait_until(lambda: "media" in admin.get("/api/v1/status").json()[device].get("can", []), "the KVM's drive was never found", 10)
+    size = 3_000_000
+    assert upload(admin, device, pieces(size), length=size).status_code == 200
+    assert mount(admin, device, image="new.iso").status_code == 200
+    assert admin.get(media(device)).json()["mounted"]["sha256"] == hash_of(size)  # (both say it as it was carried)
+    about = comet.state.msd_images["new.iso"]
+    comet.state.msd_drive_says = {"size": about["size"], "mod_ts": about["mod_ts"], "complete": True}
+    changed = {"another size": {"size": size + 1}, "another time": {"mod_ts": about["mod_ts"] + 60}, "no size": {"size": None},
+               "no time": {"mod_ts": None}, "not whole": {"complete": False}}[listed]  # fmt: skip
+    about.update(changed)
+    assert admin.get(media(device)).json()["mounted"]["sha256"] is None, listed  # (the list asked first, then the drive said)
+    # The two saying it the same again: the hash again (the drive's word was not the trouble).
+    about.update({"size": size, "mod_ts": comet.state.msd_drive_says["mod_ts"], "complete": True})
+    assert admin.get(media(device)).json()["mounted"]["sha256"] == hash_of(size)
+
+
 def test_an_image_kvmd_lists_a_moment_after_its_write_is_taken_as_written(live_wall: Wall, comet: FakeKvm) -> None:
     # (kvmd's own test environment, before the release of 0.3.0: a write answered whole, and the image listed some two
     # seconds later. The upload was said to have failed, "Nothing of it is left on the KVM", and it was there, whole.)

@@ -170,6 +170,7 @@ class JetState:
     # Its own image storage and virtual drive (see the top of this file). False: an older one, without any of it.
     storage: bool = True
     files: dict[str, dict[str, Any]] = field(default_factory=dict)  # name -> size, createdAt, sha256 (of what was uploaded)
+    times: bool = True  # False: it lists its files without their times (no `createdAt`)
     storage_size: int = 7_000_000_000
     mounted: dict[str, Any] | None = None  # what getVirtualMediaState says: source, mode, filename, size
     cdrom_mode: bool = True  # its drive's kind as it stands (cdrom=1 out of its box)
@@ -508,7 +509,7 @@ def make_fake_jetkvm(state: JetState) -> FastAPI:
         if method == "getStorageSpace":
             return {"bytesUsed": state.storage_size - free(), "bytesFree": free()}, None
         if method == "listStorageFiles":
-            return {"files": [{"filename": name, "size": about["size"], "createdAt": about["createdAt"]} for name, about in state.files.items()]}, None
+            return {"files": [{"filename": name, "size": about["size"], **({"createdAt": about["createdAt"]} if state.times else {})} for name, about in state.files.items()]}, None
         name = base_name(params.get("filename"))
         if name is None:
             return refused("invalid filename")

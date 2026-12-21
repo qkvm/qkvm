@@ -129,6 +129,20 @@ class BmcState:
     reset_refused: bool = False  # a reset it offers is answered 400 all the same (a controller that changes its mind)
     reset_status: int | None = None  # a reset is answered with this (an error of its own, 500 say), and nothing is done
     manager_reset_status: int | None = None  # ...and the controller's own restart
+    # Where the computer's reset and the controller's restart say they are sent ("": the standard's own place, under each
+    # one's /Actions/), as a format of {v1}, {system} and {manager}: a controller that names another resource's action.
+    system_reset_target: str = ""
+    manager_reset_target: str = ""
+    # ...and where a drive's InsertMedia and EjectMedia, and AMI's switch for remote media, say they are sent ("": under the
+    # drive's own, or the manager's own, /Actions/), as a format of {v1}, {where} (the drive), {system} and {manager}.
+    insert_target: str = ""
+    eject_target: str = ""
+    rmedia_target: str = ""
+    # ...and where its virtual media are (0.4.2), as a format of {v1}, {system} and {manager} ("": its own): `media_at`, the
+    # collection its manager (or computer) links and that answers; `drives_at`, where that collection lists its drives
+    # and they answer, where not in the collection itself (another server's, say). Each must end in /VirtualMedia.
+    media_at: str = ""
+    drives_at: str = ""
     light_status: int | None = None  # ...and a change of the locator light
     busy_after_reset: float = 0.0  # seconds after a reset was taken during which a read of the computer is answered only late
     power_after_change: str | None = None  # the server's power becomes this once a change of the boot override was taken (once; its mark as it was)
@@ -418,7 +432,7 @@ def make_fake_bmc(state: BmcState) -> FastAPI:
             "Status": {"Health": "OK", "HealthRollup": state.health, "State": "Enabled"},
             "ProcessorSummary": {"Count": 2, "Model": PROCESSOR},
             "MemorySummary": {"TotalSystemMemoryGiB": 256},
-            **({"VirtualMedia": {"@odata.id": f"{v1}/Systems/{name}/VirtualMedia"}} if state.virtual_media and state.media_under == "system" else {}),
+            **({"VirtualMedia": {"@odata.id": media_base() if state.media_at else f"{v1}/Systems/{name}/VirtualMedia"}} if state.virtual_media and state.media_under == "system" else {}),
             "Boot": {
                 "BootSourceOverrideEnabled": state.boot_override[0],
                 "BootSourceOverrideTarget": state.boot_override[1],
@@ -431,7 +445,7 @@ def make_fake_bmc(state: BmcState) -> FastAPI:
             },
             "Actions": {"#ComputerSystem.Reset": {
                 "@Redfish.ActionInfo": f"{v1}/Systems/{name}/ResetActionInfo",
-                "target": f"{v1}/Systems/{name}/Actions/ComputerSystem.Reset",
+                "target": state.system_reset_target.format(v1=v1, system=name, manager=names()[2]) or f"{v1}/Systems/{name}/Actions/ComputerSystem.Reset",
             }},
         })  # fmt: skip
 
@@ -553,6 +567,8 @@ def make_fake_bmc(state: BmcState) -> FastAPI:
     # --- virtual media (0.3.0, A4) ---------------------------------------------------------------------------------
 
     def media_base() -> str:
+        if state.media_at:
+            return state.media_at.format(v1=v1, system=names()[0], manager=names()[2])
         owner, name = ("Systems", names()[0]) if state.media_under == "system" else ("Managers", names()[2])
         return f"{v1}/{owner}/{name}/VirtualMedia"
 
@@ -562,8 +578,12 @@ def make_fake_bmc(state: BmcState) -> FastAPI:
             return ["CD1", "HD1"] if state.rmedia and time.monotonic() >= state.drives_hidden_until else []
         return ["USB1", "CD1"] if state.virtual_media else []
 
-    def is_media(owner: str, name: str) -> bool:
-        return state.virtual_media is not None and f"{v1}/{owner}/{name}/VirtualMedia" == media_base()
+    def drives_base() -> str:
+        return state.drives_at.format(v1=v1, system=names()[0], manager=names()[2]) if state.drives_at else media_base()
+
+    def is_media(owner: str, name: str, drives: bool = False) -> bool:
+        """Whether this is where its collection (or, `drives`, its drives) answers."""
+        return state.virtual_media is not None and f"{v1}/{owner}/{name}/VirtualMedia" == (drives_base() if drives else media_base())
 
     @app.get(v1 + "/{owner}/{name}/VirtualMedia")
     async def media_collection(owner: str, name: str) -> Response:
@@ -571,14 +591,14 @@ def make_fake_bmc(state: BmcState) -> FastAPI:
             return not_there()
         if ((state.media_unlinked_401 and state.media_linked_once_on) or state.ami_standard_drive) and not state.rmedia:
             return JSONResponse({"error": {"code": "Base.1.5.AccessDenied", "message": "denied access"}}, status_code=401)
-        members = [{"@odata.id": f"{media_base()}/{drive}"} for drive in drives()]
+        members = [{"@odata.id": f"{drives_base()}/{drive}"} for drive in drives()]
         return JSONResponse({"@odata.id": media_base(), "Members": members, "Members@odata.count": len(members)})
 
     @app.get(v1 + "/{owner}/{name}/VirtualMedia/{drive}")
     async def media_drive(owner: str, name: str, drive: str) -> Response:
-        if not is_media(owner, name) or drive not in drives():
+        if not is_media(owner, name, True) or drive not in drives():
             return not_there()
-        where = f"{media_base()}/{drive}"
+        where = f"{drives_base()}/{drive}"
         cd = drive == "CD1"
         inserted = cd and state.media_inserted
         protocols = ["NFS", "CIFS", "HTTPS"] if state.virtual_media == "ami" else ["HTTP", "HTTPS"]
@@ -595,19 +615,19 @@ def make_fake_bmc(state: BmcState) -> FastAPI:
             "ImageName": state.media_name if inserted else None,
             "Actions": {
                 "#VirtualMedia.InsertMedia": {
-                    "target": f"{where}/Actions/VirtualMedia.InsertMedia", **said_protocols,
+                    "target": state.insert_target.format(v1=v1, where=where, system=names()[0], manager=names()[2]) or f"{where}/Actions/VirtualMedia.InsertMedia", **said_protocols,
                     **({"@Redfish.ActionInfo": f"{where}/InsertMediaActionInfo"} if state.ami_described else {}),
                 },
-                "#VirtualMedia.EjectMedia": {"target": f"{where}/Actions/VirtualMedia.EjectMedia"},
+                "#VirtualMedia.EjectMedia": {"target": state.eject_target.format(v1=v1, where=where, system=names()[0], manager=names()[2]) or f"{where}/Actions/VirtualMedia.EjectMedia"},
             },
         })  # fmt: skip
 
     @app.get(v1 + "/{owner}/{name}/VirtualMedia/{drive}/InsertMediaActionInfo")
     async def insert_media_described(owner: str, name: str, drive: str) -> Response:
-        if not is_media(owner, name) or drive not in drives() or not state.ami_described:
+        if not is_media(owner, name, True) or drive not in drives() or not state.ami_described:
             return not_there()
         return JSONResponse({
-            "@odata.id": f"{media_base()}/{drive}/InsertMediaActionInfo", "Id": "InsertMedia", "Name": "InsertMedia",
+            "@odata.id": f"{drives_base()}/{drive}/InsertMediaActionInfo", "Id": "InsertMedia", "Name": "InsertMedia",
             "Parameters": [
                 {"DataType": "String", "Name": "Image", "Required": True},
                 {"AllowableValues": ["CIFS", "NFS", "OEM", "HTTP", "HTTPS"], "DataType": "String", "Name": "TransferProtocolType", "Required": True},
@@ -644,7 +664,7 @@ def make_fake_bmc(state: BmcState) -> FastAPI:
 
     @app.post(v1 + "/{owner}/{name}/VirtualMedia/{drive}/Actions/VirtualMedia.InsertMedia")
     async def insert_media(owner: str, name: str, drive: str, request: Request) -> Response:
-        if not is_media(owner, name) or drive not in drives():
+        if not is_media(owner, name, True) or drive not in drives():
             return not_there()
         body = await request.json()
         state.media_said.append(body)
@@ -716,7 +736,7 @@ def make_fake_bmc(state: BmcState) -> FastAPI:
 
     @app.post(v1 + "/{owner}/{name}/VirtualMedia/{drive}/Actions/VirtualMedia.EjectMedia")
     async def eject_media(owner: str, name: str, drive: str) -> Response:
-        if not is_media(owner, name) or drive not in drives():
+        if not is_media(owner, name, True) or drive not in drives():
             return not_there()
         state.media_ejects += 1
         if state.media_eject_status is not None:
@@ -908,20 +928,20 @@ def make_fake_bmc(state: BmcState) -> FastAPI:
             return JSONResponse({
                 "Id": name, "Name": "OpenBmc Manager", "Model": "OpenBmc", "ManagerType": "BMC", **said, **hosts,
                 **({"GraphicalConsole": {"ServiceEnabled": True, "MaxConcurrentSessions": 4, "ConnectTypesSupported": ["KVMIP"]}} if state.graphical_console else {}),
-                "Actions": {"#Manager.Reset": {"target": f"{where}/Actions/Manager.Reset", "@Redfish.ActionInfo": f"{where}/ResetActionInfo"}},
+                "Actions": {"#Manager.Reset": {"target": state.manager_reset_target.format(v1=v1, system=names()[0], manager=name) or f"{where}/Actions/Manager.Reset", "@Redfish.ActionInfo": f"{where}/ResetActionInfo"}},
             })  # fmt: skip
         media: dict[str, Any] = {}
         if state.virtual_media and state.media_under == "manager" and (state.rmedia or not state.media_linked_once_on) and not state.ami_standard_drive:
-            media["VirtualMedia"] = {"@odata.id": f"{where}/VirtualMedia"}
+            media["VirtualMedia"] = {"@odata.id": media_base() if state.media_at else f"{where}/VirtualMedia"}
         oem: dict[str, Any] = {}
         if state.virtual_media == "ami" and state.rmedia_advertised:
-            oem["#AMIVirtualMedia.EnableRMedia"] = {"target": f"{where}/Actions/Oem/AMIVirtualMedia.EnableRMedia", "RMediaState@Redfish.AllowableValues": ["Enable", "Disable"]}
+            oem["#AMIVirtualMedia.EnableRMedia"] = {"target": state.rmedia_target.format(v1=v1, where=where, system=names()[0], manager=name) or f"{where}/Actions/Oem/AMIVirtualMedia.EnableRMedia", "RMediaState@Redfish.AllowableValues": ["Enable", "Disable"]}
         return JSONResponse({
             **({"IKVM": {"@odata.id": f"{where}/IKVM"}} if state.console is not None else {}),
             "Id": name, "ManagerType": "BMC", "FirmwareVersion": state.firmware, **hosts, **media,
             **({"Oem": {"Ami": {"VirtualMedia": {"CDInstances": 1, "RMediaStatus": "Enabled" if state.rmedia else "Disabled"}}}} if state.virtual_media == "ami" else {}),
             "Actions": {
-                "#Manager.Reset": {"target": f"{where}/Actions/Manager.Reset", "ResetType@Redfish.AllowableValues": ["ForceRestart"]},
+                "#Manager.Reset": {"target": state.manager_reset_target.format(v1=v1, system=names()[0], manager=name) or f"{where}/Actions/Manager.Reset", "ResetType@Redfish.AllowableValues": ["ForceRestart"]},
                 **({"Oem": oem} if oem else {}),
             },
         })  # fmt: skip

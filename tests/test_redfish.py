@@ -301,6 +301,31 @@ def test_the_power_buttons_mean_what_they_mean_on_a_server(tmp_path: Path, bmc: 
         assert [e["action"] for e in entries][::-1] == ["atx_power", "atx_power", "atx_reset", "atx_power_long", "reboot"]
 
 
+@pytest.mark.parametrize(
+    ("action", "knob", "target"),
+    [
+        ("atx_reset", "system_reset_target", "{v1}/Managers/{manager}/Actions/Manager.Reset"),
+        ("atx_reset", "system_reset_target", "{v1}/Systems/Another/Actions/ComputerSystem.Reset"),
+        ("atx_power_long", "system_reset_target", "{v1}/Managers/{manager}/Actions/Manager.Reset"),
+        ("bios_setup", "system_reset_target", "{v1}/Managers/{manager}/Actions/Manager.Reset"),
+        ("reboot", "manager_reset_target", "{v1}/Systems/{system}/Actions/ComputerSystem.Reset"),
+    ],
+)
+def test_an_action_is_sent_only_among_the_actions_of_the_one_it_is_for(tmp_path: Path, bmc: FakeBmc, action: str, knob: str, target: str) -> None:
+    # A controller that names, for the server's reset, its own restart or another server's (or for its own restart, the
+    # server's): the standard puts each resource's actions under its own /Actions/, as every board known does. Anywhere
+    # else, nothing is sent (6-F1 of the desktop's outside security review of 0.3.0).
+    setattr(bmc.state, knob, target)
+    with wall(tmp_path) as client:
+        device = add(client, bmc.url)
+        status_of(client, device)
+        before = len(bmc.state.requests)
+        reply = client.post(f"/api/v1/devices/{device}/actions", json={"action": action})
+        sent = [one for one in bmc.state.requests[before:] if (one.startswith("POST ") and "/Actions/" in one) or one.startswith("PATCH ")]
+        assert sent == [] and bmc.state.actions == [], (reply.status_code, reply.text, sent, bmc.state.actions)
+        assert (reply.status_code, reply.json().get("code")) == (502, "action_failed"), reply.text
+
+
 def test_start_into_bios_setup_sets_the_boot_override_then_restarts_or_powers_on(tmp_path: Path, bmc: FakeBmc) -> None:
     with wall(tmp_path) as client:
         device = add(client, bmc.url)

@@ -69,7 +69,7 @@ CLOSE_LOG_WITHIN = 120.0
 # certify that every bundled component is vulnerability-free. The same floors are in
 # pyproject.toml; this warns about environments maintained outside the normal installer. (av 19 needs Python 3.12: on 3.11
 # the floor is the newest there is for it, as pyproject.toml says.)
-SAFE_FROM = {"starlette": (1, 3, 1), "websockets": (17, 4, 0), "cryptography": (51, 0, 1), "anyio": (4, 14, 2), "idna": (3, 15, 0), "dnspython": (2, 9, 0), "certifi": (2026, 10, 19), "h11": (0, 16, 0), "aiortc": (1, 17, 2), "av": (19, 0, 2) if sys.version_info >= (3, 12) else (18, 1, 1), "pylibsrtp": (1, 1, 0)}
+SAFE_FROM = {"starlette": (1, 3, 1), "websockets": (17, 4, 0), "cryptography": (51, 0, 1), "anyio": (4, 14, 2), "idna": (3, 15, 0), "dnspython": (2, 9, 0), "certifi": (2026, 10, 19), "h11": (0, 16, 0), "aiortc": (1, 17, 2), "av": (19, 1, 0) if sys.version_info >= (3, 12) else (18, 1, 1), "pylibsrtp": (1, 2, 0)}
 
 
 def _plain_file(path: Path) -> bool:

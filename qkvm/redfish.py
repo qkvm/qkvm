@@ -1130,6 +1130,40 @@ MOST_DRIVES = 8  # virtual media of a controller looked at for its CD-ROM drive
 TASK_FAILED = ("exception", "killed", "cancelled")
 
 
+def own_action(place: str, named: str | None, action: str) -> str | None:
+    """Where an action of the resource at `place` is sent: where the controller names it (`named`, read by `link`), or, where
+    it names none, the standard's own place for it (`<place>/Actions/<action>`). None where it names a place that is not
+    among that resource's own actions: another server's, its controller's restart for the server's reset, another drive's.
+    Nothing is sent there. The standard puts each resource's actions under its own /Actions/, as every board known does."""
+    base = place.rstrip("/")
+    if named is None:
+        return f"{base}/Actions/{action}"
+    return named if named.startswith(f"{base}/Actions/") else None
+
+
+NOT_ITS_OWN = "Nothing was sent: the controller gave a place for this that is not among {} own actions"
+
+
+def lies_under(place: str | None, parent: str | None, one_step: bool = False) -> str | None:
+    """`place` where it lies under `parent` (`one_step`: one segment directly under it, one slash after that allowed, as
+    HPE's iLO writes its places); None for any other place, and where either is not known. A place the controller links is
+    taken only among the resource's own: a server's virtual media under the server or its controller, a drive in the
+    collection that lists it (else an image, its address and its password, could be sent to another server's drive, whose
+    own actions `own_action` would pass)."""
+    if not place or not parent:
+        return None
+    base = parent.rstrip("/") + "/"
+    rest = place[len(base) :] if place.startswith(base) else ""
+    rest = rest[:-1] if rest.endswith("/") else rest
+    return place if rest and not (one_step and "/" in rest) else None
+
+
+def own_media(place: str | None, places: dict[str, str]) -> str | None:
+    """A list of virtual media the computer or the controller links, where it lies under the server's own computer or its
+    own controller (`places`, as `_find` has them): see `lies_under`."""
+    return lies_under(place, places.get("system")) or lies_under(place, places.get("manager"))
+
+
 def remote_media_switch(manager: dict[str, Any], place: str | None, ami: bool) -> str | None:
     """Where AMI's controller is told to switch its remote media on (`AMIVirtualMedia.EnableRMedia`, documented for AMI's
     MegaRAC as Lenovo's System Manager): the target its manager names for it, or, on a controller whose root says AMI and whose
@@ -1874,7 +1908,7 @@ class RedfishDevice(Device):
                 "console": link(_dig(manager, "IKVM", "@odata.id")),
                 "rfb": rfb_console(manager),  # OpenBMC's console (openbmc.py)
                 "openbmc": is_openbmc(manager),
-                "media": link(_dig(manager, "VirtualMedia", "@odata.id")),  # its virtual media, where the controller keeps them
+                "media": own_media(link(_dig(manager, "VirtualMedia", "@odata.id")), places),  # its virtual media, its own (`own_media`)
                 "rmedia": remote_media_switch(manager, place, self._ami_root),  # AMI's switch for them (see `remote_media_switch`)
                 "known": True,
             }
@@ -3502,11 +3536,13 @@ class RedfishDevice(Device):
                 "atx_power_long": ["ForceOff"],
                 "atx_reset": ["ForceRestart", "PowerCycle"],
             }[action]
-        target, offered = await self._offered(resource, name)
+        named, offered = await self._offered(resource, name)
+        target = own_action(place, named, name[1:])
+        if target is None:
+            raise KvmError("action_failed", NOT_ITS_OWN.format("its" if action == "reboot" else "the server's"))
         kind = next((kind for kind in wanted if not offered or kind in offered), None)
         if kind is None:
             raise KvmError("action_failed", f"This controller does not offer {wanted[0]}")
-        target = target or f"{place.rstrip('/')}/Actions/{name[1:]}"
         try:
             # (Finding the way there took several questions, and a controller is slow over each: asked now.)
             reply = await self._request("POST", target, urgent=True, still=still, command=True, json={"ResetType": kind})
@@ -3563,7 +3599,7 @@ class RedfishDevice(Device):
             raise KvmError("invalid", ov.not_offered, 422)
         self._no_other_override(system, ov)
         before = boot_override(system)
-        running, kind, target = await self._planned(system, before, ov) if steps.restart else (True, "", None)
+        running, kind, target = await self._planned(system, place, before, ov) if steps.restart else (True, "", None)
         if steps.overdue():
             raise self._before_said(KvmError("action_failed", f"Nothing was done: {took_too_long()}."), before, ov)
         steps.at = "setting"
@@ -3583,7 +3619,7 @@ class RedfishDevice(Device):
                 raise self._before_said(failed, before, ov) from None
             self._no_other_override(system, ov)
             before = boot_override(system)
-            running, kind, target = await self._planned(system, before, ov) if steps.restart else (True, "", None)
+            running, kind, target = await self._planned(system, place, before, ov) if steps.restart else (True, "", None)
             if steps.overdue():
                 raise self._before_said(KvmError("action_failed", f"Nothing was done: {took_too_long()}."), before, ov)
             steps.at = "setting"
@@ -3611,7 +3647,7 @@ class RedfishDevice(Device):
             # boot; one that began to change its state is left alone, and the override cleared again.
             power = plain(seen.get("PowerState"), 20)
             try:
-                running, kind, target = await self._setup_plan({**system, "PowerState": power})
+                running, kind, target = await self._setup_plan({**system, "PowerState": power}, place)
             except KvmError as ex:
                 steps.at = "clearing"
                 left = await self._clear_setup_override(place, before, pending, whole, ov)
@@ -3712,10 +3748,10 @@ class RedfishDevice(Device):
             return None  # (another server's answer included: the restart, bound to this server's session, is refused)
         return system
 
-    async def _planned(self, system: dict[str, Any], before: tuple[str, str], ov: BootOverride = SETUP) -> tuple[bool, str, str | None]:
+    async def _planned(self, system: dict[str, Any], place: str, before: tuple[str, str], ov: BootOverride = SETUP) -> tuple[bool, str, str]:
         """`_setup_plan`, its refusals (nothing done) saying an override set before the press (see `_before_said`)."""
         try:
-            return await self._setup_plan(system)
+            return await self._setup_plan(system, place)
         except KvmError as ex:
             raise self._before_said(ex, before, ov) from None
 
@@ -3753,9 +3789,10 @@ class RedfishDevice(Device):
             return KvmError("timeout", f"{lead}; {left}. Look at the server's boot override, or {ov.again}.", 504)
         return KvmError("action_failed", f"{lead}; {left}.")
 
-    async def _setup_plan(self, system: dict[str, Any]) -> tuple[bool, str, str | None]:
-        """For Start into BIOS setup, from the computer as read: whether it runs, which reset to send, and where (None: the
-        usual place). KvmError, with nothing done, where the server is between states or no such power change is offered."""
+    async def _setup_plan(self, system: dict[str, Any], place: str) -> tuple[bool, str, str]:
+        """For Start into BIOS setup, from the computer as read (at `place`): whether it runs, which reset to send, and where
+        (`own_action`). KvmError, with nothing done, where the server is between states, no such power change is offered, or
+        the controller names a place for it that is not among the server's own actions."""
         power = plain(system.get("PowerState"), 20)
         if power not in ("On", "Off", "Paused"):
             # Switching on, shutting down, or not said: neither "switch on" nor "restart" is sure to be right.
@@ -3763,7 +3800,10 @@ class RedfishDevice(Device):
             raise KvmError("action_failed", f"Nothing was done: the server is {said}. Try again in a moment.")
         running = power != "Off"
         wanted = ["ForceRestart", "GracefulRestart", "PowerCycle"] if running else ["On"]
-        target, offered = await self._offered(system, "#ComputerSystem.Reset")
+        named, offered = await self._offered(system, "#ComputerSystem.Reset")
+        target = own_action(place, named, "ComputerSystem.Reset")
+        if target is None:
+            raise KvmError("action_failed", "Nothing was done: the controller gave a place for the server's restart that is not among the server's own actions")
         kind = next((one for one in wanted if not offered or one in offered), None)
         if kind is None:
             # Nothing is set where it could not be carried out: the server is left as it is.
@@ -4085,7 +4125,7 @@ class RedfishDevice(Device):
         """What a read of the computer says of its virtual media: where it keeps them, the "Cd" boot target, the override."""
         self._cd_target = "Cd" in boot_targets(system)
         self._override_seen = boot_override(system)
-        self._system_media = link(_dig(system, "VirtualMedia", "@odata.id"))
+        self._system_media = own_media(link(_dig(system, "VirtualMedia", "@odata.id")), self._places)
 
     async def _media_look(self, system: dict[str, Any], urgent: bool = False, force: bool = False) -> None:
         """The drive, read at a look at the server (every MEDIA_LOOK_EVERY seconds; `force`: now), for the tile. A read that
@@ -4157,7 +4197,8 @@ class RedfishDevice(Device):
                 if ex is RETIRED or not guessed:
                     raise
                 continue  # (not there: AMI's lists none while its remote media is off)
-            places = [place for one in listed(members)[:MOST_DRIVES] if isinstance(one, dict) and (place := link(one.get("@odata.id")))]
+            # (A drive is one the collection lists directly under itself: `lies_under`.)
+            places = [place for one in listed(members)[:MOST_DRIVES] if isinstance(one, dict) and (place := lies_under(link(one.get("@odata.id")), collection, True))]
             places.sort(key=lambda place: "cd" not in place.rstrip("/").rsplit("/", 1)[-1].lower())  # (AMI's CD1, CD2, ... first)
             for place in places:
                 drive = await self._get(place, urgent, vital=False)
@@ -4268,6 +4309,10 @@ class RedfishDevice(Device):
         switch = self._controller.get("rmedia")
         if switch is None:
             raise KvmError("no_virtual_media", "Nothing was sent: the server's controller lists no virtual CD-ROM drive.", 404)
+        manager = self._places.get("manager")
+        if manager is None or own_action(manager, switch, "Oem/AMIVirtualMedia.EnableRMedia") is None:
+            # (Its manager's own action, or nothing: see `own_action`.)
+            raise KvmError("action_failed", "Nothing was sent: the controller gave a place for switching its remote media on that is not among its own actions")
         try:
             reply = await self._request("POST", switch, urgent=True, still=still, command=True, json={"RMediaState": "Enable"}, timeout=MEDIA_WAITS)
         except KvmError as ex:
@@ -4425,6 +4470,12 @@ class RedfishDevice(Device):
             if lending is not None and lending.name == image and holds(now, lending.token, (lending.name, lending.url_name)):
                 return "It was in the server's virtual CD-ROM drive already."
             raise KvmError("busy", f"Another image is in the server's virtual CD-ROM drive ({image_said(now)}): unmount it first. Nothing was sent.", 409)
+        # (Its drive's own action, or nothing: before anything is lent, so that no address or password is made for it.)
+        target = own_action(place, link(_dig(now, "Actions", "#VirtualMedia.InsertMedia", "target")), "VirtualMedia.InsertMedia")
+        if target is None:
+            # (Remote media switched on for this mount stays on, and is said: the switch is a command, as any.)
+            refusal = "the controller gave a place for putting it in that is not among its drive's own actions"
+            raise KvmError("action_failed", f"Nothing was mounted: {refusal}. {note}" if note else NOT_ITS_OWN.format("its drive's"))
         addresses = await addresses_of(self.spec.base_url)
         if not addresses:
             raise KvmError("action_failed", "Nothing was sent: the address of the server's controller could not be looked up, and its image is served to that address alone.", 409)
@@ -4440,7 +4491,6 @@ class RedfishDevice(Device):
                 body["TransferMethod"] = "Stream"  # (read from qKVM while it is mounted, not copied: nothing to copy it to)
         if lending.credentials is not None:
             body.update(UserName=lending.credentials[0], Password=lending.credentials[1])
-        target = link(_dig(now, "Actions", "#VirtualMedia.InsertMedia", "target")) or f"{place.rstrip('/')}/Actions/VirtualMedia.InsertMedia"
         try:
             reply = await self._request("POST", target, urgent=True, still=still, command=True, json=body, timeout=MEDIA_WAITS)
         except KvmError as ex:
@@ -4525,7 +4575,9 @@ class RedfishDevice(Device):
         shown = self._drive_said(drive)
         if shown["image"] != image:
             raise KvmError("changed", f"Another image is in the server's virtual CD-ROM drive now ({shown['name']}): nothing was taken out. Look again.", 409)
-        target = link(_dig(drive, "Actions", "#VirtualMedia.EjectMedia", "target")) or f"{place.rstrip('/')}/Actions/VirtualMedia.EjectMedia"
+        target = own_action(place, link(_dig(drive, "Actions", "#VirtualMedia.EjectMedia", "target")), "VirtualMedia.EjectMedia")
+        if target is None:
+            raise KvmError("action_failed", NOT_ITS_OWN.format("its drive's"))
         try:
             reply = await self._request("POST", target, urgent=True, still=still, command=True, json={}, timeout=MEDIA_WAITS)
         except KvmError as ex:

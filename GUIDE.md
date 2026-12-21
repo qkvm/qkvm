@@ -194,7 +194,12 @@ The first visit walks you through four steps:
     screen was not seen to change"; or that it stayed dark), never that it was not carried out:
     look at the machine before pressing again. Where the screen cannot be read just before the
     press (a stock PiKVM nobody is watching, whose video is stopped), the reset is done when the
-    button is let go, as before. The tile says *Power on* or *Power off* by the board; with no picture and the board
+    button is let go, as before. On a KVM with several inputs its switch is read beside the
+    picture just before the press, and again after it, and a change is taken for the restart only
+    while the same input is on screen: where another computer comes onto the screen, or the
+    switch does not say which is on it, the answer says so ("another computer came onto its
+    screen"; "its switch did not say which computer is on it"). It is the computer on screen at
+    the press whose screen is judged, though the board may be wired to another. The tile says *Power on* or *Power off* by the board; with no picture and the board
     saying off, that the computer is off or asleep (a computer asleep may put its power light
     out, and the board then says off: a real one did). Where the board says off beside a picture,
     it says *Power unknown*, and why (its footer's tooltip, and the enlarged view's *Details*):
@@ -1869,7 +1874,7 @@ selection, not from a view.
 | `text` | type text | `"text": "...", "enter": true` (up to 2000 characters, US keyboard layout; on a JetKVM, the layout it says its computer uses, and 422 `invalid` before anything is typed for a character that layout cannot type) | `text` |
 | `custom` | a saved action | `"custom_id": "..."`, and `"custom_changed"`: the action's `changed` as it was listed, refused with 409 `changed` if it was edited since, or edited or removed while it waited for what the last holder of the keyboard had down to be let go of (saved text is typed by people only: a token that types it could read it back off the screen) | `keys` or `text` |
 | `atx_power`, `atx_power_long` | press the power button, hold it; answered once the button is let go, and where it must switch the computer on (or off) once that is seen; the KVM's refusal (a 4xx) is 502 `action_failed`, anything else that is not its yes 504 `timeout` or 502 `dropped` (it may have pressed), after which a press of the board's (or a Fingerbot's) is 409 `busy` for eight seconds and the button's hold | | `power` |
-| `atx_reset` | press reset; an answer that is neither yes nor no as for the power button; on a KVM with the kvmd interface answered once its screen is seen to change, and where it is not within twenty seconds, done with a `"note"` that says it was pressed and the restart not seen (see *Power* under [Using it](#using-it)) | | `reset` |
+| `atx_reset` | press reset; an answer that is neither yes nor no as for the power button; on a KVM with the kvmd interface answered once its screen is seen to change, and where it is not within twenty seconds, done with a `"note"` that says it was pressed and the restart not seen, or, on a KVM with several inputs, that another computer came onto its screen or its switch did not say which is on it (see *Power* under [Using it](#using-it)) | | `reset` |
 | `fingerbot_power`, `fingerbot_power_long` | a Fingerbot presses the power button for half a second, or holds it for eight, as hard as the machine's `fingerbot_strength` says; answered once the KVM has said the Fingerbot took the press and the press's own time is over (some three and eleven seconds); the KVM's refusal ("Failed to click") is 502 `action_failed`, anything else that is not its yes 504 `timeout` or 502 `dropped` (it may have pressed), after which a press is 409 `busy` for as long as that one can last; 422 `invalid` where the KVM said no Fingerbot is paired | | `fingerbot` |
 | `power_on`, `power_off` | a server: switch on, or ask it to shut down; one that is so already is left alone and answers `"note": "already on"` or `"already off"` | | `power_state` |
 | `bios_setup` | start into the BIOS setup once, then switch on (if off) or restart (if on); 422 `invalid` with a `"batch"` (one machine at a time); 409 `action_failed` where another boot override, or a boot option that destroys data, is already set | `"watching": true` (as for any action: see below) | `bios_setup` |

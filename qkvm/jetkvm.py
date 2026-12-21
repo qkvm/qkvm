@@ -629,10 +629,12 @@ class JetKvmDevice(Device):
         # was not read (what `identify` says, see the server's connect).
         self._seen: str | None = None
         # Its virtual media as it said it last (getVirtualMediaState), and whether it has any (an older one has no such
-        # question); the images of its own storage as listed last, by name: their size and their time.
+        # question); the images of its own storage as listed last, by name: their size and their time (let go where the
+        # drive is read changed, but by this wall's own call: see `_vm_said`), and what the drive was as read last.
         self._vm: dict[str, Any] | None = None
         self._vm_known = False
         self._listed: dict[str, tuple[Any, Any]] = {}
+        self._vm_seen: tuple[Any, ...] | None = None
 
     def takes_over(self, retired: Device) -> None:
         # Somebody opened the JetKVM's own console and so took its one viewer: the wall stepped aside, and
@@ -1027,6 +1029,9 @@ class JetKvmDevice(Device):
     def _start(self) -> _Session:
         """Begin connecting unless that is already under way."""
         if self._task is None or self._task.done():
+            # (What was done to it while no connection was held, at its own page say, was not seen: its images are
+            # given no hash till they are listed again over this one. See `_vm_said`.)
+            self._listed = {}
             self._session = _Session()
             self._task = asyncio.create_task(self._run(self._session))
         assert self._session is not None
@@ -1148,6 +1153,10 @@ class JetKvmDevice(Device):
             if session.had_down:
                 self._leftover.down = True  # (the next connection says "nothing down" first)
             session.pressing.clear()
+            if session is self._session:
+                # (What is done to it while no connection is held, at its own page say, is not seen: its images are
+                # given no hash from here, an unmount asked before it is connected again too. See `_vm_said`.)
+                self._listed = {}
             if session.keeping is not None:
                 session.keeping.cancel()
             for _, waiting in session.echoes_due:
@@ -1575,6 +1584,7 @@ class JetKvmDevice(Device):
                 return
             log.info("%s: in use from another browser", self.label)
             session.taken = self._displaced = True
+            self._listed = {}  # (what its own page does to its images and its drive is not seen: see `_vm_said`)
             self._status = {"state": "busy", "error": IN_USE.as_dict(), "kind": self.kind}
             self._status_at = time.monotonic()
             self._let_go_at_hand_over(session)
@@ -2729,13 +2739,23 @@ class JetKvmDevice(Device):
     def media_offer(self) -> MediaOffer | None:
         return self._media_offer("reset" in self.abilities())
 
-    def _vm_said(self, said: Any) -> None:
-        """What getVirtualMediaState answered (a KvmError where it did not): kept, and whether the JetKVM has the methods."""
+    def _vm_said(self, said: Any, ours: bool = False) -> None:
+        """What getVirtualMediaState answered (a KvmError where it did not): kept, and whether the JetKVM has the methods.
+        Where the drive is read changed from the last reading, the images as listed last are let go, unless `ours` (this
+        wall's own call changed it, or listed the images just before): a file of the same name and size may have been put
+        there since, at the JetKVM's own page, and mounted, and its time is listed only by a new listing (`_files`). Till
+        then the drive's image is given no hash (`media_now`). They are let go too where the drive may have changed
+        unseen: when its own page takes the wall's one viewer, when the wall's connection to it ends (`_run`), and
+        when it is made anew (`_start`)."""
         if isinstance(said, KvmError):
             if said.code == "action_failed" and said.message == "Method not found":
                 self._vm_known, self._vm = False, None
             return  # (anything else: no answer, and what was known stays)
         self._vm_known, self._vm = True, said if isinstance(said, dict) else None
+        seen = tuple(said.get(one) for one in ("source", "mode", "filename", "size")) if isinstance(said, dict) else None
+        if seen != self._vm_seen and not ours:
+            self._listed = {}
+        self._vm_seen = seen
 
     def media_now(self) -> dict[str, Any] | None:
         vm = self._vm
@@ -2754,9 +2774,10 @@ class JetKvmDevice(Device):
         sha = MEDIA_NOTES.hash_of(self._media_key, image, *stamp) if stamp is not None else None
         return {"drive": drive, "image": image, "name": name, "where": None, "read_only": True, "first": None, "by": by, "at": at, "sha256": sha}
 
-    async def _vm_asked(self, session: _Session) -> dict[str, Any] | None:
+    async def _vm_asked(self, session: _Session, ours: bool = False) -> dict[str, Any] | None:
+        """The drive, read now (`ours`: see `_vm_said`)."""
         said = await self._call(session, "getVirtualMediaState")
-        self._vm_said(said)
+        self._vm_said(said, ours)
         return self._vm
 
     async def _files(self, session: _Session) -> tuple[list[dict[str, Any]], int]:
@@ -2818,7 +2839,7 @@ class JetKvmDevice(Device):
             raise KvmError("changed", f"{image} is not on the JetKVM's own storage any more: look again.", 409)
         if drive == "cd" and isinstance(found.get("size"), int) and (small := too_small_for_a_cd(image, found["size"], "a disk")):
             raise small
-        await self._vm_asked(session)
+        await self._vm_asked(session, ours=True)  # (its images listed just now)
         now = self.media_now()
         if now is not None:
             if (now["image"], now["drive"]) == (image, drive):
@@ -2834,7 +2855,7 @@ class JetKvmDevice(Device):
             raise
         MEDIA_NOTES.mounted_by(self._media_key, image, by)
         self._status_at = 0.0
-        await self._vm_asked(session)
+        await self._vm_asked(session, ours=True)  # (changed by its own mount, of an image listed in this call)
         now = self.media_now()
         if now is None or (now["image"], now["drive"]) != (image, drive):
             raise KvmError("action_failed", "The JetKVM does not say it has the image in its drive as it was asked: look at it on its own page.")
@@ -2867,7 +2888,7 @@ class JetKvmDevice(Device):
             raise
         MEDIA_NOTES.mounted.pop(self._media_key, None)
         self._status_at = 0.0
-        if await self._vm_asked(session) is not None:
+        if await self._vm_asked(session, ours=True) is not None:  # (changed by its own unmount)
             raise KvmError("action_failed", "The JetKVM says the image is still in its drive: look at it on its own page.")
         return None
 
@@ -2879,7 +2900,7 @@ class JetKvmDevice(Device):
         images, _ = await self._files(session)
         if not any(one["id"] == image for one in images):
             raise AlreadySo("it was not on the JetKVM any more")
-        await self._vm_asked(session)
+        await self._vm_asked(session, ours=True)  # (its images listed just now)
         if (now := self.media_now()) is not None and now["image"] == image:
             raise KvmError("busy", f"{image} is mounted: unmount it first.", 409)
         if still is not None and not still():

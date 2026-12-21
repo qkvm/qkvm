@@ -457,12 +457,16 @@ def test_while_nobody_looks_frames_are_let_go_of_and_the_screen_is_whole_again_w
             await asyncio.sleep(0.5)
             assert client.drawing is False and client.frames == drawn and client.stale
             assert client.updates > updates  # (they came all the same)
+            asked = len(server.state.requests)
             await device.snapshot(640, fresh=0)  # somebody looks again
             async with asyncio.timeout(10):
                 while client.frames == drawn:
                     await asyncio.sleep(0.02)
             assert client.drawing is True and not client.stale
-            assert server.state.requests[-1][0] is False  # asked for the whole screen, not for what changed
+            # Asked for the whole screen after the look, not for what changed. (Not the last request: it asks again for what
+            # changed every LOOK_PACE, and on a loaded machine this line's turn may come after the next one, as on a hosted
+            # runner on 2026-12-14.) The whole of it: a heartbeat asks for one pixel, not incrementally, too.
+            assert (False, 0, 0, 64, 48) in server.state.requests[asked:], server.state.requests[asked:]
         finally:
             await device.close()
 

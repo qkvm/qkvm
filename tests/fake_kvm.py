@@ -85,6 +85,12 @@ class FakeState:
     # (its firmware's screen), its signal staying up, as a real one's HDMI did through its restart (2026-11-16).
     restarts_to: bytes = b""
     restart_after: float = 0.0
+    # Set: a reset of the computer while it is on takes its signal to this at that moment (a screen that goes dark through a
+    # restart, or a dark one that comes on); and, with `rests_after_restart` set, its streamer says its state so many times
+    # more from then on, and then nothing (stopped: `streamer: null`, as stock kvmd's is once nobody holds it).
+    restart_signal: bool | None = None
+    rests_after_restart: int | None = None
+    streamer_answers_left: int | None = None  # (set at that moment: what the streamer still says before it stops)
     word_was: bool = True  # (what the word says until `word_until`)
     word_until: float = 0.0
     held_over: int = 0  # presses that came while the board held another
@@ -153,6 +159,10 @@ class FakeState:
     token_reply: str | None = None  # a session token of the device's choosing, instead of a sound one
     stall: float = 0.0  # seconds every request is left unanswered for; set back to 0 to let them go
     slow_snapshot: float = 0.0  # seconds a snapshot takes
+    # Set: the next pictures asked for are each held this many seconds more (one value a picture, in turn), and are the
+    # picture as it was when it was asked: a viewer's picture that a slow line hands back late.
+    snapshot_holds: list[float] = field(default_factory=list)
+    snapshots_at: list[float] = field(default_factory=list)  # (time.monotonic()) when each request for a picture came
     slow_login: float = 0.0  # seconds a login takes
     slow_action: float = 0.0  # seconds a power button takes to be answered
     slow: dict[str, float] = field(default_factory=dict)  # path -> seconds that one takes
@@ -171,6 +181,7 @@ class FakeState:
     # comes instead of kvmd's word: a page of something in front of it, kvmd's word of another trouble), or "cut" (an answer
     # that breaks off on its way).
     switch_reply: str = ""
+    switch_holds: float = 0.0  # seconds its switch takes to answer (0.4.2)
     keyboard_online: bool = True  # what it says of the keyboard it is to the computer (a cable that is out: False)
     # Whether its mouse is absolute (stock kvmd's default) or relative (a real Comet was set to "usb_rel": `mouse.absolute`
     # false in its /api/hid). kvmd drops a move of the other kind: counted in `pointer_dropped` (every event is in `hid`
@@ -226,6 +237,8 @@ class FakeState:
     msd_size: int = 8_000_000_000
     msd_free: int = 6_000_000_000
     msd_drive: dict[str, Any] = field(default_factory=lambda: {"image": None, "connected": False, "cdrom": True, "rw": False})
+    msd_times: bool = True  # False: it lists its images, and the one in its drive, without their times (no `mod_ts`)
+    msd_drive_says: dict[str, Any] = field(default_factory=dict)  # what the drive says of its image instead of what the list says
     msd_sharing: bool = False  # GL.iNet's File Sharing on: its whole storage open to the machine, read-write
     msd_events: bool = True  # its line for events says `msd` (False: one that does not)
     msd_writing: str | None = None  # the image being written now
@@ -457,7 +470,11 @@ def make_fake_kvm(state: FakeState) -> FastAPI:
     async def snapshot(request: Request) -> Response:
         query = dict(request.query_params)
         state.snapshot_queries.append(query)
-        await pause(state.slow_snapshot)
+        state.snapshots_at.append(time.monotonic())
+        picture, held = state.picture, state.snapshot_holds.pop(0) if state.snapshot_holds else None
+        await pause(state.slow_snapshot + (held or 0.0))
+        if held is None:
+            picture = state.picture  # (as it is when it is answered; a held one is as it was when asked)
         if state.idle_until_viewer and not streaming():
             return error("UnavailableError", 503)
         if "preview" in query:
@@ -472,7 +489,7 @@ def make_fake_kvm(state: FakeState) -> FastAPI:
             await pause(state.no_signal_snapshot)
             return error("UnavailableError", 503, "Service Unavailable")
         return Response(
-            state.picture or fake_frame(width, height, colour if signal else (60, 60, 60), int(time.time() * 4)),
+            picture or fake_frame(width, height, colour if signal else (60, 60, 60), int(time.time() * 4)),
             media_type=state.picture_type,
             headers={"X-UStreamer-Online": "true" if signal else "false"},
         )
@@ -481,11 +498,14 @@ def make_fake_kvm(state: FakeState) -> FastAPI:
     async def streamer() -> Any:
         resolution = {"width": state.width, "height": state.height}
         source = {"online": state.signal, "captured_fps": 60, "resolution": resolution}
+        stopped = state.streamer_answers_left is not None and state.streamer_answers_left <= 0  # (rests_after_restart)
+        if state.streamer_answers_left is not None and not stopped:
+            state.streamer_answers_left -= 1
         if state.stock:
             # Its streamer runs only while somebody holds /api/ws open with the stream: until then it is nothing at all.
             running = {"encoder": {"type": "CPU", "quality": 80}, "source": {**source, "captured_fps": 30, "desired_fps": 30}}
-            return ok({"features": {"h264": True, "quality": True, "resolution": False}, "streamer": running if streaming() else None})
-        return ok({"streamer": {"hdmi": {"signal": state.signal}, "source": source}})
+            return ok({"features": {"h264": True, "quality": True, "resolution": False}, "streamer": running if streaming() and not stopped else None})
+        return ok({"streamer": None if stopped else {"hdmi": {"signal": state.signal}, "source": source}})
 
     @app.get("/api/info")
     async def info() -> Any:
@@ -544,9 +564,12 @@ def make_fake_kvm(state: FakeState) -> FastAPI:
         elif button == "power" and was_on and state.shuts_down_after is not None:
             await pause(state.shuts_down_after)
             power_to(False)
-        elif button == "reset" and was_on and state.restarts_to:
+        elif button == "reset" and was_on and (state.restarts_to or state.restart_signal is not None):
             await pause(state.restart_after)
-            state.picture = state.restarts_to
+            # (All at once: nothing it answers meanwhile has the one and not the other.)
+            state.picture = state.restarts_to or state.picture
+            state.signal = state.signal if state.restart_signal is None else state.restart_signal
+            state.streamer_answers_left = state.rests_after_restart
 
     def board(overlapping: bool) -> dict[str, Any]:
         """The board's state as it says it, at /api/atx and on the line for events alike; "no board, off" where it is answering somebody else."""
@@ -685,6 +708,8 @@ def make_fake_kvm(state: FakeState) -> FastAPI:
     @app.get("/api/switch")
     async def switch() -> Any:
         # Shaped like kvmd/apps/kvmd/switch/state.py in GL.iNet's published firmware source.
+        if state.switch_holds > 0:
+            await asyncio.sleep(state.switch_holds)
         if state.switch_fails > 0:
             state.switch_fails -= 1
             return PlainTextResponse("502 Bad Gateway", status_code=502)
@@ -764,6 +789,8 @@ def make_fake_kvm(state: FakeState) -> FastAPI:
             images.update({name: {**{key: state.msd_images[name][key] for key in ("removable", "mod_ts")}, "complete": False, "size": max(0, state.msd_images[name]["size"] - 65536)} for name in late if name in state.msd_images})
         if state.msd_size_said is not None:
             images = {name: {**about, "size": state.msd_size_said} for name, about in images.items()}
+        if not state.msd_times:
+            images = {name: {key: value for key, value in about.items() if key != "mod_ts"} for name, about in images.items()}
         drive = state.msd_drive
         image = drive["image"]
         said = {
@@ -773,7 +800,7 @@ def make_fake_kvm(state: FakeState) -> FastAPI:
                 "downloading": None, "uploading": None if state.msd_writing is None else {"name": state.msd_writing, "size": 0, "written": 0},
             },
             "drive": {
-                "image": None if image is None else {"name": image, **images.get(image, {"complete": True, "removable": True, "size": 0, "mod_ts": 0.0}), "in_storage": True},
+                "image": None if image is None else {"name": image, **images.get(image, {"complete": True, "removable": True, "size": 0, "mod_ts": 0.0}), "in_storage": True, **state.msd_drive_says},
                 "connected": drive["connected"], "cdrom": drive["cdrom"], "rw": drive["rw"],
             },
         }  # fmt: skip

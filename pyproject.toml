@@ -38,11 +38,14 @@ dependencies = [
     # A JetKVM sends its picture as WebRTC video only: a WebRTC client and, with it, a video decoder.
     # The largest thing here by far, and loaded only once there is a JetKVM on the wall.
     "aiortc==1.17.2",  # decoder isolation uses this reviewed receiver interface (video.AIORTC_REVIEWED)
-    # Its FFmpeg 9.0.2: older ones have known holes (8.1.1: CVE-2026-8461 and seven more). av 19 needs Python 3.12; on 3.11
-    # the newest is 18.1.1, whose FFmpeg 8.1.3 is past the two fixed in 8.1.x. aiortc supplies the upper bound.
-    "av>=19.0.2; python_version >= '3.12'",
+    # Its FFmpeg 9.1, the newest (the 8.1.1 of av 17 has known holes: CVE-2026-8461 and seven more). av 19 needs
+    # Python 3.12; on 3.11 the newest is 18.1.1, whose FFmpeg 8.1.3 is past the two fixed in 8.1.x. aiortc supplies the
+    # upper bound.
+    "av>=19.1.0; python_version >= '3.12'",
     "av>=18.1.1; python_version < '3.12'",
-    "pylibsrtp>=1.1.0",  # decrypts a JetKVM's media; 1.0.0 links an OpenSSL 3.5.4 with known holes (1.1.0: 3.5.9)
+    # Decrypts a JetKVM's media. Its own OpenSSL: 1.0.0 links 3.5.4 and 1.1.0 links 3.5.9, each with known holes; 1.2.0
+    # links 3.5.10 (and libsrtp 2.8.3).
+    "pylibsrtp>=1.2.0",
     # Used through the libraries above; listed to keep out versions with known vulnerabilities.
     "anyio>=4.14.2",
     "idna>=3.15",

@@ -45,7 +45,11 @@ PAST_KNOWN_HOLES = {
         "17.1.0 bundles FFmpeg 8.1.1 (CVE-2026-8461, CVE-2026-30999 and six more fixed by 9.0); 19.0.2 bundles 9.0.2 (Python 3.12 on; "
         "on 3.11, 18.1.1 bundles 8.1.3, past the two fixed in 8.1.x)",
     ),
-    "pylibsrtp": ((1, 1, 0), "1.0.0 links OpenSSL 3.5.4, with every hole fixed since (none known in the ciphers libsrtp calls); 1.1.0 links 3.5.9"),
+    "pylibsrtp": (
+        (1, 2, 0),
+        "1.1.0 links OpenSSL 3.5.9 (13 low advisories fixed by 3.5.10), 1.0.0 links 3.5.4 (those and more), none known in the ciphers "
+        "libsrtp calls; 1.2.0 links 3.5.10 and libsrtp 2.8.3",
+    ),
     "dnspython": ((2, 9, 0), "CVE-2026-114605: excessive CPU in dns.name.from_wire_parser(), reached through aioice's mDNS lookup of a JetKVM's .local candidates"),
 }
 
@@ -164,6 +168,11 @@ def test_a_version_of_two_numbers_is_the_same_as_with_a_third_of_nought(monkeypa
         ("cryptography", "50.0.2", True),
         ("dnspython", "2.9.0", False), ("dnspython", "2.9", False), ("dnspython", "2.9.0.dev0", True),
         ("dnspython", "2.9.0rc1", True), ("dnspython", "2.8.0.post2", True), ("dnspython", "2.8+9", True), ("dnspython", "2.10", False),
+        ("pylibsrtp", "1.2.0", False), ("pylibsrtp", "1.2", False), ("pylibsrtp", "1.1.0", True), ("pylibsrtp", "1.2.0rc1", True),
+        ("pylibsrtp", "1.3", False),
+        # (av by the Python's version: 19.1.0 from 3.12 on, 18.1.1 on 3.11, the newest there is for it.)
+        ("av", "19.1.0", False), ("av", "19.1", False), ("av", "19.0.2", sys.version_info >= (3, 12)),
+        ("av", "19.1.0rc1", sys.version_info >= (3, 12)), ("av", "18.1.1", sys.version_info >= (3, 12)), ("av", "18.1.0", True),
     ],
 )  # fmt: skip
 def test_a_version_below_its_floor_is_named_however_it_is_spelled(name: str, installed: str, older: bool, monkeypatch: pytest.MonkeyPatch) -> None:

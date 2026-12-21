@@ -256,6 +256,142 @@ def test_an_admin_mounts_an_image_its_controller_reads_it_from_qkvm_and_the_tile
         assert (again.status_code, again.json()["note"]) == (200, "nothing was mounted") and bmc.state.media_ejects == 1
 
 
+ELSEWHERE = {
+    "the controller's restart": "{v1}/Managers/{manager}/Actions/Manager.Reset",
+    "the server's reset": "{v1}/Systems/{system}/Actions/ComputerSystem.Reset",
+    "another server's drive": "{v1}/Systems/Another/VirtualMedia/CD1/Actions/VirtualMedia.InsertMedia",
+}
+
+
+def posted_outside(fake: FakeBmc, since: int, own: str) -> list[str]:
+    """The POSTs to an action since `since` that are not under `own` (a resource's path) and its /Actions/."""
+    return [one for one in fake.state.requests[since:] if one.startswith("POST ") and "/Actions/" in one and not one[5:].startswith(own.rstrip("/") + "/Actions/")]
+
+
+@pytest.mark.parametrize("elsewhere", list(ELSEWHERE))
+def test_an_image_is_put_in_only_among_the_drives_own_actions(tmp_path: Path, images: Path, bmc: FakeBmc, elsewhere: str) -> None:
+    # A drive that names, for InsertMedia, another resource's action: nothing is sent there, and nothing is lent (no
+    # address, no password).
+    bmc.state.insert_target = ELSEWHERE[elsewhere]
+    with Wall(tmp_path / "wall") as live:
+        admin = live.browser()
+        device = a_server(admin, bmc)
+        media_settings(admin, images, live.url)
+        before = len(bmc.state.requests)
+        reply = mount(admin, device)
+        outside = posted_outside(bmc, before, "/redfish/v1/Managers/Self/VirtualMedia/CD1")
+        assert outside == [] and bmc.state.actions == [] and bmc.state.media_said == [], (reply.status_code, reply.text, outside, bmc.state.actions)
+        assert (reply.status_code, reply.json()["code"]) == (502, "action_failed"), reply.text
+        assert reply.json()["message"] == "Nothing was sent: the controller gave a place for this that is not among its drive's own actions"
+        assert live.core.served.of(device) is None
+
+
+@pytest.mark.parametrize("elsewhere", ["the controller's restart", "the server's reset"])
+def test_an_image_is_taken_out_only_among_the_drives_own_actions(tmp_path: Path, images: Path, bmc: FakeBmc, elsewhere: str) -> None:
+    # Mounted as usual; then the drive names, for EjectMedia, another resource's action: nothing is sent there.
+    with Wall(tmp_path / "wall") as live:
+        admin = live.browser()
+        device = a_server(admin, bmc)
+        media_settings(admin, images, live.url)
+        assert mount(admin, device).status_code == 200
+        bmc.state.eject_target = ELSEWHERE[elsewhere]
+        before = len(bmc.state.requests)
+        reply = unmount(admin, device)
+        outside = posted_outside(bmc, before, "/redfish/v1/Managers/Self/VirtualMedia/CD1")
+        assert outside == [] and bmc.state.actions == [] and bmc.state.media_ejects == 0, (reply.status_code, reply.text, outside, bmc.state.actions)
+        assert (reply.status_code, reply.json()["code"]) == (502, "action_failed"), reply.text
+
+
+def test_amis_remote_media_is_switched_on_only_among_the_managers_own_actions(tmp_path: Path, images: Path) -> None:
+    # AMI's manager names, for its switch for remote media, the server's reset: nothing is sent there.
+    fake = FakeBmc(BmcState(virtual_media="ami", rmedia_target=ELSEWHERE["the server's reset"])).start()
+    try:
+        with Wall(tmp_path / "wall") as live:
+            admin = live.browser()
+            device = a_server(admin, fake)
+            media_settings(admin, images, live.url)
+            before = len(fake.state.requests)
+            reply = mount(admin, device)
+            outside = posted_outside(fake, before, "/redfish/v1/Managers/Self")
+            assert outside == [] and fake.state.actions == [] and fake.state.rmedia_switches == 0, (reply.status_code, reply.text, outside, fake.state.actions)
+            assert (reply.status_code, reply.json()["code"]) == (502, "action_failed"), reply.text
+            assert live.core.served.of(device) is None
+    finally:
+        fake.stop()
+
+
+def test_amis_remote_media_switched_on_for_a_mount_is_said_where_its_drive_names_another_place(tmp_path: Path, images: Path) -> None:
+    # Its remote media switched on (its own action, a command that stays on), then the drive it shows names, for
+    # InsertMedia, the server's reset: nothing more is sent, and the answer says the switch was turned on.
+    # (The real AMI board of the plain HTTP mount below: its CD1 shows once its remote media is switched on.)
+    fake = FakeBmc(BmcState(virtual_media="ami", ami_standard_drive=True, rmedia_shows_after=0.3, insert_target=ELSEWHERE["the server's reset"])).start()
+    try:
+        with Wall(tmp_path / "wall") as live:
+            admin = live.browser()
+            device = a_server(admin, fake)
+            media_settings(admin, images, live.url)
+            reply = mount(admin, device)
+            assert (reply.status_code, reply.json()["code"]) == (502, "action_failed"), reply.text
+            assert reply.json()["message"] == (
+                "Nothing was mounted: the controller gave a place for putting it in that is not among its drive's own actions. "
+                "Remote media was switched on in the controller's settings for it, and stays on."
+            )
+            assert fake.state.rmedia_switches == 1 and fake.state.media_said == [] and fake.state.actions == []
+            assert live.core.served.of(device) is None
+    finally:
+        fake.stop()
+
+
+# Where a controller says its virtual media are, not under the server's own (BmcState's fields): no drive of its own.
+NOT_ITS_OWN_MEDIA = {
+    "its list names another server's drive": {"drives_at": "{v1}/Systems/Another/VirtualMedia"},
+    "its list names another controller's drive": {"drives_at": "{v1}/Managers/Another/VirtualMedia"},
+    "its controller links another server's list": {"media_at": "{v1}/Systems/Another/VirtualMedia"},
+    "its computer links another server's list": {"media_under": "system", "media_at": "{v1}/Systems/Another/VirtualMedia"},
+}
+
+
+@pytest.mark.parametrize("where", list(NOT_ITS_OWN_MEDIA))
+def test_an_image_is_put_only_in_a_drive_of_the_servers_own(tmp_path: Path, images: Path, where: str) -> None:
+    # A drive is taken only where its list lies under the server's computer or its controller, and the drive directly
+    # in that list: else an image, with its address and password, could go to another server's drive, whose actions are
+    # its own. No image is sent, nothing is lent, and nothing is pressed; at most its own controller is asked to switch
+    # its remote media on (AMI's way, for a controller whose root says AMI and that shows no drive).
+    fake = FakeBmc(BmcState(virtual_media="standard", **NOT_ITS_OWN_MEDIA[where])).start()
+    try:
+        with Wall(tmp_path / "wall") as live:
+            admin = live.browser()
+            device = add(admin, fake.url)
+            admin.machine = admin.get("/api/v1/wall").json()["devices"][0]["name"]
+            wait_until(lambda: status_of(admin, device)["state"] == "online", "the server was never looked at", 10)
+            media_settings(admin, images, live.url)
+            before = len(fake.state.requests)
+            reply = mount(admin, device)
+            sent = [one for one in fake.state.requests[before:] if not one.startswith("GET ")]
+            outside = [one for one in sent if not one.startswith("POST /redfish/v1/Managers/Self/Actions/")]
+            assert outside == [] and fake.state.media_said == [] and fake.state.actions == [], (reply.status_code, reply.text, sent)
+            assert reply.status_code in (404, 502, 504), reply.text
+            assert live.core.served.of(device) is None
+            assert not fake.state.media_inserted
+    finally:
+        fake.stop()
+
+
+def test_a_servers_computer_may_link_its_controllers_list_of_virtual_media(tmp_path: Path, images: Path) -> None:
+    # Its own controller's list, linked from the computer: the server's own, and used.
+    fake = FakeBmc(BmcState(virtual_media="standard", media_under="system", media_at="{v1}/Managers/{manager}/VirtualMedia")).start()
+    try:
+        with Wall(tmp_path / "wall") as live:
+            admin = live.browser()
+            device = a_server(admin, fake)
+            media_settings(admin, images, live.url)
+            reply = mount(admin, device)
+            assert reply.status_code == 200, reply.text
+            assert fake.state.media_inserted and len(fake.state.media_said) == 1
+    finally:
+        fake.stop()
+
+
 def test_a_server_starts_from_its_image_once_or_until_it_is_unmounted(tmp_path: Path, images: Path, bmc: FakeBmc) -> None:
     bmc.state.media_fetch = False  # (not read back: this wall answers in-process, at no address)
     with wall(tmp_path) as admin:
@@ -884,3 +1020,28 @@ def test_the_settings_name_a_folder_and_an_address_and_refuse_what_is_neither(tm
         found = admin.get("/api/v1/audit", params={"limit": 50}).json()["entries"]
         assert any(one["event"] == "media_settings_changed" and one["address"] == "https://10.0.0.5:8787" for one in found)
     assert served.address_of("https://kvm.lan:8787") == "https://kvm.lan:8787"
+
+
+LIES_UNDER = {  # (a place, its parent, one step only: what `lies_under` gives)
+    "a drive of its own list": ("/redfish/v1/Managers/Self/VirtualMedia/CD1", "/redfish/v1/Managers/Self/VirtualMedia", True, True),
+    "its list, slashes at the end": ("/redfish/v1/Managers/1/VirtualMedia/", "/redfish/v1/Managers/1/", False, True),
+    "a drive, slashes at the end": ("/redfish/v1/Managers/1/VirtualMedia/2/", "/redfish/v1/Managers/1/VirtualMedia/", True, True),
+    "the parent itself": ("/redfish/v1/Managers/Self", "/redfish/v1/Managers/Self", False, False),
+    "the parent itself, a slash more": ("/redfish/v1/Managers/Self/", "/redfish/v1/Managers/Self", False, False),
+    "a name that begins the same": ("/redfish/v1/Managers/Self2/VirtualMedia", "/redfish/v1/Managers/Self", False, False),
+    "a drive of a list whose name begins the same": ("/redfish/v1/Managers/Self/VirtualMedia2/CD1", "/redfish/v1/Managers/Self/VirtualMedia", True, False),
+    "a drive two steps under": ("/redfish/v1/Managers/Self/VirtualMedia/CD1/More", "/redfish/v1/Managers/Self/VirtualMedia", True, False),
+    "another server's": ("/redfish/v1/Systems/Another/VirtualMedia", "/redfish/v1/Systems/Self", False, False),
+    "nothing": ("", "/redfish/v1/Systems/Self", False, False),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("case", list(LIES_UNDER))
+def test_a_place_lies_under_another_by_whole_steps_of_its_path(case: str) -> None:
+    # The recheck of 0.4.2 (N3): by whole steps, never by the letters it begins with; a slash at the end, as some
+    # controllers put it, is no step of its own.
+    place, parent, one_step, under = LIES_UNDER[case]
+    assert redfish.lies_under(place, parent, one_step) == (place if under else None)
+    places = {"system": "/redfish/v1/Systems/Self", "manager": "/redfish/v1/Managers/Self"}
+    assert redfish.own_media("/redfish/v1/Managers/Self2/VirtualMedia", places) is None
+    assert redfish.own_media("/redfish/v1/Systems/Self/VirtualMedia/", places) == "/redfish/v1/Systems/Self/VirtualMedia/"

@@ -1,5 +1,70 @@
 # Changes
 
+## 0.4.2
+
+A fix release: a server's actions sent only among its own, newer libraries for a JetKVM's video, a reset no longer said
+done by another computer's screen, an image's checksum that follows its image more closely, and the Docker image's
+exceptions renewed, with three more for SQLite. Upgrade with `pip install --upgrade qkvm` or `docker pull qkvm/qkvm:0.4.2`; from 0.3.0 on, the app's own update
+installs it in place, with the libraries it brings.
+
+### Security
+
+- **A server's actions go only among its own.** Where a server's controller names the place of an action (the reset
+  behind the power and reset buttons, Start into BIOS setup and a start from an image, putting an image in its virtual
+  CD-ROM drive or taking it out, AMI's switch for remote media), qKVM sends it there only where that place lies among the
+  actions of the very thing it is for: the server's, the controller's own for its restart, the drive's. The drive must
+  be the server's own too: its list of drives linked from the server or its controller, and lying under it, and the
+  drive under that list. Else nothing is sent, no boot override is set first, no image is offered, and the press says
+  so. Before, a controller, or whatever answers in its place, could name its own restart for a server's reset, a power
+  off, another server's reset or another server's drive, and the press, or the image's address and its password, went
+  there.
+- **pylibsrtp 1.2.0 and PyAV 19.1.0.** pylibsrtp 1.2.0 links OpenSSL 3.5.10, which fixes the 13 low advisories of
+  3.5.9 that 0.4.1's Known named, and libsrtp 2.8.3, which checks a packet's lengths more strictly before it reads it.
+  PyAV 19.1.0 bundles FFmpeg 9.1 and dav1d 1.5.5: qKVM requires it on Python 3.12 and newer, and the Docker image has
+  it; Python 3.11 stays on PyAV 18.1.1. The image's gate holds pylibsrtp's libsrtp and OpenSSL to these versions, and
+  FFmpeg and dav1d to Python 3.11's (8.1.3 and 1.5.4). aiortc stays 1.17.2.
+
+### Fixed
+
+- **A reset is no longer said done by another computer's screen.** On a KVM with several inputs (a GL.iNet Comet or
+  PiKVM with a KVM switch), a change of picture after the press was taken for the restart even where it was another
+  computer, switched to at the KVM. qKVM now reads which input is on screen beside the picture just before the press,
+  and again after it, and takes a change for the restart only while that input still shows; where another computer
+  comes on, or the switch does not say which is on screen (before the press or after), the press says so and asks to
+  look before pressing again. A reset's looks keep their pace however slowly each picture comes (slow pictures
+  stretched them), and the tile's signal state follows the KVM's last word read by a reset's look.
+- **An image's checksum follows its image more closely.** Where a KVM lists its images without their times, an image of
+  the same name and size put there since, on the KVM's own page, was shown with the SHA-256 of the one qKVM carried. Now
+  no time, no checksum; the image in a kvmd KVM's drive has it only where the drive and its list of images say the same
+  size and time; and the image in a JetKVM's drive loses it once the drive is seen changed by anything but qKVM, and
+  whenever the JetKVM's own page takes the wall's one viewer or the wall's connection to it ends, until its images are
+  listed again (its Media box). It is shown, and written in the activity log at an unmount; nothing was
+  decided by it.
+
+### Releasing
+
+- A test of a VNC server's picture read the last request the wall sent, and could fail on a loaded machine though the
+  wall was right; it now looks for the whole-screen request among those sent after the look.
+- The Docker image's three exceptions for SQLite's findings are renewed, and it takes three more for SQLite's
+  findings published since (its command-line shell's .recover command, two in its FTS5 search): six in all (below),
+  as Debian has not fixed them for trixie and calls them minor.
+- The Docker image builds on the newest `python:3.13-slim` (still Python 3.13.18, with Debian's newer packages).
+
+### Known
+
+- The Docker image keeps six exceptions for SQLite's findings (three in its FTS5 search, one in its FTS5 secure
+  delete, one in its session extension, one in its command-line shell, which the image does not have; none reachable
+  from qKVM) until 2027-01-21 or Debian's fixes, whichever comes first. Findings Debian has not fixed for trixie
+  remain in the image, none rated high but those six; the image takes Debian's fixes at every release.
+- On Python 3.11, PyAV 18.1.1's FFmpeg 8.1.3 may still have six holes fixed in FFmpeg 9.0, in decoders qKVM does not
+  open; Python 3.12 or newer, and the Docker image, have FFmpeg 9.1.
+- On a KVM with several inputs, a reset is judged by the screen of the computer on screen at the press, though the
+  KVM's power board may be wired to another (why its tile says *Power unknown*): look at the machine the board is wired
+  to.
+- On a KVM with several inputs, a reset may still be said done where somebody switches to another computer at the KVM's
+  own buttons within a second of the press, and that computer's screen differs: look at the machine after a reset there.
+- The rest of 0.4.1's Known stands.
+
 ## 0.4.1
 
 A security and fix release: the WebRTC library a JetKVM's video goes through moves to aiortc 1.17.2, and with it

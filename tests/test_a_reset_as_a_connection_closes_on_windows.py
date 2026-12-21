@@ -4,6 +4,9 @@ Windows' event loop closes a connection with a shutdown() of its socket first, i
 raises WinError 10054 where a browser or a device had reset the connection already: the loop logged "Exception in callback
 _ProactorBasePipeTransport._call_connection_lost()" with a traceback, three times an hour, about nothing the program did or
 could do. The wall's process lets exactly that case pass; every other error the loop meets is logged as before.
+
+Python 3.14.11 on lets that error pass in the loop itself (gh-160429): the callback logs nothing for it, and the wall
+has nothing to quiet; every other error is still logged. Both kinds of loop are tried on every Windows Python.
 """
 
 from __future__ import annotations
@@ -89,24 +92,60 @@ def an_error_elsewhere(fails: Callable[[int], Any]) -> None:
     asyncio.run(run())
 
 
+def lets_resets_pass(callback: Any) -> bool:
+    """Whether the loop's own connection-lost callback lets a ConnectionError of its socket's shutdown() pass itself, as
+    Python 3.14.11 on does (gh-160429): its code names that error. (Not by what is logged: a reset this test failed to make
+    must not pass for such a Python.)"""
+    return "ConnectionError" in callback.__code__.co_names
+
+
+def as_3_14_11_call_connection_lost(self: Any, exc: Exception | None) -> None:
+    """The loop's connection-lost callback as Python 3.14.11 has it (gh-160429): a ConnectionError of the socket's
+    shutdown() is let pass, the other end having reset the connection already."""
+    if self._called_connection_lost:
+        return
+    try:
+        self._protocol.connection_lost(exc)
+    finally:
+        if hasattr(self._sock, "shutdown") and self._sock.fileno() != -1:
+            try:
+                self._sock.shutdown(socket.SHUT_RDWR)
+            except ConnectionError:
+                pass
+        self._sock.close()
+        self._sock = None
+        server = self._server
+        if server is not None:
+            server._detach(self)
+            self._server = None
+        self._called_connection_lost = True
+
+
 def errors(caplog: pytest.LogCaptureFixture) -> list[str]:
     found = [f"{record.getMessage()} {record.exc_info[1]!r} {record.exc_info[1].__context__!r}" for record in caplog.records if record.name == "asyncio" and record.levelno >= logging.ERROR and record.exc_info and record.exc_info[1]]
     caplog.clear()
     return found
 
 
-def test_a_reset_as_a_connection_closes_is_no_error_in_the_wall_and_every_other_error_still_is(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize("loop", ["of this Python", "as from 3.14.11"])
+def test_a_reset_as_a_connection_closes_is_no_error_in_the_wall_and_every_other_error_still_is(loop: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     from asyncio import base_events, proactor_events
 
     # (What the wall's process sets is set for this test alone: the loop's own handler is put back after it.)
     monkeypatch.setattr(proactor_events.BaseProactorEventLoop, "default_exception_handler", base_events.BaseEventLoop.default_exception_handler, raising=False)
+    if loop == "as from 3.14.11":
+        monkeypatch.setattr(proactor_events._ProactorBasePipeTransport, "_call_connection_lost", as_3_14_11_call_connection_lost)
+    passes = lets_resets_pass(proactor_events._ProactorBasePipeTransport._call_connection_lost)
     caplog.set_level(logging.ERROR, logger="asyncio")
     gone = socket.socket()
     gone.close()
     with a_reset_connection() as reset:
         closed(reset.recv)
         said = errors(caplog)
-        assert len(said) == 1 and "_call_connection_lost" in said[0] and "ConnectionResetError(10054" in said[0], said  # (as it comes: the soak's line)
+        if passes:
+            assert said == [], said  # (the loop lets it pass itself: there is nothing for the wall to quiet)
+        else:
+            assert len(said) == 1 and "_call_connection_lost" in said[0] and "ConnectionResetError(10054" in said[0], said  # (as it comes: the soak's line)
 
         # As the wall's process starts (the starter's child), the program proper stood in for.
         import qkvm.cli
@@ -130,4 +169,7 @@ def test_a_reset_as_a_connection_closes_is_no_error_in_the_wall_and_every_other_
         # callback's finally then replaced (it is the 10054's __context__): logged, as ever.
         closed(reset.recv, Failing)
         said = errors(caplog)
-        assert len(said) == 1 and "ConnectionResetError(10054" in said[0] and "the program's own error" in said[0], said
+        if passes:  # (the loop let the 10054 pass: the program's error is logged by itself)
+            assert len(said) == 1 and "the program's own error" in said[0] and "10054" not in said[0], said
+        else:
+            assert len(said) == 1 and "ConnectionResetError(10054" in said[0] and "the program's own error" in said[0], said

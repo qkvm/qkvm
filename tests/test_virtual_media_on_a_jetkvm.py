@@ -274,6 +274,142 @@ def test_an_image_is_carried_into_the_jetkvm_after_it_is_asked_which_it_is(live_
     assert jet.state.media_never == []
 
 
+def test_an_image_listed_without_its_time_is_given_no_hash(live_wall: Wall, jet: FakeJetKvm) -> None:
+    # A JetKVM that lists its files without their times: one of the same name and size put there since, on its own page,
+    # would be given the hash of the one qKVM carried. So neither is: what passed is said once, by the upload's answer.
+    jet.state.times = False
+    admin, device = ready(live_wall, jet)
+    size = 3_000_000
+    reply = upload(admin, device, pieces(size), length=size)
+    assert reply.status_code == 200, reply.text
+    assert reply.json()["sha256"] == hash_of(size)
+    jet.state.files["new.iso"]["sha256"] = hash_of(size, seed=b"another")  # (put there since, of the same size)
+    assert next(one for one in admin.get(media(device)).json()["images"] if one["id"] == "new.iso")["sha256"] is None
+    assert mount(admin, device, image="new.iso").status_code == 200
+    assert admin.get(media(device)).json()["mounted"]["sha256"] is None
+
+
+def test_an_image_put_in_its_place_at_the_jetkvms_own_page_is_given_no_hash(live_wall: Wall, jet: FakeJetKvm) -> None:
+    # qKVM carried new.iso; then, at the JetKVM's own page, another image of that name and size (a later time, other
+    # bytes) is put in its place and mounted, and the wall's Media box is not opened. The tile, and the activity log at
+    # an unmount, are not to name the hash of the one qKVM carried: the drive read changed lets the old listing go.
+    admin, device = ready(live_wall, jet)
+    size = 3_000_000
+    reply = upload(admin, device, pieces(size), length=size)
+    assert reply.status_code == 200, reply.text
+    carried = reply.json()["sha256"]
+    assert carried == hash_of(size)
+    jet.state.files["new.iso"] = {"size": size, "createdAt": "2026-12-21T10:00:00.000000+00:00", "sha256": hash_of(size, seed=b"another")}
+    jet.state.mounted = {"source": "Storage", "mode": "CDROM", "filename": "new.iso", "size": size}
+
+    def tile() -> dict[str, Any]:
+        return admin.get("/api/v1/status").json()[device].get("media") or {}
+
+    wait_until(lambda: tile().get("image") == "new.iso", "the tile never showed the image mounted at the JetKVM's page", 15)
+    assert tile()["sha256"] is None
+    assert unmount(admin, device, image="new.iso").status_code == 200
+    (entry,) = (one for one in live_wall.audit(admin, "media_unmounted") if one["event"] == "media_unmounted")
+    assert entry.get("sha256") is None, entry
+
+
+def test_an_image_swapped_while_the_jetkvms_own_page_holds_its_viewer_is_given_no_hash(live_wall: Wall, jet: FakeJetKvm) -> None:
+    # The recheck of 0.4.2: qKVM carried new.iso and mounted it; the JetKVM's own page takes the wall's one viewer, and
+    # there the image is taken out, deleted, another of the same name and size put in its place and mounted the same
+    # way; the wall is asked back. Its drive reads as before, but what was done there was not seen: no hash is said of
+    # it, in the tile or in the activity log at an unmount, till its images are listed again.
+    admin, device = ready(live_wall, jet)
+    size = 3_000_000
+    reply = upload(admin, device, pieces(size), length=size)
+    assert reply.status_code == 200, reply.text
+    carried = reply.json()["sha256"]
+    assert mount(admin, device, image="new.iso").status_code == 200
+
+    def tile() -> dict[str, Any]:
+        return dict(admin.get("/api/v1/status").json()[device])
+
+    wait_until(lambda: (tile().get("media") or {}).get("sha256") == carried, "the tile never named the carried image's hash")
+    was = dict(jet.state.mounted or {})
+    jet.hand_over()  # (its own page takes the viewer)
+    wait_until(lambda: tile().get("state") == "busy", "the wall never stepped aside")
+    jet.state.mounted = None
+    jet.state.files["new.iso"] = {"size": size, "createdAt": "2026-12-21T10:00:00.000000+00:00", "sha256": hash_of(size, seed=b"another")}
+    jet.state.mounted = was
+    assert admin.post(f"/api/v1/devices/{device}/actions", json={"action": "resume"}).status_code == 200
+    wait_until(lambda: tile().get("state") == "online" and (tile().get("media") or {}).get("image") == "new.iso", "the wall never came back", 30)
+    assert tile()["media"]["sha256"] is None
+    assert unmount(admin, device, image="new.iso").status_code == 200
+    (entry,) = (one for one in live_wall.audit(admin, "media_unmounted") if one["event"] == "media_unmounted")
+    assert entry.get("sha256") is None, entry
+
+
+@pytest.fixture
+def let_go_soon(monkeypatch: pytest.MonkeyPatch) -> list[jetkvm.JetKvmDevice]:
+    """The JetKVM drivers the wall makes, as they are made; and the wall lets a JetKVM's connection go two seconds after
+    nobody looks (UNWATCHED), not five minutes."""
+    made: list[jetkvm.JetKvmDevice] = []
+    real = jetkvm.JetKvmDevice.__init__
+
+    def noted(self: jetkvm.JetKvmDevice, *args: Any, **kwargs: Any) -> None:
+        real(self, *args, **kwargs)
+        made.append(self)
+
+    monkeypatch.setattr(jetkvm.JetKvmDevice, "__init__", noted)
+    monkeypatch.setattr(jetkvm, "UNWATCHED", 2.0)
+    return made
+
+
+def swapped_while_let_go(live_wall: Wall, jet: FakeJetKvm, made: list[jetkvm.JetKvmDevice]) -> tuple[Any, str, Any]:
+    """qKVM carries new.iso and mounts it; nobody looks, and the wall lets its connection go; at the JetKVM's own page,
+    while the wall holds none (no hand-over is heard), another new.iso of the same size is put in its place and mounted
+    the same way. The admin, the tile, and the connection that was let go."""
+    admin, device = ready(live_wall, jet)
+    size = 3_000_000
+    reply = upload(admin, device, pieces(size), length=size)
+    assert reply.status_code == 200, reply.text
+    carried = reply.json()["sha256"]
+    assert mount(admin, device, image="new.iso").status_code == 200
+    wait_until(lambda: (state_of(admin, device).get("media") or {}).get("sha256") == carried, "the tile never named the carried image's hash")
+    driver = next(one for one in reversed(made) if one._session is not None)
+    old = driver._session
+    wait_until(lambda: old.done.is_set(), "the wall never let its connection go", 30)
+    was, sessions = dict(jet.state.mounted or {}), jet.state.sessions
+    jet.state.mounted = None
+    jet.state.files["new.iso"] = {"size": size, "createdAt": "2026-12-21T10:00:00.000000+00:00", "sha256": hash_of(size, seed=b"another")}
+    jet.state.mounted = was
+    assert jet.state.sessions == sessions  # (nothing of the wall's came meanwhile)
+    return admin, device, (driver, old)
+
+
+def test_an_unmount_asked_before_the_wall_connects_again_logs_no_hash_of_an_image_swapped_meanwhile(
+    live_wall: Wall, jet: FakeJetKvm, let_go_soon: list[jetkvm.JetKvmDevice]
+) -> None:
+    # The narrow check of 0.4.2's fix (r5, P1): the unmount is asked before anything has looked at the tile again, so
+    # what it logs comes from what was known when the connection was let go.
+    admin, device, _ = swapped_while_let_go(live_wall, jet, let_go_soon)
+    assert unmount(admin, device, image="new.iso").status_code == 200
+    (entry,) = (one for one in live_wall.audit(admin, "media_unmounted") if one["event"] == "media_unmounted")
+    assert entry.get("sha256") is None, entry
+
+
+def test_a_tile_looked_at_once_the_wall_connects_again_names_no_hash_of_an_image_swapped_meanwhile(
+    live_wall: Wall, jet: FakeJetKvm, let_go_soon: list[jetkvm.JetKvmDevice]
+) -> None:
+    # The narrow check of 0.4.2's fix (r5, P2): the tile is looked at first, and the wall connects again.
+    admin, device, (driver, old) = swapped_while_let_go(live_wall, jet, let_go_soon)
+    state_of(admin, device)
+    wait_until(lambda: driver._session is not old and driver._session is not None and driver._session.ready.is_set(), "the wall never connected again", 30)
+    wait_until(lambda: state_of(admin, device).get("state") == "online", "the tile never came back", 30)
+    # (Its first looks may still give the status known before, for the few seconds the new one takes: then no hash.)
+    def no_hash() -> bool:
+        media = state_of(admin, device).get("media") or {}
+        return media.get("image") == "new.iso" and media.get("sha256") is None
+
+    wait_until(no_hash, "the tile went on naming the carried image's hash", 15)
+    assert unmount(admin, device, image="new.iso").status_code == 200
+    (entry,) = (one for one in live_wall.audit(admin, "media_unmounted") if one["event"] == "media_unmounted")
+    assert entry.get("sha256") is None, entry
+
+
 def test_another_jetkvm_at_the_address_is_sent_none_of_the_image(live_wall: Wall, jet: FakeJetKvm) -> None:
     admin, device = ready(live_wall, jet)
     assert admin.get(media(device)).status_code == 200  # (the connection held, to the JetKVM this tile was added for)

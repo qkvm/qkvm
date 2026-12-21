@@ -11,6 +11,8 @@ screen cannot be compared (no picture before the press that the wall can read), 
 
 from __future__ import annotations
 
+import asyncio
+import itertools
 import threading
 import time
 from pathlib import Path
@@ -177,4 +179,221 @@ def test_a_restart_for_virtual_media_whose_picture_stays_says_pressed_not_restar
             ), reply.json()["note"]
             assert fake.state.actions.count("atx reset") == 1
     finally:
+        fake.stop()
+
+
+# --- 0.4.2: situations the outside review of the Desktop App found in its port of this watch (F6 to F9) -------------------
+
+
+ANOTHER_COMPUTER = "pressed; another computer came onto its screen, so its restart could not be seen: look at it before pressing again"
+SWITCH_UNSAID = (
+    "pressed; its screen changed, but its switch did not say which computer is on it, so the change was not taken for its "
+    "restart: look at it before pressing again"
+)
+NOT_SEEN = (
+    "pressed; its screen was not seen to change within 3 seconds, and some machines keep their picture a while through a "
+    "restart: look at it before pressing again"
+)
+AFTER_THE_PRESS = {  # (what is done after the press, on a KVM of two inputs: what the reset is then said to be)
+    "another input, its picture": ANOTHER_COMPUTER, "another input, its picture and size": ANOTHER_COMPUTER,
+    "its own restart": None, "its own restart, and its switch does not answer": SWITCH_UNSAID,
+}  # fmt: skip
+
+
+def status(client: Any, device: str) -> dict[str, Any]:
+    return dict(client.get("/api/v1/status").json()[device])
+
+
+@pytest.mark.parametrize("after", list(AFTER_THE_PRESS))
+def test_a_reset_is_not_judged_by_another_computers_screen(tmp_path: Path, after: str) -> None:
+    # F6: after the press, the KVM's switch puts another input on screen (at its own buttons, say), whose picture differs,
+    # and maybe its size; the computer that was reset shows no change. What the other computer shows is no word of the
+    # restart: never said "restarted" on it. Its own restart, on the input that was on screen, is; and a change that its
+    # switch, read after it, does not say is of that input is said as such.
+    fake = a_comet(ports=[BLUE, BLACK])
+    try:
+        with wall(tmp_path) as client:
+            device = add(client, fake.url)
+            wait_until(lambda: (status(client, device).get("ports") or {}).get("active") == 0, "the wall never saw its first input on screen")
+
+            def changed() -> None:
+                if after.startswith("another input"):
+                    fake.state.active_port = 1  # (its switch first: whatever shows the other's screen comes after it)
+                if after.endswith("and size"):
+                    fake.state.width, fake.state.height = 1280, 1024
+                if after.endswith("does not answer"):
+                    fake.state.switch_reply = "bad_gateway"
+                fake.state.picture = a_jpeg(BLACK)
+
+            after_the_press(fake, changed)
+            _, reply = press(client, device)
+            assert (reply.status_code, reply.json()) == (200, {"ok": True, "note": AFTER_THE_PRESS[after]}), reply.text
+            assert fake.state.actions == ["atx reset"]
+    finally:
+        fake.stop()
+
+
+AT_THE_PRESS = {  # (how its switch is at the press, on a KVM of two inputs, and what is done after: the note)
+    "its switch does not answer, then its own restart": ("bad_gateway", 0.0, None, True, SWITCH_UNSAID),
+    "its switch says it has none, then its own restart": ("empty", 0.0, None, True, SWITCH_UNSAID),
+    "its switch is slow beside a slow picture, then its own restart": ("", 0.45, 1.6, True, SWITCH_UNSAID),
+    "its switch does not answer, and nothing changes": ("bad_gateway", 0.0, None, False, NOT_SEEN),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("case", list(AT_THE_PRESS))
+def test_a_reset_whose_switch_does_not_say_at_the_press_is_still_judged(tmp_path: Path, case: str) -> None:
+    # The review of 0.4.2: on a KVM of several inputs, a switch that did not say which input was on screen at the press
+    # (no answer, its word that it has none, or late beside a slow picture) left the reset looked at by nothing, and said
+    # done. The screen is judged all the same; a change of it is not taken for the restart, not knowing whose it is.
+    reply_said, holds, picture_holds, changes, note = AT_THE_PRESS[case]
+    fake = a_comet(ports=[BLUE, BLACK])
+    try:
+        with wall(tmp_path) as client:
+            device = add(client, fake.url)
+            wait_until(lambda: (status(client, device).get("ports") or {}).get("active") == 0, "the wall never saw its first input on screen")
+            fake.state.switch_reply, fake.state.switch_holds = reply_said, holds
+            if picture_holds is not None:
+                fake.state.snapshot_holds = [picture_holds]  # (the picture before the press)
+            if changes:
+                after_the_press(fake, lambda: setattr(fake.state, "picture", a_jpeg(BLACK)))
+            _, reply = press(client, device)
+            assert (reply.status_code, reply.json()) == (200, {"ok": True, "note": note}), reply.text
+            assert fake.state.actions == ["atx reset"]
+    finally:
+        fake.stop()
+
+
+@pytest.mark.parametrize(("said", "known"), [((0, 0), 0), ((0, 1), None), ((1, 0), None)])
+def test_the_input_at_a_resets_press_is_known_only_where_both_reads_of_its_switch_agree(said: tuple[int, int], known: int | None) -> None:
+    # The recheck of 0.4.2 (C): on a KVM of several inputs its switch is read beside the picture before the press, and again
+    # after it; where the two say different inputs (somebody switched at the KVM's buttons between), which computer the
+    # picture is of is not known, and a change after the press is not taken for its restart (SWITCH_UNSAID).
+    picture = a_jpeg(BLUE)
+
+    async def run() -> kvm.Screen | None:
+        device = kvm.KvmDevice(kvm.DeviceSpec("dev", "A Comet", "http://127.0.0.1:9", "admin", "secret"))
+        reads = iter(said)
+
+        async def input_on_screen() -> int | None:
+            return next(reads)
+
+        async def screen_now() -> kvm.Screen:
+            return kvm.Screen(True, (640, 480), picture)
+
+        device.several_inputs = lambda: True  # type: ignore[method-assign]
+        device._input_on_screen = input_on_screen  # type: ignore[method-assign]
+        device._screen_now = screen_now  # type: ignore[method-assign]
+        try:
+            return await device._screen_before()
+        finally:
+            await device.close()
+
+    assert asyncio.run(run()) == kvm.Screen(True, (640, 480), picture, known, several=True)
+
+
+def test_another_viewers_picture_from_before_the_press_is_no_look_after_it(tmp_path: Path) -> None:
+    # F7: a viewer asked for a picture of the same size as a reset reads, before the press; the screen changed after that
+    # (still before the press); the viewer's picture, of the screen as it was, comes back after the press. It is no look at
+    # the screen after the press: the screen stays as it was at the press, and the restart is said not seen.
+    fake = a_comet()
+    try:
+        with wall(tmp_path) as client:
+            device = add(client, fake.url)
+            wait_until(lambda: status(client, device)["state"] == "online", "it was never seen")
+            before, hold = fake.state.picture, 2.0
+            fake.state.snapshot_holds = [hold]
+            asked = len(fake.state.snapshots_at)
+            viewer = threading.Thread(target=lambda: client.get(f"/api/v1/devices/{device}/snapshot", params={"w": int(kvm.RESET_TIER)}), daemon=True)
+            viewer.start()
+            wait_until(lambda: len(fake.state.snapshots_at) > asked, "the viewer's picture was never asked for")
+            fake.state.picture = a_jpeg(BLACK)  # (the screen as it is from now on, through the press and after it)
+            pressed: list[float] = []
+
+            def seen_pressed() -> None:
+                wait_until(lambda: "atx reset" in fake.state.actions, "reset was never pressed")
+                pressed.append(time.monotonic())
+
+            watching = threading.Thread(target=seen_pressed, daemon=True)
+            watching.start()
+            _, reply = press(client, device)
+            answered = time.monotonic()
+            viewer.join(10)
+            watching.join(10)
+            assert reply.status_code == 200, reply.text
+            assert reply.json()["note"] == (
+                "pressed; its screen was not seen to change within 3 seconds, and some machines keep their picture a while "
+                "through a restart: look at it before pressing again"
+            ), reply.json()
+            # (It was so: the viewer's picture came back after the press and before its answer, and it was of the screen before.)
+            came = fake.state.snapshots_at[asked] + hold
+            assert pressed and pressed[0] < came < answered, (pressed, came, answered)
+            assert client.get(f"/api/v1/devices/{device}/snapshot", params={"w": int(kvm.RESET_TIER)}).content == before
+    finally:
+        fake.stop()
+
+
+def test_a_resets_looks_go_at_their_pace_however_long_each_takes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # F8: every picture takes 1.6 s to come, and the screen is to be looked at every second. Each look begins that long after
+    # the one before it began (or as soon as a slower one is over), not a second after it ended: 2.6 s between two let a
+    # restart whose screen went and came back in between go unseen.
+    slow, every = 1.6, 1.0
+    monkeypatch.setattr(kvm, "RESET_LOOK_EVERY", every)
+    monkeypatch.setattr(kvm, "SEEN_WITHIN", 8.0)  # (room for three looks or more, after a video worker that is slow to start)
+    monkeypatch.setattr(kvm, "RESET_BEFORE_WITHIN", 5.0)  # (the picture before the press is as slow as the others: it is waited for)
+    fake = a_comet(slow_snapshot=slow)
+    try:
+        with wall(tmp_path) as client:
+            device = add(client, fake.url)
+            wait_until(lambda: status(client, device)["state"] == "online", "it was never seen")
+            asked = len(fake.state.snapshots_at)  # (the next is the picture before the press; the looks after it follow)
+            _, reply = press(client, device)
+            assert reply.status_code == 200, reply.text
+            assert reply.json()["note"] == (
+                "pressed; its screen was not seen to change within 8 seconds, and some machines keep their picture a while "
+                "through a restart: look at it before pressing again"
+            ), reply.json()
+            looks = fake.state.snapshots_at[asked + 1 :]
+            gaps = [round(later - earlier, 2) for earlier, later in itertools.pairwise(looks)]
+            # Paced from the end of each look, two are at least slow + every apart (less a tick of a coarse clock); a quarter of
+            # a second below that leaves the rest of a look (its streamer's word, the picture read in the video worker) three
+            # quarters of a second on a slow machine.
+            assert gaps and all(gap < slow + every - 0.25 for gap in gaps), f"seconds between the starts of two looks: {gaps}"
+            assert len(gaps) >= 2, f"seconds between the starts of two looks: {gaps}"
+    finally:
+        fake.stop()
+
+
+@pytest.mark.parametrize("case", ["its signal went", "its signal came", "its signal went, and a look begun before answers after"])
+def test_what_a_resets_look_heard_of_the_signal_is_the_kvms_last_word(tmp_path: Path, case: str) -> None:
+    # F9: a reset's look reads the KVM's streamer, which says the signal went (or came) with the restart, while the tile
+    # still says what the look before the press heard. That is the KVM's last word on it: where its streamer says nothing
+    # after (stock kvmd's, once nobody holds it), the tile goes by it, and does not go back to what was said before the press;
+    # nor to what a look said that read the streamer before the press and answered after the reset's look.
+    # (Its streamer runs until then, as for a viewer of its own page, whatever the wall's own line does: `streamer_grace`.)
+    went = "went" in case
+    running = {"streamer_until": time.monotonic() + 600, "streamer_grace": 600.0}
+    fake = a_comet(stock=True, atx_words=False, signal=went, restart_signal=not went, rests_after_restart=1, **running)
+    try:
+        with wall(tmp_path) as client:
+            device = add(client, fake.url)
+            was, then = ("online", "no_signal") if went else ("no_signal", "online")
+            wait_until(lambda: status(client, device)["state"] == was, f"it was never seen as {was}")
+            if "a look begun before" in case:
+                # A look under way through the press: its streamer read before it, the rest held until after it.
+                fake.state.slow["/api/info"] = 60.0
+                asked = list(fake.state.asked).count("GET /api/info")
+                # (Each status asked for starts a look, STATUS_TTL being 0, once the one before is over: until one is held.)
+                wait_until(lambda: bool(status(client, device)) and list(fake.state.asked).count("GET /api/info") > asked, "no look was under way")
+            _, reply = press(client, device)
+            fake.state.slow.clear()
+            assert (reply.status_code, reply.json()) == (200, {"ok": True, "note": None}), reply.text  # (seen by its signal)
+            # (Its streamer says nothing from then on: what the tile says is the reset's look's word, or the one before it.)
+            deadline = time.monotonic() + 5.0
+            while (now := status(client, device)["state"]) != then:
+                assert time.monotonic() < deadline, f"the tile said {now!r} after its streamer said the signal {'went' if went else 'came'}"
+                time.sleep(0.05)
+            assert fake.state.streamer_answers_left == 0  # (it did say nothing after)
+    finally:
+        fake.state.slow.clear()
         fake.stop()

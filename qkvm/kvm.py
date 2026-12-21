@@ -217,8 +217,13 @@ class MediaNotes:
         self._keep(self.hashes, f"{device}\0{image}", (sha256, size, stamp))
 
     def hash_of(self, device: str, image: str, size: Any, stamp: Any) -> str | None:
+        """The SHA-256 of what qKVM carried to `image`, where the device says it now by the very size and time it said then,
+        both said both times; else None. (One of that name and size with no time said, then and now, may be another put
+        there since: no time, no hash.)"""
         found = self.hashes.get(f"{device}\0{image}")
-        return found[0] if found is not None and found[1] == size and found[2] == stamp else None
+        if found is None or size is None or stamp is None or found[2] is None:
+            return None
+        return found[0] if found[1] == size and found[2] == stamp else None
 
     def forget(self, device: str, image: str) -> None:
         self.hashes.pop(f"{device}\0{image}", None)
@@ -298,9 +303,20 @@ SEEN_EVERY = 1.0
 # that moves or a clock that ticks does not do. Not seen: said so (NotSeen), never "not carried out". Where the screen could
 # not be read before the press in a way a change can be told by, within RESET_BEFORE_WITHIN, nothing is looked for. The
 # pictures are of RESET_TIER, and are compared in the video worker (a process of its own, as every picture that is read).
+# On a KVM of several inputs the one on screen is read from its switch before the screen at the press, and again once a
+# change is seen: the change is the restart only where that input is on screen still (another computer put on screen at
+# the KVM's own buttons after the press was said "restarted": 0.4.2). Each look begins RESET_LOOK_EVERY after the one before
+# it began, or as soon as a slower one is over (not RESET_LOOK_EVERY after it ended: 0.4.2). What a look's read of the
+# streamer says of the signal is the KVM's last word on it, as a status look's is (KvmDevice._said_of_the_signal: 0.4.2).
 RESET_LOOK_EVERY = 1.0
 RESET_SHARE = 0.1
 RESET_BEFORE_WITHIN = 2.0
+# A reset's change of screen on a KVM of several inputs where its switch did not say which computer was on it, at the press
+# or after the change (see `_restart_seen`).
+SWITCH_UNSAID = (
+    "pressed; its screen changed, but its switch did not say which computer is on it, so the change was not taken for its "
+    "restart: look at it before pressing again"
+)
 RESET_TIER = "480"
 # A KVM's power board says how it is on the KVM's line for events (kvmd's /api/ws), at once and at every change, as the KVM's
 # own page reads it; asked at /api/atx instead, a Comet's board answers one asker at a time and tells whoever asks meanwhile
@@ -870,11 +886,15 @@ class Snapshot:
 @dataclass(frozen=True)
 class Screen:
     """How a KVM's computer's screen was at a moment, for a reset (see RESET_SHARE): its signal and the size of what it shows,
-    as the KVM's streamer says them (None: not said), and a small picture of it (a JPEG) where it had a signal."""
+    as the KVM's streamer says them (None: not said), and a small picture of it (a JPEG) where it had a signal. `several`: of
+    a KVM of several inputs; `input`, there, the one its switch said was on screen, beside the screen's reading and after
+    it alike (None: not known; and on a KVM of one input)."""
 
     signal: bool | None
     size: tuple[int, int] | None
     picture: bytes | None = None
+    input: int | None = None
+    several: bool = False
 
 
 def squares_of(picture: bytes, session: Any) -> bytes | None:
@@ -2402,8 +2422,11 @@ class KvmDevice(Device):
         self._port_seen: int | None = None  # which computer was on screen at the last look (a multi-port KVM)
         # Whether the computer on screen had a picture, as the KVM said it at the last look that said it (None: never yet). Stock
         # kvmd runs its streamer only while somebody watches, and says nothing of the signal while it is stopped: what it said
-        # last stands until then (the fake farm of 2026-11-22, finding 1).
+        # last stands until then (the fake farm of 2026-11-22, finding 1). A reset's read of its streamer is such a word too:
+        # the newest reading's stands, by the order they began in (_said_of_the_signal).
         self._signal_said: bool | None = None
+        self._signal_reads = 0  # readings of its streamer begun (a look's, a reset's)
+        self._signal_by = 0  # ...and the one whose word stands
         # Whether the KVM has shown several inputs, at any look of this client or of the one of the same KVM it took over from
         # (takes_over), or of any client of it since the program started (SEVERAL_SEEN): its power board may be another
         # computer's than the one on screen (see the board's `note`).
@@ -3442,14 +3465,31 @@ class KvmDevice(Device):
 
     # --- a reset, judged by the picture (see RESET_SHARE) --------------------------------------------------------------
 
+    def _signal_read(self) -> int:
+        """A reading of its streamer begins (a look's, or a reset's): its number, in the order they began."""
+        self._signal_reads += 1
+        return self._signal_reads
+
+    def _said_of_the_signal(self, reading: int, signal: bool | None) -> None:
+        """What reading number `reading` said of the signal (None: of another computer than the one on screen now), kept as
+        the KVM's last word on it (_signal_said), unless a reading begun after it has said something already: a look's and a
+        reset's readings may answer in either order, and the older word is not to stand over the newer."""
+        if reading >= self._signal_by:
+            self._signal_said, self._signal_by = signal, reading
+
     async def _screen_now(self) -> Screen:
         """How the computer's screen is now: its signal and size as the streamer says them, and a small picture of it where
-        it has a signal. (Not where it has none: a Comet answers a picture of no signal after five or six seconds.)"""
+        it has a signal. (Not where it has none: a Comet answers a picture of no signal after five or six seconds.) What the
+        streamer says of the signal is the KVM's word on it, as a look's is (_said_of_the_signal): a reset's look that read
+        the signal go is what the tile says after, where its streamer says nothing more (stock kvmd's, once nobody watches)."""
+        reading, screen = self._signal_read(), self._screen
         streamer = await self._get_result("/api/streamer", urgent=True, vital=False)
         source = _dig(streamer, "streamer", "source")
         signal = flag(_dig(streamer, "streamer", "hdmi", "signal"))  # GLKVM only
         if signal is None:
             signal = flag(_dig(source, "online"))
+        if signal is not None and screen == self._screen:  # (not where this wall put another computer on screen meanwhile)
+            self._said_of_the_signal(reading, signal)
         width, height = number(_dig(source, "resolution", "width"), 1, 100_000), number(_dig(source, "resolution", "height"), 1, 100_000)
         size = (width, height) if isinstance(width, int) and isinstance(height, int) else None
         if signal is not True:
@@ -3459,25 +3499,59 @@ class KvmDevice(Device):
             return Screen(False, size)  # (its own picture of no signal)
         return Screen(True, size, frame.data if frame.content_type == "image/jpeg" else None)
 
+    async def _input_on_screen(self) -> int | None:
+        """Which of its inputs is on screen, as its switch says it now (for a reset, on a KVM of several inputs): None where
+        kvmd says it has no switch. KvmError where it does not say which: no answer, or several listed and none said."""
+        switch = await self._switch_said(urgent=True)
+        if switch is None or _no_switch_there(switch):
+            return None
+        ports = _ports_from(switch)
+        if ports is None:
+            raise KvmError("bad_response", "Its switch does not say which input is on screen")
+        return int(ports["active"])
+
     async def _screen_before(self) -> Screen | None:
         """The screen just before a reset is pressed, to judge the reset by: within RESET_BEFORE_WITHIN, or None (and the
         press is not held up any longer for it). None too where it cannot be told whether it changes: a signal and no
-        picture of it the wall can read (one that is no JPEG). Never raises: the press goes out, as it did before 0.4.0."""
-        look = asyncio.ensure_future(self._screen_now())
-        look.add_done_callback(_looked_at)  # (one still under way when the time is up goes on by itself, unwaited for)
-        await asyncio.wait({look}, timeout=RESET_BEFORE_WITHIN)
-        if not look.done() or look.cancelled() or look.exception() is not None:
+        picture of it the wall can read (one that is no JPEG). On a KVM of several inputs its switch is read beside the
+        screen, and again after it, within the same time: the input on screen is known only where both say the same one.
+        Where they do not (a switch that fails, says none, or is late), the screen is judged all the same, and a change of
+        it is not taken for the restart (`_restart_seen`): never a plain "done". Never raises: the press goes out, as it
+        did before 0.4.0."""
+        several = self.several_inputs()
+        deadline = time.monotonic() + RESET_BEFORE_WITHIN
+
+        def started(asked: Any) -> asyncio.Future[Any]:
+            task: asyncio.Future[Any] = asyncio.ensure_future(asked)
+            task.add_done_callback(_looked_at)  # (one still under way when the time is up goes on by itself, unwaited for)
+            return task
+
+        async def within(task: asyncio.Future[Any]) -> tuple[bool, Any]:
+            """Whether `task` gave an answer by the deadline, and that answer."""
+            await asyncio.wait({task}, timeout=max(0.0, deadline - time.monotonic()))
+            if not task.done() or task.cancelled() or task.exception() is not None:
+                return False, None
+            return True, task.result()
+
+        beside = started(self._input_on_screen()) if several else None
+        read, now = await within(started(self._screen_now()))
+        if not read or not isinstance(now, Screen) or now.signal is None or (now.signal is True and now.picture is None):
             return None
-        screen = look.result()
-        if screen.signal is None or (screen.signal is True and screen.picture is None):
-            return None
-        return screen
+        if beside is None:
+            return now
+        first, said = await within(beside)
+        known: int | None = None
+        if first and said is not None:
+            second, again = await within(started(self._input_on_screen()))
+            known = said if second and again == said else None
+        return Screen(now.signal, now.size, now.picture, known, several=True)
 
     async def _restart_seen(self, before: Screen) -> None:
         """After a reset was let go: done once the screen is seen to change from `before` (`restarted`), SEEN_WITHIN at the
         most, looked at every RESET_LOOK_EVERY. Not seen: NotSeen, which says it was pressed and the restart not seen (a
         machine may keep its picture a while through a restart), never that it was not done. Where `before`'s picture cannot
-        be read (no video worker here), nothing is looked for."""
+        be read (no video worker here), nothing is looked for. On a KVM of several inputs a change is the restart only where
+        its switch, read after the screen, says the input of `before` is on screen still: else NotSeen says why it was not."""
         from .video import VideoSession
 
         deadline = time.monotonic() + SEEN_WITHIN
@@ -3496,15 +3570,35 @@ class KvmDevice(Device):
                     return
             decoder = session
 
-            async def look() -> bool:
+            async def look() -> bool | str:
+                """Whether the screen is seen to have restarted; or why a change seen is not taken for the restart."""
                 now = await self._screen_now()
                 squares = None
                 if reference is not None and now.picture is not None:
                     shrunk = await asyncio.to_thread(squares_of, now.picture, decoder)
                     squares = (reference, shrunk) if shrunk is not None else None
-                return restarted(before, now, squares)
+                changed = restarted(before, now, squares)
+                if not changed or not before.several:
+                    return changed
+                if before.input is None:
+                    return SWITCH_UNSAID  # (not known at the press which computer was on screen)
+                # Another computer's screen is no word of this one's restart: the KVM's switch may have put another input on
+                # screen meanwhile (at its own buttons, say), whose picture differs. Read after the screen: where it says the
+                # input of before, that one was on screen when the screen was read (unless switched away and back between).
+                try:
+                    shown = await self._input_on_screen()
+                except KvmError as ex:
+                    if ex is RETIRED or self._closed:
+                        raise
+                    shown = None
+                if shown == before.input:
+                    return True
+                if shown is not None:
+                    return "pressed; another computer came onto its screen, so its restart could not be seen: look at it before pressing again"
+                return SWITCH_UNSAID
 
             while True:
+                began = time.monotonic()
                 looking = asyncio.ensure_future(look())
                 looking.add_done_callback(_looked_at)  # (one under way when the time is up goes on by itself, unwaited for)
                 await asyncio.wait({looking}, timeout=max(0.0, deadline - time.monotonic()))
@@ -3512,7 +3606,10 @@ class KvmDevice(Device):
                     failed = looking.exception()
                     if failed is RETIRED or self._closed:
                         raise NotSeen("pressed; not seen: its connection ended") from None
-                    if failed is None and looking.result():
+                    seen = False if failed is not None else looking.result()
+                    if isinstance(seen, str):
+                        raise NotSeen(seen)
+                    if seen:
                         self._refresh_soon()
                         return
                 left = deadline - time.monotonic()
@@ -3523,7 +3620,9 @@ class KvmDevice(Device):
                         f"pressed; its screen was not seen to change within {SEEN_WITHIN:g} seconds, and some machines keep their "
                         "picture a while through a restart: look at it before pressing again"
                     )
-                await asyncio.sleep(min(RESET_LOOK_EVERY, left))
+                # The next look RESET_LOOK_EVERY after this one began, or at once after a slower one: counted from its end, a
+                # picture that took 1.6 s left 2.6 s between two looks, and a screen that went and came back between unseen.
+                await asyncio.sleep(max(0.0, min(began + RESET_LOOK_EVERY - time.monotonic(), left)))
         finally:
             if session is not None:
                 # (Its worker ended in a thread, not waited for: a look still under way gets no picture read, and says so.)
@@ -3838,7 +3937,15 @@ class KvmDevice(Device):
         name = self._msd_name(raw) or plain(raw, 200) or "an image"
         cd = flag(drive.get("cdrom")) is True
         by, at = MEDIA_NOTES.who(self._media_key, name)
-        sha = MEDIA_NOTES.hash_of(self._media_key, name, number(_dig(image, "size"), 0, 2**50), number(_dig(image, "mod_ts"), 0, 1e11))
+        # (Only where the drive and the list of images say it the same, the list saying it is whole: the drive's word alone,
+        # beside a list that says another size or time, or none, is no word of the image that was carried.)
+        size, stamp = number(_dig(image, "size"), 0, 2**50), number(_dig(image, "mod_ts"), 0, 1e11)
+        listed = _dig(msd, "storage", "images", name)
+        same = (
+            isinstance(listed, dict) and flag(listed.get("complete")) is True
+            and number(listed.get("size"), 0, 2**50) == size and number(listed.get("mod_ts"), 0, 1e11) == stamp
+        )  # fmt: skip
+        sha = MEDIA_NOTES.hash_of(self._media_key, name, size, stamp) if same else None
         return {
             "drive": "cd" if cd else "flash", "image": name, "name": name, "where": None,
             "read_only": cd or flag(drive.get("rw")) is not True, "first": None, "by": by, "at": at, "sha256": sha,
@@ -4143,6 +4250,7 @@ class KvmDevice(Device):
         return await self._get_result("/api/atx", vital=False)
 
     async def _read_status(self) -> dict[str, Any]:
+        reading = self._signal_read()
         try:
             streamer = await self._get_result("/api/streamer")
         except KvmError as ex:
@@ -4198,9 +4306,9 @@ class KvmDevice(Device):
             # Shift): that is not knowing, and is told as not knowing, not as a cable that is out.
             self._usb_unsure = self._port_seen is not None
             self._port_seen = active
-            self._signal_said = None  # (what it said of the signal was of the other computer)
+            self._said_of_the_signal(reading, None)  # (what it said of the signal was of the other computer)
         if signal is not None:
-            self._signal_said = signal
+            self._said_of_the_signal(reading, signal)
         if started:
             # So does a Comet after the computer behind it came on: "no keyboard" until the first key (a real one,
             # 2026-10-14, at the computer's sign-in screen; the first Shift found it).
