@@ -21,7 +21,7 @@ from playwright.sync_api import Browser, Page, expect
 from qkvm import amt
 from qkvm.amt import HEALTH_ONLY
 from tests.fake_amt import OTHER_GUID, AmtState, FakeAmt
-from tests.test_in_a_browser import a_wall, browser, fast, looking, sign_in, tile, told, top, until  # noqa: F401  (the fixtures)
+from tests.test_in_a_browser import a_wall, browser, fast, looking, sign_in, the_wall_as_it_was, tile, told, top, until  # noqa: F401  (the fixtures)
 from tests.test_users import OTHER
 
 
@@ -94,16 +94,17 @@ def test_an_operator_changes_the_view_and_a_viewer_is_not_offered_it(tmp_path: P
                 sign_in(page, live, OTHER, name="olga")
                 pc_tile = tile(page, "A PC")
                 expect(pc_tile).to_have_attribute("data-state", "online", timeout=40_000)
+                # (The short session of its still first, begun and ended: chosen while it ran, it was taken for the live one.)
+                until(page, lambda: pc.state.kvm_sessions > 0 and pc.state.redirection_open == 0, "the session of the tile's still never ended")
+                stills = pc.state.kvm_sessions
                 views_box(page, "A PC")
                 view_button(page, "Live KVM").click()
                 told(page, "A PC: Live KVM")
                 expect(pc_tile.locator(".meta")).to_contain_text("Live KVM")
                 # Shown on the wall, a tile set to live KVM holds its session: one, open while it is shown.
-                until(page, lambda: pc.state.redirection_open == 1, "the shown tile holds no session")
-                page.wait_for_timeout(1500)  # (the short session of the still it showed before may have been the one open)
-                held = pc.state.kvm_sessions
+                until(page, lambda: pc.state.kvm_sessions > stills and pc.state.redirection_open == 1, "the shown tile holds no session")
                 page.wait_for_timeout(2500)
-                assert (pc.state.kvm_sessions, pc.state.redirection_open) == (held, 1)
+                assert (pc.state.kvm_sessions, pc.state.redirection_open) == (stills + 1, 1)
             assert [entry.get("user") for entry in admin.get("/api/v1/audit").json()["entries"] if entry["event"] == "amt_view_changed"] == ["olga"]
             with looking(browser, live) as page:
                 # Somebody who may only look is told which view it is in, and has no Actions box to change it in.
@@ -132,11 +133,12 @@ def test_a_view_button_sends_the_pc_its_box_was_opened_for_and_sets_nothing_on_a
             told(page, "A PC: Health only")
             assert sent == [{"view": "health", "target": device["target"]}], sent
             views_box(page, "A PC")
-            edited = admin.put(f"/api/v1/devices/{device['id']}", json={"url": other.url, "username": "admin", "password": "secret", "name": "A PC"})
-            assert edited.status_code == 200, edited.text
-            view_button(page, "Live KVM").click()
-            told(page, "Nothing was sent")
-            expect(page.locator("dialog[open]")).to_have_count(0)  # (the box it was clicked in is out of date)
+            with the_wall_as_it_was(page):
+                edited = admin.put(f"/api/v1/devices/{device['id']}", json={"url": other.url, "username": "admin", "password": "secret", "name": "A PC"})
+                assert edited.status_code == 200, edited.text
+                view_button(page, "Live KVM").click()
+                told(page, "Nothing was sent")
+                expect(page.locator("dialog[open]")).to_have_count(0)  # (the box it was clicked in is out of date)
             assert admin.get("/api/v1/wall").json()["devices"][0]["amt_view"] == "health"
     finally:
         pc.stop()
@@ -171,11 +173,12 @@ def test_a_pcs_kvm_switch_names_the_pc_and_switches_nothing_on_the_one_put_in_it
             top(page).get_by_role("button", name="Switch on its KVM").click()
             expect(top(page)).to_contain_text("This changes a setting of Desk 7")
             changes = list(pc.state.changes)
-            edited = admin.put(f"/api/v1/devices/{device['id']}", json={"url": other.url, "username": "admin", "password": "secret", "name": "Desk 7", "kind": "amt"})
-            assert edited.status_code == 200, edited.text
-            top(page).get_by_role("button", name="Switch on", exact=True).click()
-            told(page, "Nothing was sent")
-            expect(page.locator("dialog[open]")).to_have_count(0)  # (the box it was clicked in is out of date)
+            with the_wall_as_it_was(page):
+                edited = admin.put(f"/api/v1/devices/{device['id']}", json={"url": other.url, "username": "admin", "password": "secret", "name": "Desk 7", "kind": "amt"})
+                assert edited.status_code == 200, edited.text
+                top(page).get_by_role("button", name="Switch on", exact=True).click()
+                told(page, "Nothing was sent")
+                expect(page.locator("dialog[open]")).to_have_count(0)  # (the box it was clicked in is out of date)
             assert pc.state.changes == changes and other.state.changes == [], (pc.state.changes, other.state.changes)
             assert sent[-1] == {"on": True, "target": device["target"]}, sent
             until(page, lambda: page.evaluate(f"tiles.get('{device['id']}').device.target") == edited.json()["device"]["target"], "the page never fetched the wall again")

@@ -1788,9 +1788,15 @@ def test_qkvm_starts_no_process_that_takes_every_inheritable_handle() -> None:
 
 
 def runtime(folder: Path, name: str, held_mark: bool = True) -> Path:
-    """A runtime as a run of qKVM leaves one: some files and a folder, and the file that marks it held (`held_mark`)."""
+    """A runtime as a run of qKVM leaves one: some files and a folder, and the file that marks it held (`held_mark`), with a
+    runtime's rights."""
     root = folder / name
-    (root / "DLLs").mkdir(parents=True)
+    root.mkdir(parents=True)
+    if sys.platform == "win32":
+        from qkvm import _video_windows as windows
+
+        windows.runtime_acl(root)
+    (root / "DLLs").mkdir()
     (root / "python.exe").write_bytes(b"MZ")
     (root / "DLLs" / "_ctypes.pyd").write_bytes(b"MZ")
     if held_mark:

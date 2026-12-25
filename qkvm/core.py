@@ -23,6 +23,7 @@ from . import activity, backup, chain, unlock
 from ._folders import own_folder
 from .alerts import Watcher
 from .forward import Syslog
+from .handoff import Handoffs
 from .history import FILE as HISTORY_FILE
 from .history import History
 from .kvm import Device, DeviceSpec, KvmDevice, KvmError, Snapshot, saved_mark, several_mark
@@ -149,6 +150,7 @@ class Core:
             # or switched a second step on, in a run that could write none of that down.)
             self.sessions.forget_kept()
         self.limiter = Limiter()
+        self.handoffs = Handoffs()  # programs waiting to be signed in through the browser, and how many each address has begun
         # What the activity log's allowances count, per account (live views: live.Lines; a server's console opened or not had:
         # server.py), kept with the program, not with the listeners: reopened, they started every count afresh, and gave
         # every account its whole allowance again (register row 22 of 0.2.1).

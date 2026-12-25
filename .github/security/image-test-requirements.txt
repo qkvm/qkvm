@@ -1,7 +1,7 @@
 # The test tools the image jobs mount into the final image to run the application suite there, each pinned by the
 # hash of its universal wheel, and installed as wheels only (no source archive, so no code of theirs runs at install):
 #     python3 -m pip install --require-hashes --no-deps --only-binary :all: --target DIR -r .github/security/image-test-requirements.txt
-# pytest and what it needs on the image's Python (3.13). Versions at least ten days old when pinned (2026-12-08), from
+# pytest and what it needs on the image's Python (3.14). Versions at least ten days old when pinned (2026-12-08), from
 # PyPI's own listing. Raised on purpose, with the hashes PyPI gives for the new wheels.
 pytest==9.2.0 --hash=sha256:07acdcf88ec174f907dc01af70bf52d49b014bbab03faeeade31c96b18c2e588
 iniconfig==2.3.1 --hash=sha256:9121e2c1fdb355232495be3194c8dfe87ccc2d5dee45947b78e68f499790d7a7

@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from qkvm import alerts, destinations, egress, kvm, screens, server, update, vault
+from qkvm import alerts, destinations, egress, kvm, screens, server, store, update, vault
 from tests.fake_alerts import DISCORD, HOOKS, NTFY, PAGERDUTY, RESEND, SLACK, TEAMS, TELEGRAM, Answer, FakeService
 from tests.fake_kvm import FakeKvm, FakeState
 from tests.fake_smtp import Behaviour, FakeSmtp
@@ -510,6 +510,67 @@ def test_a_destination_edited_to_send_elsewhere_starts_with_nothing_known(tmp_pa
             assert (at("/new-room"), at("/third-room")) == (["no_signal"], []), (at("/new-room"), at("/third-room"))
     finally:
         let_go.set()
+        fake.stop()
+
+
+@pytest.mark.parametrize("door", ["the destination's own form", "the address of the alerts' form"])
+@pytest.mark.parametrize("disk", ["slow", "slow, then full"])
+def test_a_reminder_due_while_a_new_address_is_saved_does_not_go_there(
+    tmp_path: Path, services: FakeService, monkeypatch: pytest.MonkeyPatch, door: str, disk: str
+) -> None:
+    # The new address was in force before it was saved, and what the old one was told was forgotten only after: a reminder that
+    # fell due while the disk wrote ("Still: ...", of a trouble told to the old one) went to the new one. It is written down
+    # first now, and in force once it is. Where it cannot be written, the old one is there as before, with all it knows.
+    monkeypatch.setattr(server, "REMINDER_MINUTE", 0.01)  # (a reminder after 30 minutes: 0.3 s here)
+    fake = FakeKvm().start()
+    write = store.Store.write
+
+    def slowly(self: store.Store, data: dict[str, Any]) -> None:
+        time.sleep(1.5)  # (four reminders fall due meanwhile)
+        if disk == "slow, then full":
+            raise OSError(28, "No space left on device")
+        write(self, data)
+
+    def at(path: str) -> list[str]:
+        return [json.loads(each.body)["title"] for each in services.at(HOOKS) if each.path == path]
+
+    dark, still, back = "Build server has no video signal", "Still: Build server has no video signal", "Build server has a picture again"
+    try:
+        with wall(tmp_path) as admin:
+            device = add(admin, fake.url, name="Build server")
+            hook = added(admin, kind="webhook", url=f"https://{HOOKS}/old-room", remind=30)["destination"]["id"]
+            assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
+            assert admin.get(snap(device)).status_code == 200
+            wait_until(lambda: admin.core.watcher.state(device) == "online", "it was never seen", 10)  # type: ignore[attr-defined]
+            fake.state.signal = False
+            wait_until(lambda: at("/old-room")[:2] == [dark, still], "the old room was never told, and reminded", 20)
+
+            new = f"https://{HOOKS}/new-room"
+            with monkeypatch.context() as slow:
+                slow.setattr(store.Store, "write", slowly)
+                if door == "the destination's own form":
+                    reply = admin.put(f"/api/v1/alerts/destinations/{hook}", json={"kind": "webhook", "url": new, "remind": 30})
+                else:
+                    reply = admin.put("/api/v1/alerts", json={"enabled": True, "webhook": new})
+            told = len(at("/old-room"))
+            assert reply.status_code == (200 if disk == "slow" else 507), reply.text
+            time.sleep(0.8)  # (dark still: a reminder is due twice by now)
+            assert at("/new-room") == [], f"the new room was reminded of what the old one was told: {at('/new-room')}"
+            if disk == "slow":
+                assert len(at("/old-room")) <= told + 1, "the old room is told on, though the new one is in force"  # (one may have been on its way)
+            else:
+                wait_until(lambda: len(at("/old-room")) > told, "the old room is there again, and not reminded any more", 10)
+            fake.state.signal = True
+            wait_until(lambda: admin.core.watcher.state(device) == "online", "it was never seen back", 10)  # type: ignore[attr-defined]
+            if disk == "slow":
+                time.sleep(0.5)
+                assert at("/new-room") == [] and back not in at("/old-room"), (at("/new-room"), at("/old-room"))
+                fake.state.signal = False  # (...and the next trouble is the new room's, reminders and all)
+                wait_until(lambda: at("/new-room")[:2] == [dark, still], "the new room was not told of the next trouble", 20)
+            else:
+                wait_until(lambda: at("/old-room")[-1] == back, "the old room was never told that it was over", 10)
+                assert at("/new-room") == []
+    finally:
         fake.stop()
 
 
@@ -1025,11 +1086,21 @@ def test_a_reminder_waiting_behind_a_trouble_a_switch_dropped_goes_no_more(
     # reminders still to come, and not those already waiting: switched on again before their turn, they went, of a trouble
     # never heard there (to PagerDuty a reminder of a machine offline is a trigger: an incident whose end then went nowhere).
     # A reminder goes only while its destination is still said to know the trouble of it.
-    monkeypatch.setattr(alerts, "RETRY_AFTER", (3.0,))
+    monkeypatch.setattr(alerts, "RETRY_AFTER", (1.0,))
     monkeypatch.setattr(server, "REMINDER_MINUTE", 0.02)  # (a reminder after 30 minutes: 0.6 s here)
     monkeypatch.setitem(destinations.SPACING, kind, 2.0)  # (two seconds between two messages, as Telegram has three)
     host = HOOKS if kind == "webhook" else PAGERDUTY
-    services.answers[host] = [Answer(503, b"busy"), Answer(202, b'{"status":"success"}')]
+    answering, let_go, busy = held_busy()  # (its next try comes once the reminders are behind it, however slow the computer)
+    services.answers[host] = [busy, Answer(202, b'{"status":"success"}')]
+    behind: list[str] = []  # the reminders put behind it
+    put = alerts.Courier.put
+
+    def putting(courier: alerts.Courier, destination_id: str, alert: alerts.Alert) -> None:
+        put(courier, destination_id, alert)
+        if alert.title.startswith("Still: "):
+            behind.append(alert.title)
+
+    monkeypatch.setattr(alerts.Courier, "put", putting)
     fake = FakeKvm().start()
     try:
         with wall(tmp_path) as admin:
@@ -1042,9 +1113,10 @@ def test_a_reminder_waiting_behind_a_trouble_a_switch_dropped_goes_no_more(
             assert admin.get(snap(device)).status_code == 200
             time.sleep(0.6)
             fake.stop()  # (offline: a trigger to PagerDuty, and so is each reminder of it)
-            services.wait_for(host, 1, timeout=20)  # (503: tried again in three seconds)
-            time.sleep(1.4)  # (reminders put behind it meanwhile)
+            assert answering.wait(20), "the trouble was never tried"
+            wait_until(lambda: len(behind) >= 2, "no reminders were put behind it", timeout=15)
             assert admin.put("/api/v1/alerts", json={"enabled": False}).status_code == 200
+            let_go.set()  # (503: its next try is a second later)
             log = f"/api/v1/alerts/destinations/{dest}/log"
             wait_until(lambda: any(dropped_said(each) for each in admin.get(log).json()["deliveries"]), "the trouble was never dropped", timeout=10)
             assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
@@ -1095,6 +1167,7 @@ def test_what_waits_to_be_tried_again_when_a_pause_or_quiet_hours_begin_is_deliv
             services.wait_for(HOOKS, 1, timeout=20)  # (503: it waits to be tried again)
             stopped(admin, hook, how)
             services.wait_for(HOOKS, 2, timeout=10)  # (its retry, within them)
+            wait_until(lambda: admin.get(f"/api/v1/alerts/destinations/{hook}/log").json()["deliveries"], "the delivery was never said", timeout=10)
             [said] = admin.get(f"/api/v1/alerts/destinations/{hook}/log").json()["deliveries"]
             assert (said["ok"], said["withheld"], said["attempts"]) == (True, False, 2), said
             assert states_told(services) == ["no_signal", "no_signal"], states_told(services)
@@ -1183,6 +1256,7 @@ def test_a_change_being_gathered_when_quiet_hours_begin_is_sent_when_its_gatheri
             assert services.at(SLACK) == []  # (its quiet hours began while it was being gathered)
             services.wait_for(SLACK, 1, timeout=15)
             assert "Build server" in json.loads(services.at(SLACK)[0].body)["text"]
+            wait_until(lambda: admin.get(f"/api/v1/alerts/destinations/{slack}/log").json()["deliveries"], "the delivery was never said", timeout=10)
             [said] = admin.get(f"/api/v1/alerts/destinations/{slack}/log").json()["deliveries"]
             assert (said["ok"], said["withheld"]) == (True, False), said
     finally:

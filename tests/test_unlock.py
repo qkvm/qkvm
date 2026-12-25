@@ -16,7 +16,7 @@ import pytest
 
 from qkvm import cli, kvm, security, unlock, update, vault
 from qkvm.security import COOKIE
-from qkvm.store import Store
+from qkvm.store import Store, StoreError
 from tests.fake_kvm import FakeKvm
 from tests.test_users import OTHER, account, browser, visitor
 from tests.test_wall import PASSWORD, add, wait_until, wall
@@ -44,6 +44,22 @@ def fake() -> Iterator[FakeKvm]:
 
 def fits(client: object) -> bool:
     return client.core.store.unlock is not None  # type: ignore[attr-defined]
+
+
+def fitted_in_the_file(path: Path) -> Any:
+    """What the settings file itself holds for the unlock key, read beside a wall that runs.
+
+    Windows refuses to open a file in the moment another one takes its place, and the wall saves as it starts: then it is
+    asked again. What is read in the end is judged as it stands."""
+    until = time.monotonic() + 5
+    while True:
+        try:
+            return Store(path).unlock
+        except (PermissionError, StoreError) as ex:  # (the store says some of them in words of its own)
+            refused = isinstance(ex, PermissionError) or isinstance(ex.__cause__ or ex.__context__, PermissionError)
+            if os.name != "nt" or not refused or time.monotonic() >= until:
+                raise
+            time.sleep(0.02)
 
 
 def test_started_with_its_unlock_file_a_wall_watches_without_anybody_signing_in(tmp_path: Path, fake: FakeKvm) -> None:
@@ -79,7 +95,7 @@ def test_started_with_its_unlock_file_a_wall_watches_without_anybody_signing_in(
         assert nobody.get("/healthz").json()["locked"] is True
         assert "qkvm_unlocked 0" in nobody.get("/metrics", headers=collector).text
         # And the file opens nothing any more: taking the option away is how it is switched off.
-        assert not fits(nobody) and Store(data / "qkvm.json").unlock is None
+        assert not fits(nobody) and fitted_in_the_file(data / "qkvm.json") is None
 
     with wall(data, sign_in=False, unlock_secret=SECRET) as later:  # given again, it takes one sign-in to fit again
         assert later.get("/healthz").json()["locked"] is True
@@ -340,7 +356,7 @@ def test_started_locked_a_wall_keeps_no_key_and_no_sign_in(tmp_path: Path) -> No
     assert (carried / "unlock.key").exists() and (carried / "sessions.json").exists()
     with wall(carried, sign_in=False, locked_start=True) as later:
         assert later.get("/healthz").json()["locked"] is True and not let_in(later, cookie)
-        assert not fits(later) and Store(carried / "qkvm.json").unlock is None
+        assert not fits(later) and fitted_in_the_file(carried / "qkvm.json") is None
     assert not (carried / "unlock.key").exists() and not (carried / "sessions.json").exists()
 
 

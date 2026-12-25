@@ -20,6 +20,7 @@ import re
 import secrets
 import shlex
 import signal
+import socket
 import ssl
 import stat
 import sys
@@ -69,7 +70,7 @@ CLOSE_LOG_WITHIN = 120.0
 # certify that every bundled component is vulnerability-free. The same floors are in
 # pyproject.toml; this warns about environments maintained outside the normal installer. (av 19 needs Python 3.12: on 3.11
 # the floor is the newest there is for it, as pyproject.toml says.)
-SAFE_FROM = {"starlette": (1, 3, 1), "websockets": (17, 4, 0), "cryptography": (51, 0, 1), "anyio": (4, 14, 2), "idna": (3, 15, 0), "dnspython": (2, 9, 0), "certifi": (2026, 10, 19), "h11": (0, 16, 0), "aiortc": (1, 17, 2), "av": (19, 1, 0) if sys.version_info >= (3, 12) else (18, 1, 1), "pylibsrtp": (1, 2, 0)}
+SAFE_FROM = {"starlette": (1, 3, 1), "websockets": (17, 4, 0), "cryptography": (51, 0, 1), "anyio": (4, 14, 2), "idna": (3, 15, 0), "dnspython": (2, 9, 0), "certifi": (2026, 10, 19), "h11": (0, 16, 0), "aiortc": (1, 18, 0), "av": (19, 1, 0) if sys.version_info >= (3, 12) else (18, 1, 1), "pylibsrtp": (1, 2, 0)}
 
 
 def _plain_file(path: Path) -> bool:
@@ -261,6 +262,18 @@ def lacks(connection: H11Protocol) -> list[str]:
     return missing
 
 
+def _sent_at_once(transport: asyncio.BaseTransport) -> None:
+    """Whatever is written to a browser goes out at once. As a connection comes, the system keeps a small last piece back until
+    the other side has said that it has the one before, which it says up to 40 ms late or more: a picture whose answer went in
+    two pieces came that much later, and so did a word of the live line. asyncio sees to it for connections it makes, and not
+    for these: it asks how the socket was made, and those that came in by one opened without a protocol's name (netbind), or in
+    Windows any, say nothing of it."""
+    came_in = transport.get_extra_info("socket")
+    if came_in is not None and came_in.family in (socket.AF_INET, socket.AF_INET6):
+        with contextlib.suppress(OSError):  # (gone by now)
+            came_in.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+
 class Http(H11Protocol):
     """The web server's HTTP, with two clocks added: for a connection that does not ask, and for one that does not listen.
 
@@ -299,6 +312,7 @@ class Http(H11Protocol):
 
     def connection_made(self, transport: asyncio.Transport) -> None:  # type: ignore[override]
         super().connection_made(transport)
+        _sent_at_once(transport)
         if Http._counting is None:
             missing = lacks(self)
             Http._ahead_timed = not any(name in AHEAD_USES for name in missing)

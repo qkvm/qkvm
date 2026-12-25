@@ -147,7 +147,10 @@ jobs:
   tested_commit:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
-    timeout-minutes: 170  # (the tag's own Tests run takes about 90 minutes on Windows, and may queue)
+    # The tag's own Tests run took 200 minutes on 2026-12-21, when this wait gave up after 165: its jobs may wait for runners
+    # (main's run of the same commit runs beside it), a job of it may take 150 minutes, and may have waited behind one that
+    # took as long. (GitHub ends any job at 360.)
+    timeout-minutes: 345
     permissions:
       actions: read
       contents: read
@@ -178,7 +181,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          for attempt in $(seq 1 640); do
+          attempt=0
+          give_up=$((SECONDS + 330 * 60))  # (by the clock, and before the job's own limit, so that the end says why)
+          while [ "$SECONDS" -lt "$give_up" ]; do
+            attempt=$((attempt + 1))
             runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow tests.yml \
               --commit "$GITHUB_SHA" --limit 100 --json databaseId,createdAt,headSha,status,conclusion,event)
             latest=$(jq --arg sha "$GITHUB_SHA" \
@@ -538,7 +544,7 @@ jobs:
         uses: ./.github/security
         with:
           arch: amd64
-          libraries: libraries/requirements/cp313-linux-x86_64.txt
+          libraries: libraries/requirements/cp314-linux-x86_64.txt
       # (The ID this upload gets is handed on: the draft is made only while no archive of this name newer than this one
       # is listed. It replaces one of its name, as every upload of this run does: a run again uploads anew.)
       - id: upload
@@ -584,7 +590,7 @@ jobs:
         uses: ./.github/security
         with:
           arch: arm64
-          libraries: libraries/requirements/cp313-linux-aarch64.txt
+          libraries: libraries/requirements/cp314-linux-aarch64.txt
       # (The ID this upload gets is handed on: the draft is made only while no archive of this name newer than this one
       # is listed. It replaces one of its name, as every upload of this run does: a run again uploads anew.)
       - id: upload

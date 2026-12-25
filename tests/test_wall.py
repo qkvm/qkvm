@@ -163,7 +163,7 @@ def test_first_run_setup_then_login(tmp_path: Path) -> None:
         assert session.pop("recovery") is True and session.pop("recovery_created") > 0  # setup made the recovery key
         assert session == {
             "initialized": True, "authenticated": True, "ask_name": False, "setup_code_required": False, "min_password": 10,
-            "unlocks_at_start": True,
+            "unlocks_at_start": True, "handoff": True,
         }  # fmt: skip
         assert (account["name"], account["role"]) == ("admin", "admin")  # the first account runs everything
         assert client.get("/api/v1/wall").json() == {"interval": 1.0, "live": 2, "devices": []}

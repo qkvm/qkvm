@@ -85,7 +85,7 @@ from .kvm import (
     ws_connect as _to_a_device,
     ws_error,
 )
-from .served import LEND_GRACE, SERVED_PATH, SUFFIX, Lending, Served, Superseded, addresses_of, scrubbed
+from .served import LEND_GRACE, SERVED_PATH, SUFFIX, FolderImage, Lending, Served, Superseded, addresses_of, scrubbed
 
 if TYPE_CHECKING:
     from .openbmc import OpenBmcScreen  # (made where it is needed: it is a VNC reader's, and that reader uses this file)
@@ -1164,14 +1164,15 @@ def own_media(place: str | None, places: dict[str, str]) -> str | None:
     return lies_under(place, places.get("system")) or lies_under(place, places.get("manager"))
 
 
-def remote_media_switch(manager: dict[str, Any], place: str | None, ami: bool) -> str | None:
+def remote_media_switch(manager: dict[str, Any], place: str | None, ami: bool, media: str | None) -> str | None:
     """Where AMI's controller is told to switch its remote media on (`AMIVirtualMedia.EnableRMedia`, documented for AMI's
     MegaRAC as Lenovo's System Manager): the target its manager names for it, or, on a controller whose root says AMI and whose
-    manager keeps virtual media, the place AMI documents under that manager. None for any other."""
+    manager keeps virtual media of its own (`media`: see `own_media`), the place AMI documents under that manager. None for
+    any other."""
     named = link(_dig(manager, "Actions", "Oem", "#AMIVirtualMedia.EnableRMedia", "target"))
     if named is not None:
         return named
-    if ami and place and link(_dig(manager, "VirtualMedia", "@odata.id")):
+    if ami and place and media:
         return f"{place.rstrip('/')}/Actions/Oem/AMIVirtualMedia.EnableRMedia"
     return None
 
@@ -1182,6 +1183,8 @@ def amis(drive: Any) -> bool:
     return "AMIVirtualMedia" in (plain(_dig(drive, "@odata.type"), 100) or "") or isinstance(_dig(drive, "Oem", "Ami"), dict)
 
 
+RMEDIA_SWITCHED_ON = "Remote media was switched on in the controller's settings for it, and stays on."
+NOT_ITS_OWN_DRIVES = "the virtual drives the controller lists are not among this server's own"
 RMEDIA_STAYED_OFF = (
     "Nothing was mounted: the controller took the switch of its remote media, and says it is still off. Some firmware keeps "
     "it off until an image share is set in its own settings (Media Redirection, General Settings, Mount CD/DVD): qKVM cannot "
@@ -1372,6 +1375,8 @@ class RedfishDevice(Device):
         # allows a "Cd" boot override, and its boot override as last read.
         self._media_place: str | None = None
         self._media_drive: dict[str, Any] | None = None
+        self._media_foreign = False  # none was found, and its lists name drives that are not the server's own (`lies_under`)
+        self._media_refused = False  # ...or a list of such, or a drive: said in the log once
         self._media_at = float("-inf")
         self._media_found_at = float("-inf")
         self._media_changed_at = float("-inf")  # (wall-clock) when a mount or an unmount from here last read the drive
@@ -1902,14 +1907,15 @@ class RedfishDevice(Device):
             version = plain(manager.get("FirmwareVersion"), 40)
             if place and manager and manager.get("FirmwareVersion") is None:  # (not said at all: what is said and is no text, is not looked for elsewhere)
                 version = await self._inventory_version(manager, place, places.get("update"), urgent)
+            media = self._own_media(manager)
             # "IKVM" is where AMI's controllers keep it, on the boards whose maker left it in.
             self._controller = {
                 "version": version,
                 "console": link(_dig(manager, "IKVM", "@odata.id")),
                 "rfb": rfb_console(manager),  # OpenBMC's console (openbmc.py)
                 "openbmc": is_openbmc(manager),
-                "media": own_media(link(_dig(manager, "VirtualMedia", "@odata.id")), places),  # its virtual media, its own (`own_media`)
-                "rmedia": remote_media_switch(manager, place, self._ami_root),  # AMI's switch for them (see `remote_media_switch`)
+                "media": media,  # its virtual media, its own
+                "rmedia": remote_media_switch(manager, place, self._ami_root, media),  # AMI's switch for them (see `remote_media_switch`)
                 "known": True,
             }
             self._controller_at = time.monotonic()
@@ -4121,11 +4127,25 @@ class RedfishDevice(Device):
         said = [place for place in (self._system_media, self._controller.get("media")) if place]
         return [(place, False) for place in dict.fromkeys(said)] + ([(guessed, True)] if guessed and guessed not in said else [])
 
+    def _own_media(self, owner: dict[str, Any]) -> str | None:
+        """The list of virtual media this resource (the computer, or its controller) links, where it is the server's own
+        (`own_media`); one that is not is none, and said in the log."""
+        linked = link(_dig(owner, "VirtualMedia", "@odata.id"))
+        own = own_media(linked, self._places)
+        if linked and own is None:
+            self._not_its_own_media(linked)
+        return own
+
+    def _not_its_own_media(self, place: str) -> None:
+        if not self._media_refused:  # (once: a controller says it at every look)
+            self._media_refused = True
+            log.warning("%s: virtual media its controller names is not among this server's own (%s), and is left out", self.label, place[:120])
+
     def _system_seen(self, system: dict[str, Any]) -> None:
         """What a read of the computer says of its virtual media: where it keeps them, the "Cd" boot target, the override."""
         self._cd_target = "Cd" in boot_targets(system)
         self._override_seen = boot_override(system)
-        self._system_media = own_media(link(_dig(system, "VirtualMedia", "@odata.id")), self._places)
+        self._system_media = self._own_media(system)
 
     async def _media_look(self, system: dict[str, Any], urgent: bool = False, force: bool = False) -> None:
         """The drive, read at a look at the server (every MEDIA_LOOK_EVERY seconds; `force`: now), for the tile. A read that
@@ -4190,6 +4210,7 @@ class RedfishDevice(Device):
             if drive is not None and is_cd(drive):
                 return self._media_place, drive
         found: list[tuple[str, dict[str, Any]]] = []
+        foreign = False
         for collection, guessed in self._media_collections(guess):
             try:
                 members = (await self._read(collection, urgent, False, denied_is_an_answer=guessed))[0].get("Members")
@@ -4198,7 +4219,11 @@ class RedfishDevice(Device):
                     raise
                 continue  # (not there: AMI's lists none while its remote media is off)
             # (A drive is one the collection lists directly under itself: `lies_under`.)
-            places = [place for one in listed(members)[:MOST_DRIVES] if isinstance(one, dict) and (place := lies_under(link(one.get("@odata.id")), collection, True))]
+            named = [place for one in listed(members)[:MOST_DRIVES] if isinstance(one, dict) and (place := link(one.get("@odata.id")))]
+            places = [place for place in named if lies_under(place, collection, True)]
+            if elsewhere := next((place for place in named if place not in places), None):
+                foreign = True
+                self._not_its_own_media(elsewhere)
             places.sort(key=lambda place: "cd" not in place.rstrip("/").rsplit("/", 1)[-1].lower())  # (AMI's CD1, CD2, ... first)
             for place in places:
                 drive = await self._get(place, urgent, vital=False)
@@ -4210,6 +4235,7 @@ class RedfishDevice(Device):
             if found:
                 break
         self._media_found_at = time.monotonic()
+        self._media_foreign = foreign and not found
         if not found:
             return None, None
         ours = next((one for one in found if lending is not None and holds(one[1], lending.token, (lending.name, lending.url_name))), None)
@@ -4306,6 +4332,9 @@ class RedfishDevice(Device):
             raise self._not_done(ex) from None
         if place is not None and drive is not None:
             return place, drive, None
+        if self._media_foreign:
+            # (Its remote media is on, or it has none to switch on: the drives it lists show, and are another's.)
+            raise KvmError("no_virtual_media", f"Nothing was sent: {NOT_ITS_OWN_DRIVES}", 404)
         switch = self._controller.get("rmedia")
         if switch is None:
             raise KvmError("no_virtual_media", "Nothing was sent: the server's controller lists no virtual CD-ROM drive.", 404)
@@ -4343,9 +4372,11 @@ class RedfishDevice(Device):
                 place, drive = await self._cd_drive(urgent=True)
                 if place is not None and drive is not None:
                     self._controller_at = float("-inf")  # (read afresh at the next look: it links them now)
-                    return place, drive, "Remote media was switched on in the controller's settings for it, and stays on." if switched else None
+                    return place, drive, RMEDIA_SWITCHED_ON if switched else None
             if self._closed:
                 raise RETIRED.with_traceback(None)
+            if self._media_foreign:
+                raise KvmError("no_virtual_media", f"Nothing was mounted: {NOT_ITS_OWN_DRIVES}" + (f". {RMEDIA_SWITCHED_ON}" if switched else ""), 404)
             if time.monotonic() >= deadline:
                 how = "was switched on" if switched else "is on"
                 raise KvmError("action_failed", f"Nothing was mounted: the controller's remote media {how}, and no virtual CD-ROM drive showed within {RMEDIA_WITHIN:.0f} seconds. Try again in a moment.", 409)
@@ -4457,14 +4488,23 @@ class RedfishDevice(Device):
         await self._which_server_for_media()
         place, now, note = await self._drive_for_a_mount(still)
         self._media_place, self._media_drive = place, now  # (as a look would have it: the notes say of this drive)
+        try:
+            return await self._put_in(place, now, image, found, served, by, still) or note
+        except KvmError as ex:
+            if note is None or ex is RETIRED:
+                raise
+            # (Remote media switched on for this mount stays on, and is said: the switch is a command, as any.)
+            raise KvmError(ex.code, f"{ex.message.replace('Nothing was sent', 'Nothing was mounted').rstrip('.')}. {note}", ex.status) from None
+
+    async def _put_in(self, place: str, now: dict[str, Any], image: str, found: FolderImage, served: Served, by: str, still: Callable[[], bool] | None) -> str | None:
+        """The rest of a mount: this image of the folder (`found`) in the drive at `place`, which says `now`."""
         # Read again, once, for all that follows: the settings may have changed while the drive was looked for, and one
         # reading makes the image's address, its kind and its password (the outside review's fourth round).
         base = served.base()
         if base is None:
             raise KvmError("action_failed", self._media_notes(served)[0], 409)
         if base.startswith("http://") and self._https_only(now):
-            refusal = self._media_notes(served)[0]
-            raise KvmError("action_failed", f"Nothing was mounted: {refusal} {note}" if note else f"Nothing was sent: {refusal}", 409)
+            raise KvmError("action_failed", f"Nothing was sent: {self._media_notes(served)[0]}", 409)
         lending = self._lending()
         if inserted(now):
             if lending is not None and lending.name == image and holds(now, lending.token, (lending.name, lending.url_name)):
@@ -4473,9 +4513,7 @@ class RedfishDevice(Device):
         # (Its drive's own action, or nothing: before anything is lent, so that no address or password is made for it.)
         target = own_action(place, link(_dig(now, "Actions", "#VirtualMedia.InsertMedia", "target")), "VirtualMedia.InsertMedia")
         if target is None:
-            # (Remote media switched on for this mount stays on, and is said: the switch is a command, as any.)
-            refusal = "the controller gave a place for putting it in that is not among its drive's own actions"
-            raise KvmError("action_failed", f"Nothing was mounted: {refusal}. {note}" if note else NOT_ITS_OWN.format("its drive's"))
+            raise KvmError("action_failed", NOT_ITS_OWN.format("its drive's"))
         addresses = await addresses_of(self.spec.base_url)
         if not addresses:
             raise KvmError("action_failed", "Nothing was sent: the address of the server's controller could not be looked up, and its image is served to that address alone.", 409)
@@ -4519,7 +4557,7 @@ class RedfishDevice(Device):
         if not await self._drive_shows(place, lambda drive: holds(drive, lending.token, (lending.name, lending.url_name)) is not False):
             said = "The controller took the mount, and does not show the image in its drive: look again in a moment. qKVM serves it to the controller meanwhile."
             raise KvmError("timeout", said + port_80_said(now, base), 504)
-        return note
+        return None
 
     async def media_boot(self, how: str, *, restart: bool, still: Callable[[], bool] | None = None) -> str | None:
         if how not in MEDIA_BOOTS:

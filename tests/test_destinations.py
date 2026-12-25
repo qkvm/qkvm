@@ -7,6 +7,7 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 import time
 from email import message_from_bytes, policy
 from pathlib import Path
@@ -316,6 +317,95 @@ def test_many_changes_at_once_are_one_message() -> None:
     # ...but a program reading the JSON webhook, and PagerDuty's incidents, are told each change by itself.
     assert len(destinations.outgoing("webhook", {"format": "json"}, {"url": "https://example.org/hook"}, many, link="", minimal=False)) == 40
     assert len(destinations.outgoing("pagerduty", {"region": "us"}, {"key": "R0UT1NGKEY0123456789abcdefABCDEF"}, many, link="", minimal=False)) == 40
+
+
+# What each kind a person reads is set up with, and what its service takes in the one field the list is in: characters, or bytes.
+READ = {
+    "email": ({"host": "smtp.example.org", "port": 587, "user": "", "sender": "a@example.org", "to": ["b@example.org"]}, {}, None),
+    "resend": ({"sender": "a@example.org", "to": ["b@example.org"]}, {"key": "re_0123456789"}, None),
+    "slack": ({}, {"url": "https://hooks.slack.com/services/T/B/x"}, None),
+    "teams": ({}, {"url": "https://teams.example.org/x"}, None),
+    "telegram": ({"chat": "-1001"}, {"token": "1:A"}, ("characters", 4096)),
+    "discord": ({}, {"url": "https://discord.com/api/webhooks/1/x"}, ("characters", 2000)),
+    "ntfy": ({}, {"url": "https://ntfy.example.org/x"}, ("bytes", 4096)),
+}
+LINK_APART = ("teams", "ntfy")  # (the wall's address goes in a field of its own there)
+WALL = "https://wall.example.org:8787/"
+SEAL = "qKVM activity log seal: line 123456 head " + "ab" * 32
+
+
+def listed_in(kind: str, many: list[alerts.Alert]) -> str:
+    """The field of the one message of this kind that the list of `many` is in, whole, as its service is sent it."""
+    config, secrets, _ = READ[kind]
+    [sent] = destinations.outgoing(kind, config, secrets, many, link=WALL, minimal=False)
+    if kind == "email":
+        return str(sent.message.get_content()).rstrip("\n")
+    if kind == "ntfy":
+        return str(sent.body.decode())
+    said = json.loads(sent.body)
+    if kind == "teams":
+        return str(said["attachments"][0]["content"]["body"][1]["text"])
+    return str(said["content" if kind == "discord" else "text"])
+
+
+def offline(name: str, count: int) -> list[alerts.Alert]:
+    return [alerts.describe(f"{name} {n:02d}", "192.168.1.20", "online", "offline", device_id=f"d{n}") for n in range(count)]
+
+
+def seal() -> alerts.Alert:
+    return alerts.Alert("log_seal", "qKVM", "", "", "", SEAL, "Keep this message.", event="log_seal")
+
+
+def test_every_kind_a_person_reads_is_held_to_its_services_bound() -> None:
+    assert set(READ) == destinations.SUMMARIZED
+
+
+@pytest.mark.parametrize("name", ["Rack 12, unit", "Rack 12, the build server of the third floor, beside the window, unit", "\U0001f5a5" * 70, "](<&" * 18])
+@pytest.mark.parametrize("kind", READ)
+def test_a_list_names_whole_machines_up_to_thirty_as_many_as_the_service_takes_and_counts_the_rest(kind: str, name: str) -> None:
+    # Cut at the service's bound, a message to Discord or Telegram ended in the middle of a name, without the count and without the
+    # wall's address. ntfy makes a file of what is over its bound.
+    bound = READ[kind][2]
+    for count in (2, 12, 29, 30, 31, 35, 400):
+        text = listed_in(kind, offline(name, count))
+        size = len(text.encode()) if bound and bound[0] == "bytes" else len(text)
+        assert bound is None or size <= bound[1], (count, size)
+        lines = text.split("\n")
+        if kind not in LINK_APART:
+            assert lines.pop() == WALL, (count, text[-80:])
+        named = [line for line in lines if line.startswith("- ")]
+        assert all(line.endswith(f" {n:02d} is offline") for n, line in enumerate(named)), (count, named[-1])  # (each whole, in their order)
+        assert 1 <= len(named) <= 30
+        if len(named) < count:
+            assert lines[-1] == f"and {count - len(named)} more", (count, lines[-1])
+        else:
+            assert lines[-1] == named[-1]
+        if len(named) < min(count, 30):  # fewer than thirty only where one more would not have gone in
+            assert bound is not None and size + (len(named[-1].encode()) if bound[0] == "bytes" else len(named[-1])) + 8 > bound[1], (count, len(named), size)
+
+
+@pytest.mark.parametrize("kind", READ)
+def test_the_daily_seal_is_in_the_message_whole_whatever_else_is(kind: str) -> None:
+    # It is kept there as the proof of that day's activity log: behind thirty changes it was counted away for every kind, and
+    # behind fewer cut away at Discord, while the delivery log said delivered.
+    for before in (1, 25, 29, 30, 60):
+        for after in (0, 40):
+            many = offline("Rack 12, the build server of the third floor, unit", before + after)
+            text = listed_in(kind, [*many[:before], seal(), *many[before:]])
+            assert f"- {SEAL}" in text.split("\n"), (before, after, text[:200])
+            assert "Rack 12, the build server of the third floor, unit 00 is offline" in text  # (and what was wrong is told as well)
+            if 1 + before + after > 30:
+                assert re.search(r"\nand \d+ more", text)
+
+
+@pytest.mark.parametrize("kind", READ)
+def test_a_long_text_of_one_machine_is_cut_and_the_walls_address_is_not(kind: str) -> None:
+    long = alerts.describe("DB", "", "online", "error", "](\u00e9" * 20_000, device_id="x")
+    text, bound = listed_in(kind, [long]), READ[kind][2]
+    if bound is not None:
+        assert len(text.encode() if bound[0] == "bytes" else text) <= bound[1] and "..." in text
+    if kind not in LINK_APART:
+        assert text.endswith(f"\n{WALL}"), text[-80:]
 
 
 # --- how an answer is read -------------------------------------------------------------------------------------------

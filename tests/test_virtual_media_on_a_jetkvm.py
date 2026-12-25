@@ -396,10 +396,12 @@ def test_a_tile_looked_at_once_the_wall_connects_again_names_no_hash_of_an_image
 ) -> None:
     # The narrow check of 0.4.2's fix (r5, P2): the tile is looked at first, and the wall connects again.
     admin, device, (driver, old) = swapped_while_let_go(live_wall, jet, let_go_soon)
-    state_of(admin, device)
+    # (Its first look is given the status known from before, while the new one is read: without the hash too, since 0.5.0.)
+    first = state_of(admin, device).get("media") or {}
+    assert first.get("image") == "new.iso" and first.get("sha256") is None, first
     wait_until(lambda: driver._session is not old and driver._session is not None and driver._session.ready.is_set(), "the wall never connected again", 30)
     wait_until(lambda: state_of(admin, device).get("state") == "online", "the tile never came back", 30)
-    # (Its first looks may still give the status known before, for the few seconds the new one takes: then no hash.)
+
     def no_hash() -> bool:
         media = state_of(admin, device).get("media") or {}
         return media.get("image") == "new.iso" and media.get("sha256") is None
@@ -408,6 +410,34 @@ def test_a_tile_looked_at_once_the_wall_connects_again_names_no_hash_of_an_image
     assert unmount(admin, device, image="new.iso").status_code == 200
     (entry,) = (one for one in live_wall.audit(admin, "media_unmounted") if one["event"] == "media_unmounted")
     assert entry.get("sha256") is None, entry
+
+
+def test_images_listed_as_a_connection_ended_give_no_hash_once_a_new_one_is_begun(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A listing whose answer came in the connection's last moment is kept after that connection's end had let the last one go:
+    # so the next one lets it go as it begins, and before its task has had a first step (one stopped before that runs
+    # nothing at all, its ending included).
+    async def listed(session: Any, method: str, **more: Any) -> Any:
+        return {"files": [{"filename": "new.iso", "size": 5, "createdAt": STAMP}]}
+
+    async def begun() -> None:
+        device = jetkvm.JetKvmDevice(DeviceSpec("jet", "Jet", "http://127.0.0.1:9", "", "secret", kind="jetkvm"))
+        try:
+            monkeypatch.setattr(device, "_call", listed)
+            MEDIA_NOTES.carried(device._media_key, "new.iso", "ab" * 32, 5, STAMP)
+            device._vm_said({"source": "Storage", "mode": "CDROM", "filename": "new.iso", "size": 5})
+            await device._files(jetkvm._Session())
+            assert (device.media_now() or {}).get("sha256") == "ab" * 32
+            device._start()
+            assert device._task is not None
+            device._task.cancel()
+            await asyncio.wait({device._task})
+            now = device.media_now() or {}
+            assert now.get("image") == "new.iso" and now.get("sha256") is None, now
+        finally:
+            MEDIA_NOTES.forget(device._media_key, "new.iso")
+            await device.close()
+
+    asyncio.run(begun())
 
 
 def test_another_jetkvm_at_the_address_is_sent_none_of_the_image(live_wall: Wall, jet: FakeJetKvm) -> None:

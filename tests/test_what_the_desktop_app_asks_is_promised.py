@@ -22,6 +22,8 @@ DESKTOP_ASKS: list[tuple[str, str, tuple[str, ...]]] = [
     ("GET", "/api/v1/session", ()),
     ("POST", "/api/v1/login", ()),
     ("POST", "/api/v1/logout", ()),
+    ("POST", "/api/v1/handoff/begin", ()),  # signing in through the browser (from Desktop 0.5.0)
+    ("POST", "/api/v1/handoff/poll", ()),
     ("POST", "/api/v1/display", ()),
     ("GET", "/api/v1/status", ()),
     ("GET", "/api/v1/wall", ()),
@@ -77,4 +79,4 @@ def test_the_live_line_the_desktop_app_opens_is_promised_and_served(tmp_path: Pa
 
 
 def test_the_list_says_each_request_once() -> None:
-    assert len({(method, path) for method, path, _ in DESKTOP_ASKS}) == len(DESKTOP_ASKS) == 27
+    assert len({(method, path) for method, path, _ in DESKTOP_ASKS}) == len(DESKTOP_ASKS) == 29

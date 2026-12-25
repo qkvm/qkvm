@@ -1451,6 +1451,9 @@ def sqlite_open(path: Path, *, read: bool = False, **how: Any) -> sqlite3.Connec
     in a found open folder SQLite's files took the folder's entries, and what the wall saw of each machine was everybody's
     to read). The database is made private where there is none (open_private), its -wal and -shm beside it (_beside), and
     into_wal takes a new one to WAL without a rollback journal. `read`: opened to be read (read_only_uri: never made).
+    What a file says of itself is not trusted (trusted_schema off): a file somebody else made may hold, under the name of a
+    table of ours, a view whose query uses what this program never does (an FTS5 search, a pragma's table), and SQLite then
+    refuses to run it. Our own tables have no view, trigger or index that needs that trust.
     """
     with _SQLITE_OPENING:
         if not read:
@@ -1459,11 +1462,10 @@ def sqlite_open(path: Path, *, read: bool = False, **how: Any) -> sqlite3.Connec
             except FileExistsError:
                 pass
         _beside(path)
-        if read:
-            return sqlite3.connect(read_only_uri(path), uri=True, factory=_Private, **how)
-        conn = sqlite3.connect(path, factory=_Private, **how)
+        conn = sqlite3.connect(read_only_uri(path) if read else path, uri=read, factory=_Private, **how)
     try:
-        if path.stat().st_size == 0:
+        conn.execute("PRAGMA trusted_schema = OFF")
+        if not read and path.stat().st_size == 0:
             # A database just made: whatever is written first (auto_vacuum's page, the header into_wal writes) without a rollback
             # journal file (into_wal says why).
             conn.execute("PRAGMA journal_mode = MEMORY").fetchall()

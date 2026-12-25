@@ -35,6 +35,15 @@ def quick(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(kvm, "RESET_LOOK_EVERY", 0.1)
 
 
+@pytest.fixture
+def seen_in_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """For a change that is to be seen: the program's own twenty seconds for it (they cost nothing: it is over at the change),
+    and ten for the screen before the press. The three above also hold the start of the video worker that compares the
+    pictures, which a busy computer does not make in every time; they are for what is to be said once they are over."""
+    monkeypatch.setattr(kvm, "SEEN_WITHIN", 20.0)
+    monkeypatch.setattr(kvm, "RESET_BEFORE_WITHIN", 10.0)
+
+
 @pytest.fixture(scope="module", autouse=True)
 def a_video_worker_first() -> None:
     # The pictures are compared in the isolated video worker. The first of a process may take seconds to start on Windows
@@ -72,7 +81,7 @@ def a_comet(**more: Any) -> FakeKvm:
     return FakeKvm(FakeState(atx=True, computer_follows=True, picture=a_jpeg(BLUE), picture_type="image/jpeg", **more)).start()
 
 
-def test_a_reset_is_done_once_the_picture_changes_while_the_signal_stays(tmp_path: Path) -> None:
+def test_a_reset_is_done_once_the_picture_changes_while_the_signal_stays(tmp_path: Path, seen_in_time: None) -> None:
     fake = a_comet(restarts_to=a_jpeg(BLACK), restart_after=0.5)
     try:
         with wall(tmp_path) as client:
@@ -110,7 +119,7 @@ def test_a_reset_whose_picture_stays_as_it_was_is_said_pressed_and_not_seen(tmp_
 
 
 @pytest.mark.parametrize("witness", ["signal", "size"])
-def test_a_reset_is_seen_where_the_signal_goes_or_the_pictures_size_changes(tmp_path: Path, witness: str) -> None:
+def test_a_reset_is_seen_where_the_signal_goes_or_the_pictures_size_changes(tmp_path: Path, witness: str, seen_in_time: None) -> None:
     fake = a_comet()
     try:
         with wall(tmp_path) as client:
@@ -130,7 +139,7 @@ def test_a_reset_is_seen_where_the_signal_goes_or_the_pictures_size_changes(tmp_
         fake.stop()
 
 
-def test_a_reset_of_a_dark_screen_is_seen_when_a_picture_comes_and_said_where_none_does(tmp_path: Path) -> None:
+def test_a_reset_of_a_dark_screen_is_seen_when_a_picture_comes_and_said_where_none_does(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake = a_comet(signal=False)
     try:
         with wall(tmp_path) as client:
@@ -138,7 +147,9 @@ def test_a_reset_of_a_dark_screen_is_seen_when_a_picture_comes_and_said_where_no
             took, reply = press(client, device)
             assert (reply.status_code, reply.json()["note"]) == (200, "pressed; its screen stayed dark, so a restart was not seen: look at it before pressing again"), reply.text
             assert took >= kvm.SEEN_WITHIN
-            # The machine's firmware puts a picture on a screen that was asleep: that is the restart.
+            # The machine's firmware puts a picture on a screen that was asleep: that is the restart. (Seen as it comes: with the
+            # program's own time for it.)
+            monkeypatch.setattr(kvm, "SEEN_WITHIN", 20.0)
             fake.state.actions.clear()
             after_the_press(fake, lambda: setattr(fake.state, "signal", True))
             took, reply = press(client, device)
@@ -194,9 +205,10 @@ NOT_SEEN = (
     "pressed; its screen was not seen to change within 3 seconds, and some machines keep their picture a while through a "
     "restart: look at it before pressing again"
 )
+ITS_OWN = "pressed; the screen of the computer on input 1 changed, as at a restart (the KVM's power board may be wired to another computer)"
 AFTER_THE_PRESS = {  # (what is done after the press, on a KVM of two inputs: what the reset is then said to be)
     "another input, its picture": ANOTHER_COMPUTER, "another input, its picture and size": ANOTHER_COMPUTER,
-    "its own restart": None, "its own restart, and its switch does not answer": SWITCH_UNSAID,
+    "its own restart": ITS_OWN, "its own restart, and its switch does not answer": SWITCH_UNSAID,
 }  # fmt: skip
 
 
@@ -205,11 +217,12 @@ def status(client: Any, device: str) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize("after", list(AFTER_THE_PRESS))
-def test_a_reset_is_not_judged_by_another_computers_screen(tmp_path: Path, after: str) -> None:
+def test_a_reset_is_not_judged_by_another_computers_screen(tmp_path: Path, after: str, seen_in_time: None) -> None:
     # F6: after the press, the KVM's switch puts another input on screen (at its own buttons, say), whose picture differs,
     # and maybe its size; the computer that was reset shows no change. What the other computer shows is no word of the
-    # restart: never said "restarted" on it. Its own restart, on the input that was on screen, is; and a change that its
-    # switch, read after it, does not say is of that input is said as such.
+    # restart: never said "restarted" on it. Its own restart, on the input that was on screen, is, with whose screen it was
+    # that changed (0.5.0: the board may be wired to another computer than the one on screen); and a change that its switch,
+    # read after it, does not say is of that input is said as such.
     fake = a_comet(ports=[BLUE, BLACK])
     try:
         with wall(tmp_path) as client:
@@ -242,11 +255,13 @@ AT_THE_PRESS = {  # (how its switch is at the press, on a KVM of two inputs, and
 
 
 @pytest.mark.parametrize("case", list(AT_THE_PRESS))
-def test_a_reset_whose_switch_does_not_say_at_the_press_is_still_judged(tmp_path: Path, case: str) -> None:
+def test_a_reset_whose_switch_does_not_say_at_the_press_is_still_judged(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     # The review of 0.4.2: on a KVM of several inputs, a switch that did not say which input was on screen at the press
     # (no answer, its word that it has none, or late beside a slow picture) left the reset looked at by nothing, and said
     # done. The screen is judged all the same; a change of it is not taken for the restart, not knowing whose it is.
     reply_said, holds, picture_holds, changes, note = AT_THE_PRESS[case]
+    if changes:  # (see `seen_in_time`; the time for the screen before the press is what the slow one of these is about)
+        monkeypatch.setattr(kvm, "SEEN_WITHIN", 20.0)
     fake = a_comet(ports=[BLUE, BLACK])
     try:
         with wall(tmp_path) as client:
@@ -365,7 +380,7 @@ def test_a_resets_looks_go_at_their_pace_however_long_each_takes(tmp_path: Path,
 
 
 @pytest.mark.parametrize("case", ["its signal went", "its signal came", "its signal went, and a look begun before answers after"])
-def test_what_a_resets_look_heard_of_the_signal_is_the_kvms_last_word(tmp_path: Path, case: str) -> None:
+def test_what_a_resets_look_heard_of_the_signal_is_the_kvms_last_word(tmp_path: Path, case: str, seen_in_time: None) -> None:
     # F9: a reset's look reads the KVM's streamer, which says the signal went (or came) with the restart, while the tile
     # still says what the look before the press heard. That is the KVM's last word on it: where its streamer says nothing
     # after (stock kvmd's, once nobody holds it), the tile goes by it, and does not go back to what was said before the press;

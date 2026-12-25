@@ -81,6 +81,7 @@ from .kvm import (
     MediaOffer,
     Snapshot,
     UploadCut,
+    _HowItWent,
     _dig,
     _looked_at,
     _transport_error,
@@ -751,11 +752,28 @@ class JetKvmDevice(Device):
     def _cookie(self, token: str | None) -> dict[str, str]:
         return {"Cookie": f"authToken={token}"} if token else {}
 
+    async def _ask(self, path: str, limit: int, within: float | None = None, token: str | None = None) -> httpx.Response:
+        """The answer to a question that changes nothing (a GET). Asked again where it went out on a connection kept from before
+        and nothing came back on it: one the JetKVM closed as it sat idle, or as it restarted, which says nothing of how it is
+        now (as KvmDevice._request has it; seen on Windows over HTTPS, where the HTTP library does not notice such an end by
+        itself). No more times than connections are kept: then it goes out on one made for it, and what comes of that is the
+        answer. A sign-in, an upload and the offer of a connection do not go this way: they are never sent twice."""
+        again = self.LIMITS.max_keepalive_connections or 0
+        while True:
+            client = await self._http()
+            request = client.build_request("GET", path, headers=self._cookie(token))
+            went = _HowItWent(request)
+            try:
+                return await self._send(client, request, limit, within)
+            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError):
+                if not went.on_a_kept_one_closed() or not again:
+                    raise
+                again -= 1
+
     async def _fresh_from_its_box(self) -> bool:
         """Whether nobody has chosen yet, at its own page, how this JetKVM is signed in to. It lets nobody in until then."""
         try:
-            client = await self._http()
-            reply = await self._send(client, client.build_request("GET", "/device/status"), MAX_PROBE)
+            reply = await self._ask("/device/status", MAX_PROBE)
             said = read_json(reply) if reply.status_code == 200 else None
         except (httpx.HTTPError, ValueError, KvmError):
             return False
@@ -791,9 +809,8 @@ class JetKvmDevice(Device):
         """The number the JetKVM that answers gives for itself (own_number), asked under `token`; None where it gives none (an
         older one that has no /device). _SessionRefused where it does not take the token; KvmError where it could not be
         asked."""
-        client = await self._http()
         try:
-            reply = await self._send(client, client.build_request("GET", "/device", headers=self._cookie(token)), MAX_REPLY)
+            reply = await self._ask("/device", MAX_REPLY, token=token)
         except httpx.HTTPError as ex:
             raise _transport_error(ex, self.spec.tls) from ex
         if reply.status_code == 401:
@@ -812,8 +829,7 @@ class JetKvmDevice(Device):
         """The number the JetKVM that answers says at /device with no session (own_number): one without a password says it to
         anybody. None where it says none so (one with a password answers 401), or could not be asked."""
         try:
-            client = await self._http()
-            reply = await self._send(client, client.build_request("GET", "/device"), MAX_REPLY)
+            reply = await self._ask("/device", MAX_REPLY)
             said = read_json(reply) if reply.status_code == 200 else None
         except (httpx.HTTPError, ValueError, KvmError):
             return None
@@ -1031,7 +1047,7 @@ class JetKvmDevice(Device):
         if self._task is None or self._task.done():
             # (What was done to it while no connection was held, at its own page say, was not seen: its images are
             # given no hash till they are listed again over this one. See `_vm_said`.)
-            self._listed = {}
+            self._listed_let_go()
             self._session = _Session()
             self._task = asyncio.create_task(self._run(self._session))
         assert self._session is not None
@@ -1156,7 +1172,7 @@ class JetKvmDevice(Device):
             if session is self._session:
                 # (What is done to it while no connection is held, at its own page say, is not seen: its images are
                 # given no hash from here, an unmount asked before it is connected again too. See `_vm_said`.)
-                self._listed = {}
+                self._listed_let_go()
             if session.keeping is not None:
                 session.keeping.cancel()
             for _, waiting in session.echoes_due:
@@ -1259,7 +1275,7 @@ class JetKvmDevice(Device):
         # and the library warns about every one of them. That is how video starts, not something to report.
         logging.getLogger("aiortc.codecs.h264").setLevel(logging.ERROR)
 
-        from .video import BoundedDecoderQueue, VideoError, VideoUnavailable, Worker, install_aiortc_boundary
+        from .video import BoundedDecoderQueue, VideoError, VideoUnavailable, Worker, held_back, install_aiortc_boundary
 
         try:
             install_aiortc_boundary()
@@ -1350,8 +1366,9 @@ class JetKvmDevice(Device):
                 # the connection's opening, as after a screen that came back: a connection opened with a signal that never sent
                 # one waited until nobody had watched for five minutes, its tile saying "Waiting for the first picture".)
                 stalled = _picture_overdue(session)
-                if stalled and session.frame is not None and getattr(session.decoding, "awaiting_key_frame", False):
-                    # Its video comes, and is let go of up to a key frame it does not send when asked: not a JetKVM that stopped
+                if stalled and session.frame is not None and (getattr(session.decoding, "awaiting_key_frame", False) or held_back(receiver)):
+                    # Its video comes, and is let go of up to a key frame it does not send when asked (by the wall, where decoding
+                    # fell behind; by the WebRTC library, after a packet that was lost for good): not a JetKVM that stopped
                     # sending video, nor one that is down. Made anew: a new connection begins with one (the review's P1). After
                     # one made anew for that a moment ago, once it waited longer (DEAF_MOST); meanwhile it is the connection.
                     if time.monotonic() - session.frame_at > self._deaf_wait():
@@ -1584,7 +1601,7 @@ class JetKvmDevice(Device):
                 return
             log.info("%s: in use from another browser", self.label)
             session.taken = self._displaced = True
-            self._listed = {}  # (what its own page does to its images and its drive is not seen: see `_vm_said`)
+            self._listed_let_go()  # (what its own page does to its images and its drive is not seen: see `_vm_said`)
             self._status = {"state": "busy", "error": IN_USE.as_dict(), "kind": self.kind}
             self._status_at = time.monotonic()
             self._let_go_at_hand_over(session)
@@ -2194,8 +2211,7 @@ class JetKvmDevice(Device):
             finally:
                 _LOOKING_FOR_ALERTS.reset(looking)
         try:
-            client = await self._http()
-            reply = await self._send(client, client.build_request("GET", "/device/status"), MAX_PROBE, PROBE_TIME)
+            reply = await self._ask("/device/status", MAX_PROBE, PROBE_TIME)
         except (httpx.HTTPError, KvmError):
             reply = None
         if reply is None or reply.status_code != 200:
@@ -2754,8 +2770,17 @@ class JetKvmDevice(Device):
         self._vm_known, self._vm = True, said if isinstance(said, dict) else None
         seen = tuple(said.get(one) for one in ("source", "mode", "filename", "size")) if isinstance(said, dict) else None
         if seen != self._vm_seen and not ours:
-            self._listed = {}
+            self._listed_let_go()
         self._vm_seen = seen
+
+    def _listed_let_go(self) -> None:
+        """The images as listed last, let go of (`_vm_said` says when), and the hash one of them gave the drive's image with
+        them in the status kept from the last look: that is what a tile looked at again is given first, while a new one is read."""
+        self._listed = {}
+        kept = self._status
+        media = kept.get("media") if kept is not None else None
+        if kept is not None and isinstance(media, dict) and media.get("sha256") is not None:
+            self._status = {**kept, "media": {**media, "sha256": None}}
 
     def media_now(self) -> dict[str, Any] | None:
         vm = self._vm

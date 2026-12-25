@@ -396,8 +396,26 @@ class Check:
         session = self.answered("GET /api/v1/session (no sign-in)", "/api/v1/session", response, self.entry("GET", "/api/v1/session"))
         if isinstance(session, dict) and (session.get("authenticated") is not False or session.get("user") is not None):
             self.report.say(FAIL, "GET /api/v1/session (no sign-in)", "a request without a sign-in is said to be signed in")
+        self.signing_a_program_in(session)
         self.words_file()
         return healthz
+
+    def signing_a_program_in(self, session: Any) -> None:
+        """Whether the wall says that a program can be signed in through the browser (`handoff`) where it is so: set up and not
+        locked. What begins one is a POST, which this checker does not send. Asked again before it is told as wrong: a wall
+        locks itself, and is unlocked, between two questions."""
+        if self.reading.later("0.5.0"):
+            return
+        for again in (True, False):
+            if not isinstance(session, dict) or not isinstance(session.get("handoff"), bool):
+                return  # (not as promised at all, which is told already)
+            healthz, _ = _json(self.wall.get("/healthz", token=False))
+            locked = isinstance(healthz, dict) and healthz.get("locked") is True
+            if session["handoff"] is (session.get("initialized") is True and not locked):
+                return
+            if again:
+                session, _ = _json(self.wall.get("/api/v1/session", token=False))
+        self.report.say(FAIL, "GET /api/v1/session (no sign-in)", "`handoff` is not what `initialized` and the `locked` of GET /healthz say together")
 
     def words_file(self) -> None:
         """words.json, which every wall serves: what it holds, and every code the promise names, with its statuses."""

@@ -165,6 +165,9 @@ const SETUP_PATIENCE = 240000;  // ms
 // An addition is waited for as long as a slow server controller takes to be told apart and signed in to (more than
 // the usual 30 s on a real one: the wall added it while the page said it took too long, and it was added again).
 const ADD_PATIENCE = 180000;  // ms
+// Find KVMs asks every address of a network, 64 at once, and most of them answer nothing: each 64 take four seconds, and a
+// tailnet's machines come on top (a real one took 40 s: the wall found 15 KVMs, and the page had said it took too long).
+const FIND_PATIENCE = 180000;  // ms
 
 // The words the wall shows for a state, a device's trouble or a kind of device, what a tile can be asked
 // (`can`), and every code the wall answers with: read from one file, static/words.json, which the other
@@ -615,6 +618,170 @@ const PROVIDER_REFUSED = {
 };
 const PROVIDER_REFUSED_ELSE = 'The identity provider\'s answer did not pass this wall\'s checks, so nobody was signed in. An admin finds why in the activity log.';
 
+// Signing a program in through this browser (the Desktop App, 0.5.0). The program opens this page with the id of its request
+// in the address's fragment, which goes to no server, and shows a code; a person who is signed in here types that code.
+// Program and wall each work it out, over the address the program is connected to as well, which is therefore on the page.
+// The id is all that is taken from the address. A code that came with it is not looked at, and the page says so by its empty
+// box: whoever made the link could have put it there, and typing it is what shows that the person sees the program.
+const HANDOFF_FIRST = 'A program asks to be signed in to this wall through your browser. Sign in here first: the code it shows is asked for after that.';
+const HANDOFF_KEPT = 5 * 60000;  // (as long as the wall keeps a request)
+let handoffHeld = null;  // { id, until }: kept for this tab, through the sign-in and the way to the identity provider and back
+
+function keepHandoff(held) {
+  handoffHeld = held;
+  try {
+    if (held) sessionStorage.setItem('qkvm.handoff', JSON.stringify(held));
+    else sessionStorage.removeItem('qkvm.handoff');
+  } catch { /* kept by the page alone, then: a sign-in by a password does not leave it */ }
+}
+
+// Out of the address at once, whatever it is; kept only where it is an id and nothing else.
+function takeHandoff() {
+  if (!location.hash.startsWith('#handoff=')) return;
+  const given = /^#handoff=([A-Za-z0-9_-]{43})$/.exec(location.hash);
+  history.replaceState(null, '', `${location.pathname}${location.search}`);
+  if (given) keepHandoff({ id: given[1], until: Date.now() + HANDOFF_KEPT });
+}
+
+// The id of the request this tab was opened with, '' for none.
+function keptHandoff() {
+  let held = handoffHeld;
+  if (!held) {
+    try { held = JSON.parse(sessionStorage.getItem('qkvm.handoff')); } catch { /* none */ }
+  }
+  if (!held) return '';
+  if (typeof held.id === 'string' && held.until > Date.now()) return held.id;
+  keepHandoff(null);
+  return '';
+}
+
+async function handoffSignIn(notice = HANDOFF_FIRST) {
+  const run = wallRun;
+  await askProviderOffer();
+  if (run === wallRun) showLogin(notice);
+}
+
+// How it ended, or why it cannot go on: with the way to the wall, and another try where one may help.
+function handoffSaid(title, text, again) {
+  if (!again) keepHandoff(null);
+  showAuth('plain', h('div', { class: 'handoff' },
+    h('h2', {}, title),
+    h('p', { role: 'status' }, text),
+    h('div', { class: 'actions' },
+      h('button', { type: 'button', class: again ? 'link left' : 'primary', onclick: () => { keepHandoff(null); startWall(); } }, 'Go to the wall'),
+      again && h('button', { type: 'button', class: 'primary', onclick: showHandoff }, 'Try again'))));
+}
+
+const HANDOFF_ENDED = ['not_found', 'denied', 'not_offered', 'not_allowed'];
+
+function handoffRefused(ex) {
+  if (ex.code === 'totp_required') return;  // (the page that says so is up)
+  if (ex.code === 'unauthorized') handoffSignIn('Your session ended. Sign in again: the code of the program is asked for after that.');
+  else handoffSaid('The program was not signed in', ex.message, !HANDOFF_ENDED.includes(ex.code));
+}
+
+// The request, named: when and from where it was made, by a program connected to which address, and as whom it would be signed
+// in. A yes needs the code, typed.
+async function showHandoff() {
+  const id = keptHandoff();
+  if (!id) {
+    startWall();
+    return;
+  }
+  showAuth('plain', h('p', { class: 'muted', role: 'status' }, 'One moment...'));
+  const run = wallRun;
+  let asked;
+  try {
+    asked = await api('POST', 'api/v1/handoff/look', { id });
+  } catch (ex) {
+    if (run === wallRun) handoffRefused(ex);
+    return;
+  }
+  if (run !== wallRun) return;
+  const code = h('input', { type: 'text', class: 'handoff-code', autocomplete: 'off', autocapitalize: 'characters', spellcheck: false, maxLength: 24, required: true });
+  // Said by the person before a yes counts, always (and held to by the wall): an address does not tell whose a program is.
+  const mine = h('input', { type: 'checkbox', required: true });
+  // A machine that stands between the program and the wall has an address of its own (handoff.py): asked about where it is not this page's.
+  const known = asked.other_address && h('input', { type: 'checkbox', required: true });
+  // (Under the box, in one place with what it is: a wrong code moves nothing on the page.)
+  const hint = 'Type it from the window of the program.';
+  const below = h('small', { role: 'status' }, hint);
+  const box = field('Code the program shows', code);
+  box.append(below);
+  // Asked for again where it was typed a while ago: the program stays signed in long after this browser does.
+  const why = 'You signed in here a while ago, so it is asked for once more.';
+  const again = asked.password && passwordField('Your password', { autocomplete: 'current-password', required: true, maxLength: 256 });
+  const under = h('small', { role: 'status' }, why);
+  if (again) again.el.append(under);
+  const submit = h('button', { type: 'submit', class: 'primary' }, 'Sign it in');
+  const no = h('button', { type: 'button', class: 'left' }, 'No, this was not me');
+  const answer = async (button, said) => busy(button, async () => {
+    below.textContent = hint;
+    under.textContent = why;
+    below.classList.remove('error');
+    under.classList.remove('error');
+    submit.disabled = no.disabled = true;
+    try {
+      await api('POST', 'api/v1/handoff/answer', { id, ...said });
+    } catch (ex) {
+      if (shown !== wallRun) return;
+      if (ex.code === 'changed' || ex.code === 'password_needed') {  // (signed in as somebody else in another tab by now; or ten minutes ago by now)
+        toast(ex.message, 'error');
+        showHandoff();
+      } else if (ex.code === 'unauthorized' || HANDOFF_ENDED.includes(ex.code)) {
+        handoffRefused(ex);
+      } else if (again && ex.code === 'bad_password') {
+        under.textContent = ex.message;
+        under.classList.add('error');
+        again.input.select();
+      } else {
+        below.textContent = ex.message;
+        below.classList.add('error');
+        code.select();
+      }
+      return;
+    } finally {
+      submit.disabled = no.disabled = false;
+    }
+    if (shown !== wallRun) return;
+    if (said.yes) {
+      handoffSaid('Done', `The program will be signed in as ${asked.account.name} in a few seconds. It stays signed in after you sign out here. To end that, sign out in the program, or press Sign out my other browsers under Settings > Security. You can close this tab.`);
+    }
+    else handoffSaid('The program was turned away', 'Nobody was signed in. If you did not begin this yourself, be careful with whoever sent you here.');
+  });
+  no.addEventListener('click', () => answer(no, { yes: false }));
+  const form = h('form', {
+    class: 'handoff',
+    onsubmit: event => {
+      event.preventDefault();
+      answer(submit, { yes: true, code: code.value, account: asked.account.id, mine: mine.checked, other_address: Boolean(known && known.checked), password: again ? again.input.value : '' });
+    },
+  },
+    h('h2', {}, 'Sign a program in?'),
+    h('p', {}, 'A program, such as the Desktop App, asks to be signed in to this wall as you.'),
+    h('p', {}, 'The program is connected to ', h('strong', {}, asked.wall)),
+    h('dl', {},
+      h('dt', {}, 'Asked'), h('dd', {}, new Date(asked.asked * 1000).toLocaleTimeString()),
+      h('dt', {}, 'Asked from'), h('dd', {}, asked.address),
+      h('dt', {}, 'This browser is at'), h('dd', {}, asked.browser),
+      h('dt', {}, 'Signs in as'), h('dd', {}, `${asked.account.name} (${ROLE_NAMES[asked.account.role] || asked.account.role})`,
+        askName && h('button', { type: 'button', class: 'link', onclick: () => handoffSignIn('Sign in with the account the program is to have.') }, 'Use another account'))),
+    h('div', { class: 'note warn' },
+      'Go on only if you began this yourself, in a program you see in front of you. Did somebody send you the link or the code? Then press No: whoever sent it would be signed in as you.'),
+    check(mine, 'The program is mine, and I began this'),
+    known && check(known, 'I know that address, and it is this qKVM too',
+      `This page is at ${location.origin}, and the program is connected to ${asked.wall}. What stands at an address you do not know would be signed in as you, in the program's place.`),
+    box,
+    again && [h('input', { type: 'text', autocomplete: 'username', value: asked.account.name, hidden: true }), again.el],
+    h('div', { class: 'actions' }, no, submit));
+  showAuth('plain', form);
+  const shown = wallRun;  // (this page: an answer that comes after another took its place says nothing any more)
+  setTimeout(() => {
+    if (shown === wallRun && form.isConnected && !submit.disabled) handoffSaid('The program was not signed in', 'This took too long. Begin it again in the program.');
+  }, asked.left * 1000);
+  code.focus();  // (not the tick: a blank typed on from somewhere else would set it)
+}
+
 // The word a refused sign-in through the provider came back with, taken out of the address at once. '' for none.
 function takeProviderRefusal() {
   const given = /^#signin=([a-z_]{1,40})$/.exec(location.hash);
@@ -643,8 +810,11 @@ function providerButton() {
     try {
       begun = await api('POST', 'api/v1/oidc/begin');
     } catch (ex) {
-      // Begun at another address than the one the provider sends back to: that address, to open qKVM at.
-      error.replaceChildren(ex.message, ...(ex.code === 'elsewhere' && ex.data?.at ? [' ', h('a', { href: ex.data.at }, ex.data.at)] : []));
+      // Begun at another address than the one the provider sends back to: that address, to open qKVM at (with the request of a
+      // program that this tab was opened for).
+      const asked = keptHandoff();
+      error.replaceChildren(ex.message, ...(ex.code === 'elsewhere' && ex.data?.at
+        ? [' ', h('a', { href: ex.data.at + (asked && `/#handoff=${asked}`) }, ex.data.at)] : []));
       error.hidden = false;
       return;
     }
@@ -979,7 +1149,7 @@ function addDevicesForm(onAdded) {
   find.addEventListener('click', () => busy(find, async () => {
     let result;
     try {
-      result = await api('POST', 'api/v1/discover');
+      result = await api('POST', 'api/v1/discover', undefined, FIND_PATIENCE);
     } catch (ex) {
       toast(ex.message, 'error');
       return;
@@ -1053,8 +1223,12 @@ function addDevicesForm(onAdded) {
     }
   }
 
+  // What is typed in the form now. Each line of the results keeps what it was first sent with, and its buttons send that: by
+  // the time one is pressed, the form may hold the password of the next KVM, which is none of this one's.
+  const typedNow = () => ({ username: username.value, password: password.value, group: groupName.value, kind: what.value });
+
   // "Use this address instead": the tile that is there already is given the address just typed.
-  async function moveTo(twin, url, row) {
+  async function moveTo(twin, url, row, typed) {
     const text = $('span', row);
     for (const button of row.querySelectorAll('button')) button.remove();
     text.textContent = `${url}: checking...`;
@@ -1064,7 +1238,7 @@ function addDevicesForm(onAdded) {
       const there = tiles.get(twin.id)?.device || (await api('GET', 'api/v1/wall')).devices.find(device => device.id === twin.id);
       if (!there) throw new ApiError(`${twin.name} is no longer on the wall`, 'not_found', 404);
       await api('PUT', `api/v1/devices/${twin.id}`, {
-        url, username: username.value, password: password.value,
+        url, username: typed.username, password: typed.password,
         group: there.group || '', open_url: there.custom_open_url || '',
       });
       row.className = 'ok';
@@ -1076,14 +1250,14 @@ function addDevicesForm(onAdded) {
     }
   }
 
-  async function add(url, row, force, keepBoth = false) {
+  async function add(url, row, typed, force, keepBoth = false) {
     const text = $('span', row);
     row.className = '';
     text.textContent = `${url}: checking...`;
     for (const button of row.querySelectorAll('button')) button.remove();
     try {
       const { device, about } = await api('POST', 'api/v1/devices', {
-        url, username: username.value, password: password.value, group: groupName.value, force, keep_both: keepBoth, kind: what.value,
+        url, ...typed, force, keep_both: keepBoth,
       }, ADD_PATIENCE);
       const model = [about.model, about.version].filter(Boolean).join(' ');
       row.className = 'ok';
@@ -1102,8 +1276,8 @@ function addDevicesForm(onAdded) {
         row.className = 'ask';
         text.textContent = `${url}: ${ex.message}.`;
         row.append(
-          h('button', { type: 'button', onclick: () => moveTo(twin, url, row) }, 'Use this address instead'),
-          h('button', { type: 'button', onclick: () => add(url, row, force, true) }, 'Keep both'));
+          h('button', { type: 'button', onclick: () => moveTo(twin, url, row, typed) }, 'Use this address instead'),
+          h('button', { type: 'button', onclick: () => add(url, row, typed, force, true) }, 'Keep both'));
         return true;
       }
       const instead = ex.code === 'https_only' && ex.data?.use;
@@ -1112,7 +1286,7 @@ function addDevicesForm(onAdded) {
         // names is offered. Never taken by itself: where a redirect points is not for qKVM to send a password to unasked.
         row.className = 'ask';
         text.textContent = `${url}: ${ex.message}.`;
-        row.append(h('button', { type: 'button', onclick: () => add(instead, row, force, keepBoth) }, `Use ${instead}`));
+        row.append(h('button', { type: 'button', onclick: () => add(instead, row, typed, force, keepBoth) }, `Use ${instead}`));
         return true;
       }
       row.className = 'bad';
@@ -1120,25 +1294,25 @@ function addDevicesForm(onAdded) {
       // Worth saving anyway only when the device simply couldn't be reached right now. (Not where it answers
       // and signs nobody in: an address that is no KVM at all does that, and would be sent the password from then on.)
       if (CANNOT_BE_REACHED.includes(ex.code)) {
-        row.append(h('button', { type: 'button', onclick: () => add(url, row, true, keepBoth) }, 'Add anyway'));
+        row.append(h('button', { type: 'button', onclick: () => add(url, row, typed, true, keepBoth) }, 'Add anyway'));
       }
       return false;
     }
   }
 
   // A Proxmox: the virtual machines its token may see, to tick and add; or, where the address names one, that one at once.
-  async function fromProxmox(address, row) {
+  async function fromProxmox(address, row, typed) {
     const text = $('span', row);
     text.textContent = `${address}: asking for its virtual machines...`;
     let said;
     try {
-      said = await api('POST', 'api/v1/proxmox/guests', { url: address, username: username.value, password: password.value });
+      said = await api('POST', 'api/v1/proxmox/guests', { url: address, username: typed.username, password: typed.password });
     } catch (ex) {
       row.className = 'bad';
       text.textContent = `${address}: ${ex.message}`;
       return false;
     }
-    if (said.named) return add(said.named, row, false);
+    if (said.named) return add(said.named, row, typed, false);
     row.className = 'ask';
     const count = said.guests.length;
     text.textContent = count
@@ -1160,7 +1334,7 @@ function addDevicesForm(onAdded) {
         if (!pick.box.checked || pick.box.disabled) continue;
         const one = h('li', {}, h('span', {}));
         added.append(one);
-        if (await add(pick.guest.url, one, false)) {
+        if (await add(pick.guest.url, one, typed, false)) {
           pick.box.checked = false;
           pick.box.disabled = true;
         }
@@ -1178,6 +1352,7 @@ function addDevicesForm(onAdded) {
     onsubmit: event => {
       event.preventDefault();
       const list = [...new Set(addresses.value.split(/[\s,;]+/).filter(Boolean))];
+      const typed = typedNow();
       busy(submit, async () => {
         const failed = [];
         for (const url of list) {
@@ -1186,7 +1361,7 @@ function addDevicesForm(onAdded) {
           const row = h('li', {}, h('span', {}));
           row.dataset.url = url;
           results.append(row);
-          if (!(await (what.value === 'proxmox' ? fromProxmox(url, row) : add(url, row, false)))) failed.push(url);
+          if (!(await (typed.kind === 'proxmox' ? fromProxmox(url, row, typed) : add(url, row, typed, false)))) failed.push(url);
         }
         addresses.value = failed.join('\n');
         addresses.required = failed.length > 0;
@@ -1195,7 +1370,8 @@ function addDevicesForm(onAdded) {
   },
     field('What to add', what),
     field('Addresses', addresses, addressHint),
-    h('div', { class: 'actions left' }, find),
+    h('div', { class: 'field' }, h('div', { class: 'actions left' }, find),
+      h('small', {}, 'Looks on the network of the computer qKVM runs on, and among its Tailscale and NetBird machines if it has any. This can take half a minute.')),
     found,
     h('div', { class: 'row' },
       field('User name', username, 'A JetKVM and a VNC server have none; it is ignored there. For Proxmox: the API token\'s ID, and its secret as the password.'),
@@ -3976,6 +4152,8 @@ const EVENTS = {
   token_created: 'Token made', token_removed: 'Token taken back', display_opened: 'Wall screen opened with its link',
   wall_arranged: 'Order of the tiles set',
   oidc_changed: 'Identity provider settings changed', provider_signed_out: 'Everybody of the identity provider signed out',
+  handoff_begun: 'A program asked to be signed in through the browser', handoff_approved: 'Program let in through the browser',
+  handoff_denied: 'Program turned away in the browser',
   netbird_changed: 'NetBird settings changed',
   user_suspended: 'Account suspended', user_resumed: 'Account no longer suspended', user_signed_out: 'Account signed out everywhere',
   live_opened: 'Live view opened', live_closed: 'Live view closed', console_failed: 'Console not opened',
@@ -5002,8 +5180,25 @@ async function securityTab(refresh) {
   ];
 }
 
+// What is written of a program's sign-in through the browser, beside who and from where.
+function handoffDetail(entry) {
+  if (!entry.handoff && !entry.event?.startsWith('handoff_')) return [];
+  return [
+    entry.asked_from && `asked from ${entry.asked_from}`, entry.approved_from && `let in from ${entry.approved_from}`,
+    entry.wall && `connected to ${entry.wall}`, entry.provider && 'an account of the identity provider',
+    entry.ended && 'too many wrong ones: the program has to begin again',
+    entry.why === 'verifier' && 'asked for with another secret than it was begun with', entry.why === 'stopped' && 'the sign-in in the browser had ended',
+    entry.full && 'refused: too many were under way',
+    entry.unsaid && `${entry.unsaid} more before it, not listed`,
+  ].filter(Boolean);
+}
+
 function eventLabel(entry) {
   if (entry.event === 'login_failed' && entry.step === 'code') return 'Wrong two-factor code';
+  if (entry.handoff) {  // (a program signed in through the browser)
+    if (entry.event === 'login') return 'Program signed in through the browser';
+    return entry.step === 'handoff_code' ? 'Wrong code for a program' : 'Program not signed in through the browser';
+  }
   if (entry.event === 'login_failed' && entry.provider) return 'Not signed in by the identity provider';
   if (entry.event === 'login' && entry.provider) return 'Signed in by the identity provider';
   if (entry.event === 'settings_changed' && 'alerts' in entry) return entry.alerts ? 'Alerts saved (on)' : 'Alerts saved (off)';
@@ -5166,6 +5361,7 @@ async function activityTab(refresh, does) {
     entry.event === 'push_key_made' && entry.replaced && 'in place of one that did not open',
     entry.recovery_code && `with a one-time code (${entry.codes_left} left)`,
     entry.event === 'login_failed' && entry.suspended && 'the account is suspended',
+    ...handoffDetail(entry),
     entry.event === 'login_failed' && entry.no_second_step && 'the key of its second step does not open',
     entry.event === 'login_failed' && entry.provider && entry.said,
     entry.event === 'user_added' && entry.provider && 'at its first sign-in by the identity provider',
@@ -9197,6 +9393,10 @@ async function startWall() {
     mustEnroll();
     return;
   }
+  if (!me?.token && keptHandoff()) {  // a program waits for a word of whoever has signed in here: first that
+    showHandoff();
+    return;
+  }
   stopWall();
   toSignIn = false;
   const run = wallRun;
@@ -9674,6 +9874,9 @@ async function boot() {
 
   // Before anything is waited for: a display link's key does not stay in the address for a moment longer than it takes to read it.
   const offered = takeDisplayKey();
+  takeHandoff();
+  // (Such an address opened in this very tab: as if the page were opened with it.)
+  addEventListener('hashchange', () => { if (location.hash.startsWith('#handoff=')) location.reload(); });
   const providerRefused = takeProviderRefusal();  // (a sign-in through the identity provider that was refused: why, in a word)
   const refusedSaid = providerRefused && (PROVIDER_REFUSED[providerRefused] || PROVIDER_REFUSED_ELSE);
   let session;
@@ -9693,16 +9896,18 @@ async function boot() {
   // Kept by a browser that nobody is signed in to: the screen it was made for. Where a person is signed in, it
   // is not: when their session ended, the browser would sign itself in again as the screen, for whoever sits down next.
   if (offered && !session.authenticated) prefs.set('display-key', offered);
+  // A program waits for a person's word: a browser that is a screen on the wall, signed in or not, has none to give.
+  const asked = keptHandoff();
   if (!session.initialized) showSetup(session);
-  else if (session.authenticated) {
+  else if (session.authenticated && !(asked && me.token)) {
     startWall();
     if (refusedSaid) toast(refusedSaid, 'error');  // (signed in already, by a password: the provider's try is said all the same)
-  } else if (!refusedSaid && await openDisplay()) startWall();
+  } else if (!refusedSaid && !asked && await openDisplay()) startWall();
   else {
     // Signed in where the company signs in, and unknown here: said, so that nobody wonders which password is wanted.
     const stranger = session.sso?.name && !session.sso.known;
     await askProviderOffer();
-    showLogin(stranger ? `You are signed in as ${session.sso.name}, and there is no qKVM account of that name. An admin can make one.` : undefined, refusedSaid);
+    showLogin(stranger ? `You are signed in as ${session.sso.name}, and there is no qKVM account of that name. An admin can make one.` : asked ? HANDOFF_FIRST : undefined, refusedSaid);
   }
 }
 

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import re
 
-from tests.workflow_text import WORKFLOWS, jobs, steps, waits_for
+from tests.workflow_text import WORKFLOWS, jobs, steps, uncommented, waits_for
 
 RELEASE = WORKFLOWS / "release.yml"
 
@@ -26,9 +26,22 @@ def test_the_first_thing_a_release_asks_is_whether_its_commit_is_on_main() -> No
     assert re.search(r"gh api [^\n]*repos/\$GITHUB_REPOSITORY/compare/\$main\.\.\.\$GITHUB_SHA\b", step), step
     assert "$GITHUB_SHA" in step.split("check-required-ci.py --on-main", 1)[1].split("\n", 1)[0]
     waiting = [index for index, step in enumerate(gate) if "gh run list" in step]
-    assert waiting and checks[0] < waiting[0], "asked before the release waits up to 95 minutes for the tests"
+    assert waiting and checks[0] < waiting[0], "asked before the release waits hours for the tests"
     assert all("uses: actions/checkout@" in earlier or earlier.startswith("name: The tag is a version of three numbers\n")
                for earlier in gate[: checks[0]]), "nothing but the checkout (and the tag's shape) before it"
+
+
+def test_the_release_waits_for_its_tests_as_long_as_they_may_take() -> None:
+    # 0.4.2's tag was given up on after 165 minutes, while its Tests, green in the end, took 200. A job of
+    # Tests may take its own limit, and wait for a runner behind another that took as long. The step ends its wait by the
+    # clock and says so, before the job's limit cuts it off without a word; and GitHub ends any job after 360 minutes.
+    gate = jobs(RELEASE)["tested_commit"]
+    limit = re.search(r"^    timeout-minutes: (\d+)$", gate, flags=re.M)
+    waited = re.search(r"^ *give_up=\$\(\(SECONDS \+ (\d+) \* 60\)\)", gate, flags=re.M)
+    assert limit and waited, gate
+    assert re.search(r'^ *while \[ "\$SECONDS" -lt "\$give_up" \]; do$', gate, flags=re.M), "the wait is by the clock"
+    slowest = max(int(minutes) for minutes in re.findall(r"^    timeout-minutes: (\d+)", uncommented((WORKFLOWS / "tests.yml").read_text(encoding="utf-8")), flags=re.M))
+    assert 2 * slowest <= int(waited.group(1)) <= int(limit.group(1)) - 5 and int(limit.group(1)) <= 360
 
 
 def test_nothing_is_built_signed_or_published_before_that_answer() -> None:

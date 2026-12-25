@@ -979,13 +979,13 @@ def looks_like_amt(reply: httpx.Response) -> bool:
     return challenge is not None and REALM.fullmatch(challenge.realm) is not None
 
 
-async def what_answers(client: httpx.AsyncClient, base_url: str, within: float) -> str:
+async def what_answers(get: Callable[[str], Awaitable[httpx.Response]], base_url: str) -> str:
     """Ask, without a password, what is at `base_url`: "amt" (an Intel management engine), "other" (something
     that answers and is none), "unconnected" (no connection was made: refused, or a TLS handshake that failed,
-    which the library says alike) or "silent" (no answer in time)."""
+    which the library says alike) or "silent" (no answer in time). `get` asks for a URL, bounded (kvm.bounded)."""
     answered = "silent"  # a connection that takes too long to make, or an answer that never comes
     try:
-        reply = await bounded(client, client.build_request("GET", f"{base_url}{WSMAN}"), MAX_PROBE, within)
+        reply = await get(f"{base_url}{WSMAN}")
         answered = "amt" if looks_like_amt(reply) else "other"
     except httpx.ConnectError:
         # (The library says "all connection attempts failed" for a refusal, whatever the system said, and raises the same
@@ -1017,7 +1017,11 @@ async def detect(url: str, scheme_given: bool, port: int | None, within: float =
         candidates = [f"{scheme}://{host}:{number}" for scheme, number in PORTS]
     # (A refusal takes two seconds to be heard on Windows: the connection is given four, as `listens` gives it.)
     async with httpx.AsyncClient(verify=False, timeout=httpx.Timeout(3.0, connect=4.0), trust_env=False) as client:
-        answers = dict(zip(candidates, await asyncio.gather(*(what_answers(client, candidate, within) for candidate in candidates)), strict=True))
+
+        async def get(asked: str) -> httpx.Response:
+            return await bounded(client, client.build_request("GET", asked), MAX_PROBE, within)
+
+        answers = dict(zip(candidates, await asyncio.gather(*(what_answers(get, candidate) for candidate in candidates)), strict=True))
     found = [candidate for candidate, answered in answers.items() if answered == "amt"]
     if not found:
         return None

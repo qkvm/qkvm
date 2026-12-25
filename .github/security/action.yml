@@ -6,7 +6,7 @@ inputs:
     required: true
   libraries:
     description: >-
-      The release's lock of the image's libraries as pip installs them (requirements/cp313-linux-<arch>.txt of the job
+      The release's lock of the image's libraries as pip installs them (requirements/cp314-linux-<arch>.txt of the job
       libraries, held to its hash); none on a commit's run, where they are resolved at that hour
     required: false
     default: ""

@@ -128,6 +128,9 @@ The first visit walks you through four steps:
   own (its `/24`, on the network its internet traffic leaves by), and every Tailscale peer
   that is online, whether it is a KVM, a server's controller, a PC with Intel AMT, or a VNC
   server (on ports 5900 and 5901, by its greeting alone). It only looks, it does not log in.
+  Addresses that qKVM's own computer was too busy to hear, or had no connection to ask, are
+  said under the list: search again. Where most addresses answer nothing, a search of those 254 takes about
+  16 seconds, and longer with the machines of a tailnet.
   Devices on another network or subnet (a management network, say) are not found:
   type their addresses. A GL.iNet or PiKVM-style KVM reachable both ways is listed once,
   with a choice of which address the wall uses for it; a JetKVM or a server found at two
@@ -199,7 +202,8 @@ The first visit walks you through four steps:
     while the same input is on screen: where another computer comes onto the screen, or the
     switch does not say which is on it, the answer says so ("another computer came onto its
     screen"; "its switch did not say which computer is on it"). It is the computer on screen at
-    the press whose screen is judged, though the board may be wired to another. The tile says *Power on* or *Power off* by the board; with no picture and the board
+    the press whose screen is judged, though the board may be wired to another: the answer names
+    its input, and says so. The tile says *Power on* or *Power off* by the board; with no picture and the board
     saying off, that the computer is off or asleep (a computer asleep may put its power light
     out, and the board then says off: a real one did). Where the board says off beside a picture,
     it says *Power unknown*, and why (its footer's tooltip, and the enlarged view's *Details*):
@@ -823,7 +827,51 @@ configuration > Group Membership*: token claim name `groups`, *Full group path* 
 then read `wall-admins`, not `/wall-admins`), added to the ID token. The issuer is
 `https://keycloak.example.org/realms/<realm>`.
 
-SAML and SCIM are not offered, nor does the Desktop App sign in to a wall through its provider.
+The Desktop App signs in through the provider too, by way of your browser: see
+[Sign the Desktop App in through your browser](#sign-the-desktop-app-in-through-your-browser).
+SAML and SCIM are not offered.
+
+### Sign the Desktop App in through your browser
+
+From 0.5.0 on, the Desktop App can be signed in to a wall without a password typed into it: it
+shows a short code and opens the wall's page in your browser. You sign in there as always, with
+the identity provider or with a password and its second step, and type the code. The program is
+signed in as you a few seconds later.
+
+- **Type the code only for a program you see in front of you.** The page says when the program
+  asked, from which address and which one your browser has, and as whom it would be signed in, and
+  asks you to say that the program is yours. Did somebody send you a link or a code? Press *No,
+  this was not me*: whoever sent it would be signed in as you. The two addresses alone do not tell:
+  a program on the same computer can have another one, and behind one gateway, or a proxy that qKVM
+  was not told of (`--trusted-proxy`), everybody has the same.
+- **The page names the address the program is connected to.** It is the one the program itself
+  shows beside the code. Where it is not the address of the page, the page asks you to say that you
+  know it: one qKVM can have several addresses, and so can a machine that only passes for yours. The
+  code depends on that address, so a machine in between that names another one than its own is
+  met by a code that does not fit. Not held off by this, as with a password: a machine at the very
+  address of your qKVM whose certificate you accepted.
+- **The code is never in the link.** The page's box is always empty, and an address with a code in
+  it is not taken.
+- **A code works once, for five minutes.** Five wrong ones end the request, and each counts for the
+  address it was typed at as a wrong password does. An account answers at most twenty requests
+  in five minutes, yes and no together.
+- **Your password again.** Where you typed it for this browser more than ten minutes ago, the page
+  asks for it beside the code. A wrong one counts as any wrong password.
+- **The sign-in is one of your account's,** with your role and your machines, and a sign-in of its
+  own from then on: the program stays signed in when you sign out in the browser, or when the
+  browser's sign-in ends for want of use. One of an identity provider's account ends eight hours after
+  you signed in at the provider, and with all else that ends a provider's sign-in. One of an account
+  with a password ends after twelve hours without use, and at the latest 30 days after you typed
+  the password in the browser.
+- **To end it sooner,** sign out in the program, or press *Sign out my other browsers* (*Settings >
+  Security*) in any browser of yours. A new password ends it as well, and so do an admin's *Sign out
+  everywhere* and a restart of qKVM.
+- **Who cannot:** a wall screen, a script's token, and somebody signed in by a proxy in front of
+  qKVM ([below](#signing-in-through-a-proxy-in-front-of-qkvm)), who is signed in only while the
+  proxy says so. A wall that was restarted locked (`--locked-start`) signs no program in this way
+  until somebody has signed in with a password.
+- The [activity log](#activity-log) has the steps: asked for, let in or turned away, signed in.
+  Requests that come in quick succession are counted in one entry.
 
 ### Signing in through a proxy in front of qKVM
 
@@ -1035,11 +1083,14 @@ with the picture.
   away holds up neither the watching nor another destination.
 - **Many changes at once are one message.** A switch that dies takes its machines with it in
   the same look: an email, a chat or ntfy is sent one message listing them (thirty by name,
-  then a count). So such a destination waits one look (about fifteen seconds) before the first
-  message of a run, for the machines a look behind the others, and is left alone for one look
-  more after a message of several. Between two messages to one destination there is a second at the least
-  (Discord two, Telegram three), within what each service allows. The JSON webhook and
-  PagerDuty are sent each change by itself: a program, or an incident per machine.
+  then a count; fewer by name where they are long and the service takes no more: Discord 2,000
+  characters, Telegram 4,096, ntfy 4,096 bytes). The daily seal of the activity log, where it
+  falls in such a message, is its first line, and is never only counted. So such a destination
+  waits one look (about fifteen seconds) before the first message of a run, for the machines a
+  look behind the others, and is left alone for one look more after a message of several.
+  Between two messages to one destination there is a second at the least (Discord two,
+  Telegram three), within what each service allows. The JSON webhook and PagerDuty are sent
+  each change by itself: a program, or an incident per machine.
 - **Tried again** after 5, 30 and 120 seconds where the service was busy (429, and then after
   its own `Retry-After`, ten minutes at the most), broken (5xx) or did not answer in time;
   never where it said no (any other 4xx: a wrong token is not sent again and again). A mail
@@ -1628,6 +1679,15 @@ Three roles, each including the ones below it: admin, operator, viewer. Three wa
   `qkvm_session` (HttpOnly, SameSite=Strict, Secure over HTTPS), to be sent with every
   request. Every request that changes something (anything but GET) then has to carry the
   header `X-QKVM: 1`, and no `Origin` of another host; without it: 403 `forbidden`.
+  From 0.5.0 on, a program can be signed in without the password, through the person's browser:
+  `POST /api/v1/handoff/begin` answers with the `id` to open the wall's page with
+  (`/#handoff=<id>`), the person signs in there and types the code the program shows, and
+  `POST /api/v1/handoff/poll` answers with the same cookie, once. The code is never sent: the
+  program works it out, and so does the wall. It is the HMAC-SHA256 with the verifier as the key,
+  over `qkvm-handoff-1`, the `id` and the `wall` that was sent, a line feed between each two;
+  taken as one number, the highest byte first, modulo 20 to the power of 8; and written with eight
+  digits to the base of 20, the highest first, by the letters `BCDFGHJKLMNPQRSTVWXZ` (`B` is 0),
+  with a dash after the fourth.
 - **A script**, with a token an admin made (see above): `Authorization: Bearer qkvm_...`
   with every request, no cookie and no `X-QKVM` header. It is a viewer or an operator, never
   an admin, and has no account of its own to change or to sign out of.
@@ -1650,10 +1710,10 @@ with the statuses it comes with; the ones the requests below answer:
 |---|---|---|
 | 400, 408 | `disconnected` (the body was not sent in full), `timeout` (it took too long to arrive) | the request |
 | 401 | `unauthorized` (sign in first; in the middle of things: the session ended, sign in again and do not loop), `bad_password`, `bad_code`, `code_required`, `bad_key`, `bad_recovery` | the session |
-| 403 | `forbidden` (the header), `not_allowed` (the role, or a token), `totp_required` (set the second step up first), `suspended`, `stopped` (whoever asked lost the right while it was under way) | |
+| 403 | `forbidden` (the header), `not_allowed` (the role, or a token), `totp_required` (set the second step up first), `suspended`, `stopped` (whoever asked lost the right while it was under way), `denied` (a program's sign-in through the browser was turned away there; since 0.5.0) | |
 | 404 | `not_found` (also: a machine this account was not given; an address nothing is served at), `no_picture`, `no_console`, `no_live` (no live picture of this machine), `no_virtual_media` (no `media` in its `can`) | |
 | 405 | `method_not_allowed`: the address is served, by another method, which `Allow` names. Only an admin meets it, and an address nothing is served at: to anybody else either is 403 `not_allowed` | the request |
-| 409 | `busy` (something else is being done to that machine), `changed`, `moved` (a change of a machine's virtual media picked from a list of another machine: its tile was edited to another address, or another machine, since), `machine_changed` (an action or a live picture asked for the machine a tile was at when it was looked at, its `target`, and an edit has put another machine under the tile since: nothing was sent; since 0.4.0), `input_changed` (keys or text asked for the computer on one input of a KVM with several, its `input`, and the KVM, asked right before they were to go, showed another on screen or did not say which: nothing was sent; since 0.4.0), `duplicate` (an image of that name is there already), `no_text`, `in_use`, `console_held`, `enabled`, `not_enabled`, `not_started`, `not_initialized`, `no_second_step`, `no_password` (the account has no password here: it is signed in by the identity proxy), `same_host` (a device's page on a host name qKVM is looked at under), `unknown_kind` (a tile of a kind of machine this version does not know, kept from a later version: nothing is sent to it; it can be removed) | the state of things |
+| 409 | `busy` (something else is being done to that machine), `changed`, `moved` (a change of a machine's virtual media picked from a list of another machine: its tile was edited to another address, or another machine, since), `machine_changed` (an action or a live picture asked for the machine a tile was at when it was looked at, its `target`, and an edit has put another machine under the tile since: nothing was sent; since 0.4.0), `input_changed` (keys or text asked for the computer on one input of a KVM with several, its `input`, and the KVM, asked right before they were to go, showed another on screen or did not say which: nothing was sent; since 0.4.0), `duplicate` (an image of that name is there already), `no_text`, `in_use`, `console_held`, `enabled`, `not_enabled`, `not_started`, `not_initialized`, `not_yet` and `other_address` (the page a program is signed in on: the program has not asked yet; it is connected to another address than the page's, and the person has not said that they know it), `no_second_step`, `no_password` (the account has no password here: it is signed in by the identity proxy), `same_host` (a device's page on a host name qKVM is looked at under), `unknown_kind` (a tile of a kind of machine this version does not know, kept from a later version: nothing is sent to it; it can be removed) | the state of things |
 | 411, 413 | `length_required` (a body sent without its length), `too_large` (a body over 64 KiB, a file over what a file may be, an image over 16 GB) | the request |
 | 422 | `invalid`, `name_required`; for a file: `not_a_file`, `damaged`, `newer`, `passphrase_needed`, `wrong_passphrase`, `too_large` | the request |
 | 429 | `rate_limited`, with `Retry-After` in seconds, which is meant; `busy` (too many passwords being checked at once: try again shortly) | |
@@ -1681,8 +1741,10 @@ wherever something is written down; `locked`; and the device's own wherever a de
 | Request | Who | Body | Answers |
 |---|---|---|---|
 | `GET /healthz` | nobody | | `status` ("ok"), `version`, `api` (the versions spoken: `["v1"]`), `page` (a mark of the page's own files, of no use to another program), `locked` (true: restarted with `--locked-start` and nobody has signed in since, so it reaches no device); from 0.4.0, `video` ("unavailable", there only then: no picture can be made on this computer, as `no_video` says on the tiles, with why). Never refuses |
-| `GET /api/v1/session` | nobody | | `initialized` (false: nobody has set this wall up, which is done on its page), `authenticated`, `user` (the account, below, or null), `ask_name` (true: more than one account, and signing in needs the name), `recovery` (a recovery key exists), `recovery_created` (to an admin: when, in seconds since 1970; otherwise null), `setup_code_required`, `min_password`, `unlocks_at_start`. Started with `--sso-header`: `sso` (`on`, `name`, `known`), and whoever the proxy signed in is signed in here by this answer, cookie included |
+| `GET /api/v1/session` | nobody | | `initialized` (false: nobody has set this wall up, which is done on its page), `authenticated`, `user` (the account, below, or null), `ask_name` (true: more than one account, and signing in needs the name), `recovery` (a recovery key exists), `recovery_created` (to an admin: when, in seconds since 1970; otherwise null), `setup_code_required`, `min_password`, `unlocks_at_start`; from 0.5.0, `handoff` (true: a program can be signed in through the browser just now; the wall is set up and not locked). Started with `--sso-header`: `sso` (`on`, `name`, `known`), and whoever the proxy signed in is signed in here by this answer, cookie included |
 | `POST /api/v1/login` | nobody | `password`*, `name` (where `ask_name`), `code` (where asked for), `remember` (30 days) | `ok`, `user`, and the cookie. 401 `bad_password`; 401 `code_required`: the password was right and the account has a second step, send the same request again with `code`; 401 `bad_code`; 403 `suspended`; 409 `not_initialized`; 409 `no_second_step` (the key of the account's second step does not open any more: `qkvm --disable-2fa` where qKVM runs); 422 `name_required`; 429 `rate_limited` |
+| `POST /api/v1/handoff/begin` | nobody | `challenge`* (SHA-256 of a verifier the program keeps, in base64url without padding: PKCE's S256), `wall`* (the address the program is connected to, as a browser writes the one of a page: `https://kvm.example.org`, `http://[2001:db8::7]:8787`; small letters, no port that is the scheme's own, nothing after it, 300 letters at the most) | From 0.5.0: a sign-in through the browser. `id` (43 characters: the page is `/#handoff=<id>` at the wall's address), `expires_in` (seconds the code can be typed in: 300; the program works the code out and shows it, as said above, and never puts it in the link), `interval` (seconds between two polls), `at` (null, or the address to open the page at instead: where the identity provider sends people back to). 409 `not_initialized`; 503 `locked`; 429 `busy` (20 of one address under way, an IPv6 /64 counting as one; 100 of one IPv6 /48; or 1000 in all) or `rate_limited`, with `Retry-After` |
+| `POST /api/v1/handoff/poll` | nobody | `id`*, `verifier`* (43 to 128 of `A-Z a-z 0-9 - . _ ~`) | From 0.5.0, the first one at once after the beginning, as nobody can say yes before it: `state`. "waiting", with `left` (seconds); or, once, "signed_in" with `user` and `lasts` (seconds this sign-in lasts at the most), and the cookie: to be fetched within 60 seconds of the code being typed. 404 `not_found` (run out, handed over already, qKVM restarted, or not this one's `verifier`: never told apart); 403 `denied` (turned away in the browser, or five wrong codes); 403 `stopped` (the browser's sign-in ended before this one was fetched); 503 `locked`; 429 `rate_limited` (asked again within a second). All but the last are final |
 | `POST /api/v1/logout` | viewer, a person | `scope`: "this" (default), "others" (the account's other sessions), "all" | `ok`; the cookie is cleared, except for "others". 507 `not_saved`: signed out all the same, and a restart may undo it |
 | `POST /api/v1/password` | viewer, a person | `current`*, `new`* (10 to 256 characters) | `ok`; the account's other sessions end. 401 `bad_password`; 409 `no_password`; 409 `changed` (the account was changed while its password was checked: nothing was done) |
 | `POST /api/v1/totp/begin` | viewer, a person | `password`* | `secret` (the key, in groups of four), `uri` (`otpauth://...`, for a QR code), `qr` (that code drawn, a text per row, "1" for a dark module). 409 `enabled`; 401 `bad_password` |
@@ -1712,7 +1774,7 @@ wherever something is written down; `locked`; and the device's own wherever a de
 | `PUT /api/v1/wall/order` | admin | `ids`* (device ids, first to last; the rest keep their order after them) | `ok`, `ids` (the whole order, as it is now, for every browser). 507 `not_saved` |
 | `POST /api/v1/devices/remove` | admin | `ids`* (1 to 5000 device ids, within the 64 KiB a body may have; one given twice is one machine) | takes every one of them off the wall, or none: `ok`, `removed` (their ids, in the wall's order). Each one's saved password and history go with it, and each gets a line of its own in the activity log (`device_removed`), as one removed on its own does. An action on its way to one of them is answered as one cut off by an edit of the tile (it may have been done), and a live line to one is told `gone`, the keys it held let go of first. 404 `not_found` with `unknown` (the ids that are not on the wall: nothing was removed); 507 `not_saved` (nothing was removed, and nothing on them was cut off) |
 | `GET /api/v1/tokens` | admin | | `tokens`: each `id`, `name`, `kind` ("api" or "display"), `role`, `devices` (ids, or null for all), `groups`, `created`, `expires` (null: never), `used` (null: not yet). Never the token itself |
-| `POST /api/v1/tokens` | admin | `name`*, `kind` ("api" default, "display"), `role` ("viewer" default, "operator"; never admin), `devices`, `groups`, `days` (1 to 3650; left out: until taken back) | 201 `token` (shown this once), `record` (as listed). 507 `not_saved` |
+| `POST /api/v1/tokens` | admin | `name`*, `kind` ("api" default, "display"), `role` ("viewer" default, "operator"; never admin), `devices` (ids; null: every KVM), `groups` (names: every KVM in them, now and later; without `devices`, these alone; both left out: every KVM), `days` (1 to 3650; left out: until taken back) | 201 `token` (shown this once), `record` (as listed). 507 `not_saved` |
 | `DELETE /api/v1/tokens/{id}` | admin | | `ok`; a screen showing with it goes dark. 404 `not_found` |
 | `POST /api/v1/export` | admin, a person | `password`* (the account's own, again), `parts`* (of "devices", "actions", "alerts", "wall", and since 0.4.0 "signin": signing in through an identity provider, its client secret only in an encrypted file), `passphrase` (10 characters or more: an encrypted file with the passwords in it; empty: a plain file without them) | the file as `application/json` with a `Content-Disposition` name (`qkvm-<date>.qkvm` or `.json`), and the header `X-QKVM-Not-Opened`: how many saved passwords or texts are not in it because they do not open any more. 401 `bad_password`; 422 `invalid`, `too_large` (more in the wall than a file holds); 503 `locked` |
 | `POST /api/v1/import/read` | admin, a person | `file`* (its text), `passphrase` (of an encrypted one) | what the file holds, changing nothing: `encrypted`, `secrets` (a plain file with passwords in it), `made` (seconds since 1970, 0 where it does not say), `program` (the version that wrote it), `devices` (null where the file has no such part; else each `name`, `host`, `kind`, `group`, `password` (whether one is in the file), `tls`, `open_url`, `new` (this wall would take it), `same_as` (the name of the tile here that is the same device, or empty)), `actions` (null, or each `name`, `kind`, `keys`, `text` (of the new ones; what a button will type is read before it is taken), `enter`, `danger`, `new`), `alerts` (null, or `enabled`, `address` (the file names one), `host` (of that address), `format`, `kinds`, `destinations` (each `kind`, `name`, `host`, `private`; the first is the one `address`, `host` and `format` speak of)), `wall` (null, or `interval`, `update_check`), `signin` (since 0.4.0, there where the file has it: `enabled`, `name`, `issuer`, `client_id`, `password` (whether the client secret is in the file), `roles` (each `group` and the `role` it gives), `anyone`, `domain`, `private`), `left_out` (a sentence for each entry that did not pass). 422 `not_a_file`, `damaged`, `newer`, `passphrase_needed`, `wrong_passphrase`, `too_large` |
@@ -1874,7 +1936,7 @@ selection, not from a view.
 | `text` | type text | `"text": "...", "enter": true` (up to 2000 characters, US keyboard layout; on a JetKVM, the layout it says its computer uses, and 422 `invalid` before anything is typed for a character that layout cannot type) | `text` |
 | `custom` | a saved action | `"custom_id": "..."`, and `"custom_changed"`: the action's `changed` as it was listed, refused with 409 `changed` if it was edited since, or edited or removed while it waited for what the last holder of the keyboard had down to be let go of (saved text is typed by people only: a token that types it could read it back off the screen) | `keys` or `text` |
 | `atx_power`, `atx_power_long` | press the power button, hold it; answered once the button is let go, and where it must switch the computer on (or off) once that is seen; the KVM's refusal (a 4xx) is 502 `action_failed`, anything else that is not its yes 504 `timeout` or 502 `dropped` (it may have pressed), after which a press of the board's (or a Fingerbot's) is 409 `busy` for eight seconds and the button's hold | | `power` |
-| `atx_reset` | press reset; an answer that is neither yes nor no as for the power button; on a KVM with the kvmd interface answered once its screen is seen to change, and where it is not within twenty seconds, done with a `"note"` that says it was pressed and the restart not seen, or, on a KVM with several inputs, that another computer came onto its screen or its switch did not say which is on it (see *Power* under [Using it](#using-it)) | | `reset` |
+| `atx_reset` | press reset; an answer that is neither yes nor no as for the power button; on a KVM with the kvmd interface answered once its screen is seen to change, and where it is not within twenty seconds, done with a `"note"` that says it was pressed and the restart not seen, or, on a KVM with several inputs, that another computer came onto its screen or its switch did not say which is on it; where the change is seen there, a `"note"` that names the input whose screen it was (see *Power* under [Using it](#using-it)) | | `reset` |
 | `fingerbot_power`, `fingerbot_power_long` | a Fingerbot presses the power button for half a second, or holds it for eight, as hard as the machine's `fingerbot_strength` says; answered once the KVM has said the Fingerbot took the press and the press's own time is over (some three and eleven seconds); the KVM's refusal ("Failed to click") is 502 `action_failed`, anything else that is not its yes 504 `timeout` or 502 `dropped` (it may have pressed), after which a press is 409 `busy` for as long as that one can last; 422 `invalid` where the KVM said no Fingerbot is paired | | `fingerbot` |
 | `power_on`, `power_off` | a server: switch on, or ask it to shut down; one that is so already is left alone and answers `"note": "already on"` or `"already off"` | | `power_state` |
 | `bios_setup` | start into the BIOS setup once, then switch on (if off) or restart (if on); 422 `invalid` with a `"batch"` (one machine at a time); 409 `action_failed` where another boot override, or a boot option that destroys data, is already set | `"watching": true` (as for any action: see below) | `bios_setup` |
@@ -1960,7 +2022,8 @@ adding them, and `named`, the one an address names by its ID); `actions` (saving
 [Sign in with an identity provider](#sign-in-with-an-identity-provider) says: `oidc` itself, its settings, whose client
 secret is taken and never handed back; `oidc/logout`, which signs out every browser the provider signed in; and three that
 take nobody, `oidc/offer` for the sign-in page's button, `oidc/begin` for its press, and `oidc/callback`, the way back from
-the provider); `settings` (and `settings/media`, `{"folder", "address"}`: the folder of
+the provider); `handoff` (the page a program is signed in on, for every person signed in, a viewer too: `handoff/look`, when and
+from where it was asked, by a program connected to which address, and `handoff/answer`, the yes with the code or the no); `settings` (and `settings/media`, `{"folder", "address"}`: the folder of
 images for servers and the wall's address as their controllers reach it); `backups` (their settings; `backups/key`,
 which takes the admin's password and answers with a new backup key's recovery kit, that once and never again;
 `backups/run`, "Back up now"; `backups/verify`, which reads the latest whole, as [Backups](#backups) says); `alerts` beyond the four requests promised
@@ -2267,7 +2330,10 @@ Who signed in, changed what, and did what to which machine: *Settings > Activity
   Enlarged, a tile shows an admin the last three things done to its machine beside its
   history (live views left out: "Nothing but live views" where its last 100 entries are only
   those), and *All of it* opens the log on that machine.
-- **What is written:** sign-ins and sign-outs, wrong passwords and codes; every change of the
+- **What is written:** sign-ins and sign-outs, wrong passwords and codes; a program's sign-in
+  through the browser asked for, or asked for with another secret than it was begun with (of each, one a
+  minute of an address and ten a minute in all; the next one says with `unsaid` how many were left
+  out), refused because too many are under way (`full`, one a minute), let in or turned away; every change of the
   settings, accounts, tokens, machines and saved actions; every action on a machine, and one
   that failed; a live view opened and ended, with how long it was open; keyboard and mouse
   taken, taken over and given back; a server's console opened, or asked for and not had;
@@ -2506,7 +2572,8 @@ comes by then, it is taken for one that stopped, as after those five: called off
 moment it takes to connect again, and a live view that held its keyboard and mouse takes them
 again (a real one once sent no picture on the connection it held while its computer was woken,
 and a new connection had it at once). Where qKVM falls behind decoding its video (a busy
-computer), it goes on from the next key frame, which it asks the JetKVM for; a JetKVM that sends
+computer), or a part of it is lost on the way for good, it goes on from the next key frame, which
+it asks the JetKVM for, and shows the last picture until then; a JetKVM that sends
 none when asked has its connection made anew after five seconds without a picture, and each time
 in a row after twice as long as the time before, forty seconds at the most.
 
@@ -3759,6 +3826,12 @@ taken as `docker-compose.yml` takes it, and updated with `docker compose -f <the
 - **Signing in through an identity provider** holds its ID token to every rule of OpenID
   Connect before anybody is let in on it, and keeps one admin who signs in here: see
   [Sign in with an identity provider](#sign-in-with-an-identity-provider).
+- **Signing a program in through the browser** hands nothing to whoever has the link: the
+  sign-in goes only to the program that keeps the secret its request was begun with, once, and
+  only where the sign-in in the browser still stands. The code is typed, never in the link, so
+  that a link somebody sends is not enough; and it is worked out over the address the program
+  is connected to, so that a machine between the program and qKVM has to show its own. See
+  [Sign the Desktop App in through your browser](#sign-the-desktop-app-in-through-your-browser).
 - **Sign-in** uses an HttpOnly, SameSite=Strict session cookie. Repeated wrong passwords lock
   the address they come from out for 30 seconds, doubling up to 15 minutes. Signing in to one
   account does not forgive guesses made at another, and the addresses of one IPv6 network

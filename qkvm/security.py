@@ -278,6 +278,7 @@ class Session:
 MOST_KEPT = 500  # browsers that are written down to outlast a restart; a wall has a handful
 MOST_OF_ONE = 100  # sign-ins of one account at a time: the oldest goes when one more comes
 MOST_KEPT_OF_ONE = 20  # of which this many are written down to outlast a restart (the newest); a person has a handful of browsers
+ENDED_KEPT = 3600.0  # seconds it is remembered at least that an account's sign-ins were ended together: what asks waits minutes (handoff.py)
 TRY_AGAIN = 60.0  # seconds before writing them down is tried again after it failed, where nothing else has changed
 
 
@@ -305,6 +306,8 @@ class Sessions:
         self._waiting: queue.Queue[str | None] = queue.Queue()  # (None: the writer ends there, see close)
         self._writer: threading.Thread | None = None
         self._starting = threading.Lock()
+        self.ends = 0  # how often an account's sign-ins were ended together (drop_user), of all accounts
+        self._ended: dict[str, tuple[int, float]] = {}  # by an account's id, the last time it was its own: which one, and when (the oldest first)
 
     def load(self, still_good: Callable[[str, str], bool]) -> None:
         """Take up again the browsers that were written down, as far as each is still to be let in.
@@ -588,6 +591,37 @@ class Sessions:
         """
         return session.age() > (session.lasts or REMEMBER_TTL) or (session.taken_up and time.time() - session.created > REMEMBER_TTL)
 
+    def held(self, token: str | None) -> tuple[str, Session] | None:
+        """(What this sign-in is kept under here, the sign-in), while it holds: for a yes that is asked again later by
+        `standing`. The first is a hash of the cookie, never the cookie."""
+        session = self.get(token)
+        return None if session is None or token is None else (self._key(token), session)
+
+    def standing(self, key: str) -> Session | None:
+        """The sign-in kept under this, while it holds still. Asked without using it: it is not the person's request."""
+        session = self._sessions.get(key)
+        if session is None or time.monotonic() - session.seen > session.ttl or self._too_old(session):
+            return None
+        return session
+
+    @staticmethod
+    def typed_within(session: Session, seconds: float) -> bool:
+        """Whether a password was typed for this sign-in in the last so many seconds. Not for one that was handed on from another
+        (its `lasts` is what was left of that one): it is as new as it looks, and nobody typed anything for it."""
+        return not session.lasts and session.age() < seconds
+
+    @staticmethod
+    def left(session: Session) -> float:
+        """Seconds this sign-in lasts from now at the most, however much it is used (0 or less: it is over)."""
+        left = (session.lasts or REMEMBER_TTL) - session.age()
+        return min(left, REMEMBER_TTL - (time.time() - session.created)) if session.taken_up else left
+
+    def ended_since(self, user: str, ends: int) -> bool:
+        """Whether this account's sign-ins were ended together (signed out everywhere, a new password, suspended...), the one
+        it was done from staying or not, since `ends` was what it is: what was granted then and not yet handed over is not,
+        after it. Not to be asked of more than an hour ago (ENDED_KEPT): older ones are forgotten."""
+        return self._ended.get(user, (0, 0.0))[0] > ends
+
     def drop(self, token: str | None) -> None:
         if token:
             self._sessions.pop(self._key(token), None)
@@ -603,6 +637,10 @@ class Sessions:
     def drop_user(self, user: str, keep: str | None = None) -> int:
         """Sign an account out everywhere, except in the browser holding the token `keep`. Returns how many were signed out."""
         kept = self._key(keep) if keep else None
+        now = time.monotonic()
+        self.ends += 1
+        self._ended = {each: last for each, last in self._ended.items() if each != user and now - last[1] <= ENDED_KEPT}
+        self._ended[user] = (self.ends, now)
         before = len(self._sessions)
         self._sessions = {k: s for k, s in self._sessions.items() if s.user != user or k == kept}
         self._keep()

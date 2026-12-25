@@ -38,7 +38,7 @@ def idp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeIdp]:
 
 def where(box: Any) -> tuple[float, ...]:
     """The box's place and size, and where its Save stands: once it has settled."""
-    box.evaluate("el => Promise.all(el.getAnimations({ subtree: true }).map(each => each.finished))")
+    box.evaluate("el => Promise.all(el.getAnimations({ subtree: true }).map(each => each.finished.catch(() => {})))")
     frame, button = box.bounding_box(), box.get_by_role("button", name="Save", exact=True).bounding_box()
     assert frame is not None and button is not None
     return (round(frame["x"]), round(frame["width"]), round(frame["height"]), round(button["x"]), round(button["y"]))

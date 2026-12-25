@@ -48,7 +48,7 @@ def add_box(page: Page, pane: Locator, kind: str) -> Locator:
 
 def where(box: Locator) -> tuple[float, float, float, float, float]:
     """The box's place and size, and where its Add button stands: once it has settled (it fades and grows in as it opens)."""
-    box.evaluate("el => Promise.all(el.getAnimations({ subtree: true }).map(each => each.finished))")
+    box.evaluate("el => Promise.all(el.getAnimations({ subtree: true }).map(each => each.finished.catch(() => {})))")
     frame, button = box.bounding_box(), box.get_by_role("button", name="Add", exact=True).bounding_box()
     assert frame is not None and button is not None
     return (round(frame["x"]), round(frame["width"]), round(frame["height"]), round(button["x"]), round(button["y"]))
@@ -132,7 +132,7 @@ def test_a_webhooks_signing_secret_is_shown_once_in_its_box(tmp_path: Path, brow
         box.get_by_role("button", name="Add", exact=True).click()
         secret = box.get_by_label("Signing secret").input_value()
         assert secret.startswith("whsec_")
-        box.evaluate("el => Promise.all(el.getAnimations({ subtree: true }).map(each => each.finished))")
+        box.evaluate("el => Promise.all(el.getAnimations({ subtree: true }).map(each => each.finished.catch(() => {})))")
         frame = box.bounding_box()
         assert frame is not None and (round(frame["x"]), round(frame["width"]), round(frame["height"])) == before[:3]  # the same box
         box.get_by_role("button", name="I have it").click()

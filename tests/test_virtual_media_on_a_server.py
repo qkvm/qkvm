@@ -24,7 +24,7 @@ import os
 import threading
 import time
 import types
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -333,11 +333,108 @@ def test_amis_remote_media_switched_on_for_a_mount_is_said_where_its_drive_names
             reply = mount(admin, device)
             assert (reply.status_code, reply.json()["code"]) == (502, "action_failed"), reply.text
             assert reply.json()["message"] == (
-                "Nothing was mounted: the controller gave a place for putting it in that is not among its drive's own actions. "
+                "Nothing was mounted: the controller gave a place for this that is not among its drive's own actions. "
                 "Remote media was switched on in the controller's settings for it, and stays on."
             )
             assert fake.state.rmedia_switches == 1 and fake.state.media_said == [] and fake.state.actions == []
             assert live.core.served.of(device) is None
+    finally:
+        fake.stop()
+
+
+SWITCHED_ON = "Remote media was switched on in the controller's settings for it, and stays on."
+
+
+def its_drive_holds_another(live: Wall, fake: FakeBmc, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake.state.media_inserted, fake.state.media_image = True, "http://192.0.2.5/other.iso"
+
+
+def the_folder_is_taken_out_of_the_settings(live: Wall, fake: FakeBmc, monkeypatch: pytest.MonkeyPatch) -> None:
+    real = live.core.served.base
+    monkeypatch.setattr(live.core.served, "base", lambda: None if fake.state.rmedia_switches else real())
+
+
+def its_address_cannot_be_looked_up(live: Wall, fake: FakeBmc, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def none(url: str) -> list[str]:
+        return []
+
+    monkeypatch.setattr(redfish, "addresses_of", none)
+
+
+def the_tile_is_edited_meanwhile(live: Wall, fake: FakeBmc, monkeypatch: pytest.MonkeyPatch) -> None:
+    def lend(*args: Any, **more: Any) -> Any:
+        raise redfish.Superseded("the tile was changed meanwhile")
+
+    monkeypatch.setattr(live.core.served, "lend", lend)
+
+
+def the_controller_refuses_it(live: Wall, fake: FakeBmc, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake.state.media_insert_status = 400
+
+
+@pytest.mark.parametrize("why", [its_drive_holds_another, the_folder_is_taken_out_of_the_settings, its_address_cannot_be_looked_up, the_tile_is_edited_meanwhile, the_controller_refuses_it])
+def test_remote_media_switched_on_for_a_mount_is_said_whatever_ends_the_mount(tmp_path: Path, images: Path, monkeypatch: pytest.MonkeyPatch, why: Callable[..., None]) -> None:
+    # The switch is a command that stays on: a refusal after it says so, and never that nothing was sent.
+    fake = FakeBmc(BmcState(virtual_media="ami", ami_standard_drive=True, rmedia_shows_after=0.3)).start()
+    try:
+        with Wall(tmp_path / "wall") as live:
+            admin = live.browser()
+            device = a_server(admin, fake)
+            media_settings(admin, images, live.url)
+            why(live, fake, monkeypatch)
+            reply = mount(admin, device)
+            message = reply.json()["message"]
+            assert reply.status_code in (409, 502) and fake.state.rmedia_switches == 1, reply.text
+            assert message.endswith(f". {SWITCHED_ON}") and "Nothing was sent" not in message, message
+            (failed,) = entries(admin, "media_mount_failed")
+            assert failed["error"] == message
+            assert live.core.served.of(device) is None
+    finally:
+        fake.stop()
+
+
+def test_ami_drives_that_are_not_the_servers_own_are_said_and_not_waited_for(tmp_path: Path, images: Path, caplog: pytest.LogCaptureFixture) -> None:
+    # Its remote media on, the drives its own list names are another server's: none is taken, that is said at once (it was
+    # 90 seconds, and "try again in a moment"), and the next mount sends nothing at all.
+    fake = FakeBmc(BmcState(virtual_media="ami", drives_at="{v1}/Systems/Another/VirtualMedia")).start()
+    try:
+        with Wall(tmp_path / "wall") as live:
+            admin = live.browser()
+            device = a_server(admin, fake)
+            media_settings(admin, images, live.url)
+            began = time.monotonic()
+            reply = mount(admin, device)
+            elsewhere = "the virtual drives the controller lists are not among this server's own"
+            assert (reply.status_code, reply.json()["message"]) == (404, f"Nothing was mounted: {elsewhere}. {SWITCHED_ON}"), reply.text
+            assert time.monotonic() - began < redfish.RMEDIA_WITHIN / 2 and fake.state.rmedia_switches == 1
+            before = len(fake.state.requests)
+            reply = mount(admin, device)
+            assert (reply.status_code, reply.json()["message"]) == (404, f"Nothing was sent: {elsewhere}"), reply.text
+            assert not [one for one in fake.state.requests[before:] if one.startswith("POST ")] and fake.state.rmedia_switches == 1
+            assert fake.state.media_said == [] and live.core.served.of(device) is None
+            assert len([said for said in caplog.messages if "/redfish/v1/Systems/Another/VirtualMedia/" in said]) == 1
+    finally:
+        fake.stop()
+
+
+@pytest.mark.parametrize("under", ["manager", "system"])
+def test_amis_switch_is_not_guessed_from_a_list_that_is_another_servers(tmp_path: Path, images: Path, under: str, caplog: pytest.LogCaptureFixture) -> None:
+    # Its root says AMI, its manager names no switch for remote media, and the list it links is another server's: the place
+    # AMI documents for the switch is asked nothing on the word of that list, and the tile offers no virtual media.
+    fake = FakeBmc(BmcState(virtual_media="standard", media_under=under, media_at="{v1}/Systems/Another/VirtualMedia")).start()
+    try:
+        with Wall(tmp_path / "wall") as live:
+            admin = live.browser()
+            device = add(admin, fake.url)
+            admin.machine = admin.get("/api/v1/wall").json()["devices"][0]["name"]
+            wait_until(lambda: status_of(admin, device)["state"] == "online", "the server was never looked at", 10)
+            media_settings(admin, images, live.url)
+            before = len(fake.state.requests)
+            reply = mount(admin, device)
+            assert (reply.status_code, reply.json()["code"]) == (404, "no_virtual_media"), reply.text
+            assert not [one for one in fake.state.requests[before:] if one.startswith("POST ")]
+            assert "media" not in status_of(admin, device)["can"]
+            assert len([said for said in caplog.messages if "/redfish/v1/Systems/Another/VirtualMedia" in said]) == 1
     finally:
         fake.stop()
 
@@ -355,8 +452,8 @@ NOT_ITS_OWN_MEDIA = {
 def test_an_image_is_put_only_in_a_drive_of_the_servers_own(tmp_path: Path, images: Path, where: str) -> None:
     # A drive is taken only where its list lies under the server's computer or its controller, and the drive directly
     # in that list: else an image, with its address and password, could go to another server's drive, whose actions are
-    # its own. No image is sent, nothing is lent, and nothing is pressed; at most its own controller is asked to switch
-    # its remote media on (AMI's way, for a controller whose root says AMI and that shows no drive).
+    # its own. No image is sent, nothing is lent, and nothing is pressed; nor is its own controller asked to switch its
+    # remote media on (AMI's way, for a controller whose root says AMI), which would bring no drive of its own.
     fake = FakeBmc(BmcState(virtual_media="standard", **NOT_ITS_OWN_MEDIA[where])).start()
     try:
         with Wall(tmp_path / "wall") as live:
@@ -368,9 +465,8 @@ def test_an_image_is_put_only_in_a_drive_of_the_servers_own(tmp_path: Path, imag
             before = len(fake.state.requests)
             reply = mount(admin, device)
             sent = [one for one in fake.state.requests[before:] if not one.startswith("GET ")]
-            outside = [one for one in sent if not one.startswith("POST /redfish/v1/Managers/Self/Actions/")]
-            assert outside == [] and fake.state.media_said == [] and fake.state.actions == [], (reply.status_code, reply.text, sent)
-            assert reply.status_code in (404, 502, 504), reply.text
+            assert sent == [] and fake.state.media_said == [] and fake.state.actions == [], (reply.status_code, reply.text, sent)
+            assert (reply.status_code, reply.json()["code"]) == (404, "no_virtual_media"), reply.text
             assert live.core.served.of(device) is None
             assert not fake.state.media_inserted
     finally:

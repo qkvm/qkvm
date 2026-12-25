@@ -17,6 +17,8 @@ list names for that request, with that status, or one every request may answer w
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import re
 import time
@@ -36,6 +38,7 @@ from tests.fake_proxmox import SECRET as PVE_SECRET
 from tests.fake_proxmox import TOKEN_ID as PVE_TOKEN_ID
 from tests.fake_proxmox import FakeProxmox, PveState
 from tests.fake_redfish import BmcState, FakeBmc
+from tests.test_a_program_signed_in_through_the_browser import shown_code
 from tests.test_alerts import Inbox
 from tests.test_meanwhile import in_background
 from tests.test_redfish import a_screen
@@ -253,10 +256,10 @@ def test_every_promised_request_answers_as_the_table_says(tmp_path: Path, monkey
         session = admin.get("/api/v1/session").json()
         session_fields = {
             "initialized": BOOL, "authenticated": BOOL, "user": DICT + NULL, "ask_name": BOOL, "recovery": BOOL, "recovery_created": NUM + NULL,
-            "setup_code_required": BOOL, "min_password": INT, "unlocks_at_start": BOOL,
+            "setup_code_required": BOOL, "min_password": INT, "unlocks_at_start": BOOL, "handoff": BOOL,
         }  # fmt: skip
         seen.shaped(("GET", "/api/v1/session"), session, session_fields)
-        assert session["initialized"] is False and session["user"] is None
+        assert session["initialized"] is False and session["user"] is None and session["handoff"] is False
         made = admin.post("/api/v1/setup", json={"password": PASSWORD})
         assert made.status_code == 200, made.text
         recovery_key = made.json()["recovery_key"]
@@ -272,6 +275,28 @@ def test_every_promised_request_answers_as_the_table_says(tmp_path: Path, monkey
 
         # --- signing in: as a person, with a name where there are several accounts, with a code where there is a second step
         stranger = another(admin, "192.0.2.11", 50011)
+        # ...and as a program, through the browser of a person who types the code it shows (0.5.0)
+        verifier = "v" * 43
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+        begun = stranger.post("/api/v1/handoff/begin", json={"challenge": challenge, "wall": "http://testserver"})
+        seen.shaped(("POST", "/api/v1/handoff/begin"), begun.json(), {"id": STR, "expires_in": INT, "interval": INT, "at": NULL})
+        polled = {"id": begun.json()["id"], "verifier": verifier}
+        waits = stranger.post("/api/v1/handoff/poll", json=polled)
+        seen.shaped(("POST", "/api/v1/handoff/poll"), waits.json(), {"state": STR, "left": INT})
+        assert waits.json()["state"] == "waiting"
+        seen.refused("POST", "/api/v1/handoff/poll", stranger.post("/api/v1/handoff/poll", json=polled), 429, "rate_limited")
+        seen.refused("POST", "/api/v1/handoff/poll", stranger.post("/api/v1/handoff/poll", json={**polled, "verifier": "w" * 43}), 404, "not_found")
+        said = {"id": polled["id"], "yes": True, "code": shown_code(verifier, polled["id"], "http://testserver"), "account": session["user"]["id"], "mine": True}
+        assert admin.post("/api/v1/handoff/answer", json=said, headers={"Origin": "http://testserver"}).status_code == 200
+        time.sleep(1.1)  # (asked no sooner than a second after the last)
+        handed = stranger.post("/api/v1/handoff/poll", json=polled)
+        seen.shaped(("POST", "/api/v1/handoff/poll"), handed.json(), {"state": STR, "user": DICT, "lasts": INT})
+        seen.shaped("An account", handed.json()["user"], ACCOUNT)
+        assert handed.json()["state"] == "signed_in" and "qkvm_session=" in handed.headers["set-cookie"]
+        turned_away = stranger.post("/api/v1/handoff/begin", json={"challenge": challenge, "wall": "http://testserver"}).json()["id"]
+        assert admin.post("/api/v1/handoff/answer", json={"id": turned_away, "yes": False}).status_code == 200
+        seen.refused("POST", "/api/v1/handoff/poll", stranger.post("/api/v1/handoff/poll", json={"id": turned_away, "verifier": verifier}), 403, "denied")
+        stranger.cookies.clear()
         seen.refused("POST", "/api/v1/login", stranger.post("/api/v1/login", json={"password": "not the password"}), 401, "bad_password")
         account(admin, "olga", "operator")
         account(admin, "victor", "viewer")

@@ -226,9 +226,12 @@ def test_a_press_whose_board_says_nothing_afterwards_says_so_within_the_time(tmp
         fake.stop()
 
 
-def test_a_press_whose_tile_is_changed_while_its_change_is_waited_for_is_said_pressed(tmp_path: Path, quick: dict[str, float]) -> None:
+def test_a_press_whose_tile_is_changed_while_its_change_is_waited_for_is_said_pressed(
+    tmp_path: Path, quick: dict[str, float], monkeypatch: pytest.MonkeyPatch
+) -> None:
     # The click was answered: the button was pressed. That the tile was saved again meanwhile ends the waiting, and is
     # not "it may have been done".
+    monkeypatch.setattr(kvm, "SEEN_WITHIN", 60.0)  # (the edit ends the wait, however long it takes to be through)
     fake = FakeKvm(FakeState(atx=True, holds=quick, computer_on=False, signal=False)).start()
     try:
         with wall(tmp_path) as client:
@@ -446,6 +449,9 @@ def test_the_alert_says_a_computer_is_off_or_asleep_where_its_kvms_board_says_so
     # off or asleep (a real PC put its light out asleep, and its Comet said "off"), and no cable came loose. Without a board, or with one that
     # says the computer is on (a screen asleep), the signal is what is told of, as before.
     monkeypatch.setattr(alerts, "CHECK_EVERY", 0.05)
+    # (An alert whose first try was missed is tried again at once, not after the five seconds of a real wall: as long as
+    # this test waits for it.)
+    monkeypatch.setattr(alerts, "RETRY_AFTER", (0.05, 0.1, 0.2))
     monkeypatch.setattr(kvm, "ERROR_HOLD", 0)
     fake = FakeKvm(FakeState(atx=True, atx_words=words)).start()
     inbox = Inbox()

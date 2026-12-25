@@ -26,16 +26,15 @@ COLLECTOR = load("native-versions.py", "native_collector")
 MINIMUMS = json.loads((HERE / "native-minimums.json").read_text(encoding="utf-8"))
 DOCKERFILE = HERE.parent.parent / "Dockerfile"
 
-# The base image the Dockerfile builds on, by digest, and the CPython in it: python:3.13-slim as Docker Hub served it on
-# 2026-12-21 (its index, manifests and configs, read only; built 2026-12-19), PYTHON_VERSION 3.13.18 in its config on
-# amd64 and arm64.
-BASE_IMAGE = ("python:3.13-slim", "sha256:608ead88b4be5e5f73e861b3fc7cc07076c9565a907051140a252e4d7be36534", "3.13.18")
+# The base image the Dockerfile builds on, by digest, and the CPython in it: python:3.14-slim as Docker Hub served it on
+# 2026-12-22 (its index alone, read only; built 2026-12-19), which names its amd64 and arm64 images 3.14.11-slim-trixie.
+BASE_IMAGE = ("python:3.14-slim", "sha256:f184ac0582d6fbb935f7398493e0e2dc0a378afb0ee0ce9fe9cf42529e419f76", "3.14.11")
 
 # What the wheels of 0.4.2 bundle on Python 3.12 on, as in the image (native-versions.py on Linux amd64, Python 3.12 to
 # 3.14, 2026-12-21: av 19.1.0, cryptography 51.0.1, pylibsrtp 1.2.0; the same read out of the wheels for Linux arm64 and
 # Windows), and CPython as the base image has it (BASE_IMAGE below), which the image takes as it is.
 SHIPPED = {
-    "cpython": "3.13.18",
+    "cpython": "3.14.11",
     "ffmpeg": "9.1",
     "libvpx": "v1.17.0",
     "libopus": "libopus 1.6.1",
@@ -68,21 +67,46 @@ class NativeVersions(unittest.TestCase):
                 self.assertEqual(set(versions), set(SHIPPED))
 
     def test_the_image_builds_on_the_base_whose_cpython_is_the_minimum(self):
-        # The base of 0.2.0 carried 3.13.16, without 3.13.18's fixes (Expat's CVE-2026-77214 and CVE-2026-102633, the
-        # eMudhra intermediates refused by ssl, tarfile): the base image and the minimum move together, in one change.
+        # The base of 0.2.0 carried 3.13.16, without 3.13.18's fixes, and that of 0.4.2 has 3.13.18, without 3.14.11's
+        # (Expat's, which reads what an Intel AMT computer answers; asyncio's TLS, which serves the wall's https): the base
+        # image and the minimum move together, in one change.
         tag, digest, cpython = BASE_IMAGE
         froms = re.findall(r"^FROM\s+(\S+)", DOCKERFILE.read_text(encoding="utf-8"), flags=re.M)
         self.assertEqual(froms[0], f"{tag}@{digest}")
         self.assertEqual(MINIMUMS["components"]["cpython"]["minimum"], cpython)
         self.assertEqual(SHIPPED["cpython"], cpython)
 
-    def test_the_kept_minimums_are_the_oldest_that_the_wheels_ship_today(self):
+    def test_the_kept_minimums_are_what_the_wheels_ship_today_on_each_python(self):
         # Raised on purpose only, with its reason; never lowered to let an older library through. FFmpeg's and dav1d's are
-        # what Python 3.11's wheels bundle (8.1.3, 1.5.4); the image and Python 3.12 on have 9.1 and 1.5.5, by the lock.
+        # lower on Python 3.11, whose newest PyAV bundles 8.1.3 and 1.5.4; the image and Python 3.12 on have 9.1 and 1.5.5.
         for name, text in SHIPPED.items():
             with self.subTest(component=name):
-                oldest = min(GATE.version_of(name, text), GATE.version_of(name, SHIPPED_ON_311[name]))
-                self.assertEqual(oldest, GATE.parse_version(MINIMUMS["components"][name]["minimum"]))
+                entry = MINIMUMS["components"][name]
+                self.assertEqual(GATE.version_of(name, text), GATE.parse_version(entry["minimum"]))
+                older = {} if SHIPPED_ON_311[name] == text else {"3.11": SHIPPED_ON_311[name]}
+                self.assertEqual(entry.get("on_python", {}), older)
+
+    def test_python_311s_older_libraries_are_blocked_on_every_other_python_and_in_the_image(self):
+        for arch in ("amd64", "arm64"):
+            for name in ("ffmpeg", "libdav1d"):
+                older = {name: SHIPPED_ON_311[name]}
+                for cpython in ("3.12.3", "3.13.18", "3.14.8", "3.110.1", "3.10.2"):
+                    with self.subTest(arch=arch, component=name, cpython=cpython):
+                        _, blocked = GATE.evaluate(recorded(arch, cpython=cpython, **older), deepcopy(MINIMUMS), arch, wheels_only=True)
+                        self.assertTrue(len(blocked) == 1 and name in blocked[0] and "below" in blocked[0], blocked)
+                with self.subTest(arch=arch, component=name, image=True):
+                    _, blocked = self.evaluate(recorded(arch, **older), arch=arch)
+                    self.assertTrue(len(blocked) == 1 and name in blocked[0], blocked)
+
+    def test_a_python_that_is_not_said_or_cannot_be_read_is_given_no_lower_minimum(self):
+        for cpython in ("3.11.0rc1", "3.11", "", None):
+            with self.subTest(cpython=cpython):
+                _, blocked = GATE.evaluate(recorded(**{**SHIPPED_ON_311, "cpython": cpython}), deepcopy(MINIMUMS), "amd64", wheels_only=True)
+                self.assertEqual(sorted(row.split()[0] for row in blocked), ["ffmpeg", "libdav1d"], blocked)
+        record = recorded(**SHIPPED_ON_311)
+        del record["raw"]["cpython"]
+        _, blocked = GATE.evaluate(record, deepcopy(MINIMUMS), "amd64", wheels_only=True)
+        self.assertEqual(len(blocked), 2)
 
     def test_what_the_python_311_wheels_ship_passes_as_an_update_in_place_and_0_4_0s_ffmpeg_does_not(self):
         for arch in ("amd64", "arm64"):
@@ -104,9 +128,16 @@ class NativeVersions(unittest.TestCase):
                     self.assertEqual(sorted(row.split()[0] for row in blocked), ["pylibsrtp-libsrtp", "pylibsrtp-openssl"], blocked)
                     self.assertTrue(all("below" in row for row in blocked), blocked)
 
+    def test_an_image_of_the_python_before_is_blocked(self):
+        # (0.4.2's image has 3.13.18; 3.14.10 is the 3.14 before the fixes named with the minimum.)
+        for cpython in ("3.13.18", "3.13.19", "3.14.10"):
+            with self.subTest(cpython=cpython):
+                _, blocked = self.evaluate(recorded(cpython=cpython))
+                self.assertTrue(len(blocked) == 1 and "cpython" in blocked[0] and "below" in blocked[0], blocked)
+
     def test_a_library_below_its_minimum_blocks(self):
         older = {
-            "cpython": "3.13.15", "ffmpeg": "8.0.2", "libvpx": "v1.15.2", "libopus": "libopus 1.5.2",
+            "cpython": "3.14.8", "ffmpeg": "8.0.2", "libvpx": "v1.15.2", "libopus": "libopus 1.5.2",
             "libdav1d": "1.5.2", "cryptography-openssl": "OpenSSL 3.5.4 30 Sep 2025",
             "pylibsrtp-libsrtp": "libsrtp2 2.6.0", "pylibsrtp-openssl": "OpenSSL 3.0.15 3 Sep 2024",
         }
@@ -148,6 +179,14 @@ class NativeVersions(unittest.TestCase):
             lambda doc: doc["components"]["ffmpeg"].update(source=" "),
             lambda doc: doc.update(schema=2),
             lambda doc: doc["components"].update(libwebp={"minimum": "1.6.0", "source": "x", "reason": "y"}),
+            lambda doc: doc["components"]["ffmpeg"].update(on_python={}),
+            lambda doc: doc["components"]["ffmpeg"].update(on_python={"3.11": "9.1"}),  # (no lower than the others')
+            lambda doc: doc["components"]["ffmpeg"].update(on_python={"3.11": "9.1.0"}),
+            lambda doc: doc["components"]["ffmpeg"].update(on_python={"3.11.2": "8.1.3"}),
+            lambda doc: doc["components"]["ffmpeg"].update(on_python={"3": "8.1.3"}),
+            lambda doc: doc["components"]["ffmpeg"].update(on_python={"3.11": "8.1.x"}),
+            lambda doc: doc["components"]["ffmpeg"].update(on_python="3.11"),
+            lambda doc: doc["components"]["cpython"].update(on_python={"3.11": "3.11.2"}),
         ]
         for index, mutate in enumerate(mutations):
             with self.subTest(index=index):
@@ -157,7 +196,7 @@ class NativeVersions(unittest.TestCase):
                     self.evaluate(recorded(), minimums)
 
     def test_what_an_update_installed_in_place_runs_is_gated_without_the_computers_own_cpython(self):
-        versions, blocked = GATE.evaluate(recorded(cpython="3.11.2"), deepcopy(MINIMUMS), "amd64", wheels_only=True)
+        versions, blocked = GATE.evaluate(recorded(cpython="3.12.2"), deepcopy(MINIMUMS), "amd64", wheels_only=True)
         self.assertEqual(blocked, [])
         self.assertNotIn("cpython", versions)
         _, blocked = GATE.evaluate(recorded(cpython="3.11.2", ffmpeg="7.1.2"), deepcopy(MINIMUMS), "amd64", wheels_only=True)

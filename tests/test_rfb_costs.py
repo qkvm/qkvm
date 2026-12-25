@@ -270,6 +270,10 @@ def test_a_server_whose_pictures_cost_much_to_draw_gets_its_share_of_the_drawing
         began, (_, used) = time.monotonic(), client._video_decoder.cpu_seconds()
         serving = asyncio.create_task(client.serve())
         await asyncio.sleep(window)
+        # (Windows counts a process's time in steps of a sixty-fourth of a second: on a busy computer the worker had worked for
+        # less than one in those two seconds. Longer then, until it counts something; the share is of the time that went.)
+        while kind == "small jpegs" and client._video_decoder.cpu_seconds()[1] == used and time.monotonic() - began < 30:
+            await asyncio.sleep(0.1)
         assert not serving.done(), serving.exception()  # (still at it: what it sends is no error, only costly)
         serving.cancel()
         await asyncio.gather(serving, return_exceptions=True)
@@ -701,9 +705,11 @@ def test_a_server_whose_pictures_keep_taking_too_long_is_refused(monkeypatch: py
 def test_starting_a_video_worker_is_no_picture_that_takes_too_long(monkeypatch: pytest.MonkeyPatch) -> None:
     # The first JPEG of a session starts its worker (3.4 s on a Windows PC, its sandbox made), and so does the next after
     # a worker died: that is not the server's picture taking long.
-    monkeypatch.setattr(rfb, "LONG_STEP", 0.2, raising=False)
+    # (A second of room: where a worker was started, what is left of a picture is told by the clock. With a fifth of a second,
+    # a busy computer's one late step was a picture that took long.)
+    monkeypatch.setattr(rfb, "LONG_STEP", 1.0, raising=False)
     monkeypatch.setattr(rfb, "MOST_LONG_STEPS", 0, raising=False)
-    slow_pictures(monkeypatch, 0.25, starting=0.24)
+    slow_pictures(monkeypatch, 1.1, starting=1.09)
     client = Client(Scripted(screen(64, 64) + jpeg_updates(64, 64, 3)), None)
     ended = run(served(client))
     assert ended.code == rfb.CLOSED and client.frames == 3, ended.message
@@ -991,20 +997,16 @@ def test_an_ordinary_server_is_drawn_beside_servers_that_flood_what_is_read(monk
     # 0.14 to 0.17 s). Every server waits by one rule, and in turn: an ordinary server beside such servers is drawn about
     # as it was before reading was charged. (On this PC six such servers want more than every server's share, four do
     # not; a slower machine needs fewer.)
-    monkeypatch.setattr(rfb, "_ALL", [rfb.DRAWING_BURST, time.monotonic()])
     one = update_message([rectangle_header((i % 64, 0, 1, 1), rfb.RAW) + b"\x10\x20\x30\x00" for i in range(1000)])
-    flooders = [Client(Paced(screen(1920, 1080), [one] * 400, 0.0215), None) for _ in range(6)]
-    small = fake_vnc.TightStreams()
-    picture = fake_vnc.known_picture(64, 64, 5)
     pace, window = 0.05, 5.0
-    ordinary = Client(Paced(screen(64, 64), [update_message([rectangle_header((0, 0, 64, 64), rfb.TIGHT) + small.basic(picture, 0, None)]) for _ in range(200)], pace), None)
-    drawn: list[float] = []
+    picture = fake_vnc.known_picture(64, 64, 5)
 
-    async def go() -> None:
+    async def go(ordinary: Client, flooders: list[Client], drawn: list[float]) -> float:
+        """What was drawn of the ordinary server in the window, and when; back: the processor time the loop had of it."""
         for client in (*flooders, ordinary):
             await client.handshake()
         serving = [asyncio.create_task(client.serve()) for client in (ordinary, *flooders)]
-        began, seen = time.monotonic(), 0
+        began, seen, worked = time.monotonic(), 0, time.thread_time()
         try:
             while time.monotonic() - began < window:
                 await asyncio.sleep(0.005)
@@ -1012,16 +1014,27 @@ def test_an_ordinary_server_is_drawn_beside_servers_that_flood_what_is_read(monk
                     seen = ordinary.frames
                     drawn.append(time.monotonic() - began)
             assert not any(task.done() for task in serving), [task.exception() for task in serving if task.done()]
+            return time.thread_time() - worked
         finally:
             for task in serving:
                 task.cancel()
             await asyncio.gather(*serving, return_exceptions=True)
 
-    run(go())
-    gaps = [later - earlier for earlier, later in itertools.pairwise([0.0, *drawn, window])]
     # (Two fifths at the least: with other jobs beside it on the test machine, as many as 44 to 49 of the 100 were drawn,
-    # and a2003ee drew 12 to 26, with gaps of 3 s and more.)
-    assert len(drawn) >= 0.4 * window / pace and max(gaps) < 1.0, (len(drawn), round(max(gaps), 2))
+    # and a2003ee drew 12 to 26, with gaps of 3 s and more. Measured once more where the program had less than half of the time
+    # and that was not reached: a third of a processor's draws 30 in time, with nothing wrong. The fault had over four fifths.)
+    for _ in range(6):
+        monkeypatch.setattr(rfb, "_ALL", [rfb.DRAWING_BURST, time.monotonic()])
+        flooders = [Client(Paced(screen(1920, 1080), [one] * 400, 0.0215), None) for _ in range(6)]
+        small = fake_vnc.TightStreams()
+        ordinary = Client(Paced(screen(64, 64), [update_message([rectangle_header((0, 0, 64, 64), rfb.TIGHT) + small.basic(picture, 0, None)]) for _ in range(200)], pace), None)
+        drawn: list[float] = []
+        worked = run(go(ordinary, flooders, drawn))
+        gaps = [later - earlier for earlier, later in itertools.pairwise([0.0, *drawn, window])]
+        reached = len(drawn) >= 0.4 * window / pace and max(gaps) < 1.0
+        if reached or worked >= 0.5 * window:
+            break
+    assert reached, (len(drawn), round(max(gaps), 2), round(worked, 2))
 
 
 def test_a_turn_moves_its_servers_place_by_the_work_it_was_where_that_is_more(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -94,7 +94,7 @@ def test_the_packages_asked_for_are_the_few_that_are_needed() -> None:
 def test_each_package_has_a_lowest_version_it_is_known_to_work_with() -> None:
     for requirement in PROJECT["dependencies"]:
         if requirement.startswith("aiortc"):
-            assert requirement.split("#")[0].strip() == "aiortc==1.17.2", "review the decoder boundary before changing its receiver"
+            assert requirement.split("#")[0].strip() == "aiortc==1.18.0", "review the decoder boundary before changing its receiver"
         else:
             assert ">=" in requirement, f"{requirement}: say from which version on"
 

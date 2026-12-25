@@ -232,15 +232,26 @@ def sid_text(sid: Any) -> str:
 
 def user_sid_text() -> str:
     """The user qKVM runs as, as a SID string."""
+    return _token_sid(1)  # TokenUser
+
+
+def own_sids() -> set[str]:
+    """Who owns what qKVM makes: its user or, where Windows gives it to them instead (an elevated administrator's token and
+    SYSTEM's), the administrators. (TokenOwner: only an administrator can make them the owner of anything.)"""
+    return {_token_sid(1), _token_sid(4)}
+
+
+def _token_sid(kind: int) -> str:
+    """The SID qKVM's own token gives as `kind` (TokenUser and TokenOwner each begin with a pointer to it)."""
     token = P()
     current = api(kernel, "GetCurrentProcess", [], P)()
     checked(api(advapi, "OpenProcessToken", [P, wt.DWORD, ctypes.POINTER(P)])(current, 8, ctypes.byref(token)))
     try:
         size = wt.DWORD()
         info = api(advapi, "GetTokenInformation", [P, ctypes.c_int, P, wt.DWORD, ctypes.POINTER(wt.DWORD)])
-        info(token, 1, None, 0, ctypes.byref(size))
+        info(token, kind, None, 0, ctypes.byref(size))
         data = ctypes.create_string_buffer(size.value)
-        checked(info(token, 1, data, size, ctypes.byref(size)))
+        checked(info(token, kind, data, size, ctypes.byref(size)))
         return sid_text(ctypes.cast(data, ctypes.POINTER(P))[0])
     finally:
         close_handle(token)
@@ -492,6 +503,79 @@ def worker_desktop(name: str, sid: Any) -> Any:
         local_free(descriptor)
 
 
+# What the rights `runtime_acl` gives come to for everybody but SYSTEM, the administrators and qKVM's user: to read and to run.
+READ_AND_RUN = 0xA0000000 | 0x001200A9  # GENERIC_READ | GENERIC_EXECUTE, and what they are for a file or a folder
+open_file = api(kernel, "CreateFileW", [wt.LPCWSTR, wt.DWORD, wt.DWORD, P, wt.DWORD, wt.DWORD, P], P)
+file_information = api(kernel, "GetFileInformationByHandle", [P, P])
+
+
+@contextlib.contextmanager
+def surely_own(root: Path) -> Iterator[bool]:
+    """Whether the folder `root` is surely a video runtime that this account made, as long as this is open. Its name does not
+    say so: where accounts share the temporary folder (a service's is C:\\Windows\\Temp) each may make folders of any
+    name there, and what another account may change can lead elsewhere by the time it is removed. So `root` and each folder in
+    it is looked at, from the outside in, by a handle that follows no link: a folder and no link to one, owned as qKVM's own
+    are (own_sids), in which nobody else may write, remove or give rights, `root` with a list of its own (runtime_acl).
+    Nobody without these rights can change that afterwards, and `root`, kept open here, cannot be renamed or removed
+    meanwhile, so that nothing can take its place either. False where any of it is not so, or cannot be told."""
+    handle = _only_own(root, protected=True)
+    try:
+        yield handle is not None and _all_own_in(root)
+    finally:
+        if handle is not None:
+            close_handle(handle)
+
+
+def _all_own_in(root: Path) -> bool:
+    folders = [root]
+    try:
+        while folders:
+            with os.scandir(folders.pop()) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        handle = _only_own(Path(entry.path))
+                        if handle is None:
+                            return False
+                        close_handle(handle)
+                        folders.append(Path(entry.path))
+    except OSError:
+        return False
+    return True
+
+
+def _only_own(folder: Path, protected: bool = False) -> Any:
+    """An open handle to `folder` where it is as `surely_own` says of each, else None."""
+    # FILE_LIST_DIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES (with the last two alone Windows would share it for removal all
+    # the same), FILE_SHARE_READ | FILE_SHARE_WRITE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT.
+    handle = open_file(str(folder), 0x00020081, 3, None, 3, 0x02200000, None)
+    if handle == P(-1).value:
+        return None
+    own, descriptor = False, P()
+    try:
+        about = (wt.DWORD * 13)()  # BY_HANDLE_FILE_INFORMATION, which begins with the attributes
+        owner, dacl, control, revision, size = P(), P(), wt.WORD(), wt.DWORD(), AclSize()
+        if (
+            file_information(handle, about)
+            and about[0] & 0x410 == 0x10  # FILE_ATTRIBUTE_DIRECTORY, and not FILE_ATTRIBUTE_REPARSE_POINT
+            and not get_security_info(handle, 1, 1 | DACL_SECURITY_INFORMATION, ctypes.byref(owner), None, ctypes.byref(dacl), None, ctypes.byref(descriptor))
+            and owner.value and dacl.value  # (no DACL lets everybody do everything)
+            and descriptor_control(descriptor, ctypes.byref(control), ctypes.byref(revision))
+            and (control.value & SE_DACL_PROTECTED or not protected)
+            and acl_size(dacl, ctypes.byref(size), ctypes.sizeof(size), 2)
+        ):  # fmt: skip
+            may_write = {"S-1-5-18", "S-1-5-32-544", user_sid_text()}
+            own = sid_text(owner) in own_sids() and all(
+                kind == 0 and (not mask & ~READ_AND_RUN or sid_text(sid) in may_write) for _, kind, _, mask, sid in _entries(dacl, size.count)
+            )
+    except OSError:
+        pass
+    finally:
+        local_free(descriptor)
+        if not own:
+            close_handle(handle)
+    return handle if own else None
+
+
 _bundle: Path | None = None
 _bundle_lock = threading.Lock()
 
@@ -714,7 +798,8 @@ class AppProcess:
         return self.returncode or 0
 
 
-def cleanup_runtime() -> None:
+def cleanup_runtime() -> bool:
+    """Remove this run's runtime, if it made one; False where it was left, being no longer as it was made (`surely_own`)."""
     global _bundle
     with _bundle_lock:
         root, _bundle = _bundle, None
@@ -722,4 +807,13 @@ def cleanup_runtime() -> None:
             resolved = root.resolve()
             if resolved.parent != Path(tempfile.gettempdir()).resolve() or not resolved.name.startswith("qkvm-video-runtime-"):
                 raise RuntimeError("unexpected video runtime cleanup path")
-            shutil.rmtree(resolved)
+            with surely_own(resolved) as own:
+                if not own:
+                    return False
+                for entry in list(os.scandir(resolved)):
+                    if entry.is_dir(follow_symlinks=False):
+                        shutil.rmtree(entry.path)
+                    else:
+                        os.unlink(entry.path)
+            os.rmdir(resolved)
+    return True

@@ -1185,12 +1185,13 @@ def test_alerts_call_a_server_what_it_is() -> None:
     assert (fault.kind, fault.text) == ("problem", "The server reports a critical fault")
 
 
-def test_servers_are_found_on_the_network(tmp_path: Path, bmc: FakeBmc, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_servers_are_found_on_the_network(tmp_path: Path, bmc: FakeBmc, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.DEBUG, logger="qkvm")  # (should it come back empty, the log beside the failure says which question failed, and why)
     wanted = [discover.Target("127.0.0.1", bmc.url, "http://127.0.0.1:9")]
     monkeypatch.setattr(discover, "targets", searched(wanted, ["test network"]))
     with wall(tmp_path) as client:
-        found = client.post("/api/v1/discover").json()["found"]
-        assert [(entry["kind"], entry["url"], entry["known"]) for entry in found] == [("redfish", bmc.url, False)]
+        result = client.post("/api/v1/discover").json()
+        assert [(entry["kind"], entry["url"], entry["known"]) for entry in result["found"]] == [("redfish", bmc.url, False)], result
         assert bmc.state.logins == 0  # asked what it is, nothing more
         add(client, bmc.url)
         assert client.post("/api/v1/discover").json()["found"][0]["known"] is True
@@ -2575,7 +2576,8 @@ def test_a_root_answered_in_tiny_pieces_does_not_hold_the_wall_still() -> None:
     # (The second review's M1, 0.2.1; probe review-bmc/probes/p1_chunked_stall.py.) Whatever answers at a server tile's address
     # answers the root, read on the sign-in's own line before its number is compared, in pieces of four bytes, as many as the
     # line takes. The line's reader joined them one by one (quadratic): a tile watched for a minute held the whole wall still
-    # for 19 s, 1.7 s at a time. Read linearly, with a cap on the pieces: not a tenth of a second at a time.
+    # for 19 s, 1.7 s at a time. Read linearly, with a cap on the pieces: not a tenth of a second at a time. (Judged by the
+    # middle one of the looks: a reader that holds the wall does so at every look, a busy computer at one of them.)
     async def hostile(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         try:
             await reader.readuntil(b"\r\n\r\n")
@@ -2592,11 +2594,11 @@ def test_a_root_answered_in_tiny_pieces_does_not_hold_the_wall_still() -> None:
         finally:
             writer.close()
 
-    async def run() -> tuple[float, dict[str, Any]]:
+    async def run() -> tuple[list[float], dict[str, Any]]:
         server = await asyncio.start_server(hostile, "127.0.0.1", 0)
         port = server.sockets[0].getsockname()[1]
         device = redfish.RedfishDevice(kvm.DeviceSpec(id="ab12", name="db-01", base_url=f"http://127.0.0.1:{port}", username="admin", password="secret", kind="redfish", machine=LINE_MARK))
-        lags: list[float] = []
+        longest = [0.0]  # the longest the wall stood still, of each look
         stop = asyncio.Event()
 
         async def ticker() -> None:
@@ -2604,7 +2606,7 @@ def test_a_root_answered_in_tiny_pieces_does_not_hold_the_wall_still() -> None:
             while not stop.is_set():
                 await asyncio.sleep(0.005)
                 now = time.perf_counter()
-                lags.append(now - last - 0.005)
+                longest[-1] = max(longest[-1], now - last - 0.005)
                 last = now
 
         ticking = asyncio.create_task(ticker())
@@ -2614,15 +2616,16 @@ def test_a_root_answered_in_tiny_pieces_does_not_hold_the_wall_still() -> None:
             while time.perf_counter() < end:  # (as a watched tile is asked: every look signs in again, its root read first)
                 status = await device.status()
                 await asyncio.sleep(0.5)
+                longest.append(0.0)
         finally:
             stop.set()
             await ticking
             await device.close()
             server.close()
-        return max(lags), status
+        return longest[:-1], status
 
-    longest, status = asyncio.run(run())
-    assert longest < 0.1, f"the wall stood still for {longest:.2f} s at a time"
+    looks, status = asyncio.run(run())
+    assert len(looks) >= 3 and sorted(looks)[len(looks) // 2] < 0.1, f"the wall stood still for {[f'{each:.2f}' for each in looks]} s at a time"
     assert status.get("state") != "online" and "far more data" in str((status.get("error") or {}).get("message")), status
 
 

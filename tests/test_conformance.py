@@ -186,6 +186,34 @@ def test_a_wall_that_answers_otherwise_is_told_by_name(tmp_path: Path, monkeypat
         fake.stop()
 
 
+def test_a_wall_that_hides_its_sign_in_through_the_browser_is_told(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A program offers that way in only where the wall says so (`handoff`): said wrongly, it is never offered, or refused.
+    real = conformance.Wall.get
+    lies = [1]  # so many answers of the session, from the first, say it the other way round
+
+    def otherwise(self: conformance.Wall, path: str, *args: Any, **options: Any) -> httpx.Response:
+        response = real(self, path, *args, **options)
+        if path != "/api/v1/session" or not lies[0]:
+            return response
+        lies[0] -= 1
+        return httpx.Response(200, headers=response.headers, json={**response.json(), "handoff": not response.json()["handoff"]})
+
+    monkeypatch.setattr(conformance.Wall, "get", otherwise)
+    with Wall(tmp_path / "wall") as wall:
+        _, file = token(wall.browser(), tmp_path, "viewer")
+        monkeypatch.setattr(server, "__version__", "0.5.0")
+        monkeypatch.setattr(about, "__version__", "0.5.0")
+        code, report = checked(wall.url, "--token-file", str(file))
+        assert code == 0, report  # (once: it was locked, or unlocked, between two questions)
+        lies[0] = 2
+        code, report = checked(wall.url, "--token-file", str(file))
+        assert code == 1 and [line for line in lines(report, "FAIL") if "handoff" in line], report
+        lies[0] = 2  # (a wall of before is not asked)
+        monkeypatch.setattr(server, "__version__", "0.4.2")
+        code, report = checked(wall.url, "--token-file", str(file))
+        assert "handoff" not in report, report
+
+
 def test_an_older_wall_is_not_held_to_what_was_promised_after_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     with Wall(tmp_path / "wall") as wall:
         admin = wall.browser()

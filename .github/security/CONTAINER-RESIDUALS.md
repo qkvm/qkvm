@@ -6,6 +6,10 @@ The register below describes the earlier image and its 44 MEDIUM/37 LOW findings
 
 For the application-only image, use the fresh AMD64 and ARM64 artifacts for current counts and versions. The earlier HIGH ACL-library condition is removed with `libacl1`; it is not a current exception. Native codec/C++ dependencies, retained system libraries and host-controlled resolver configuration still need review and supported upstream fixes. Package scans do not establish that every transitive native-code path is safe.
 
+CVE-2026-146838 in `libc6` (glibc's MB_CUR_MAX in CP1255 and CP1258 locales) is a current exception: the image has no such locale and qKVM sets none, but the library is not patched. See [its assessment](CONTAINER-ADVISORIES.md).
+
+CVE-2026-120664 in Debian's OpenSSL (the time it takes to check a certificate chain where every error is accepted) has an exception too, for the day it is rated HIGH: Python's ssl, which that OpenSSL serves, cannot accept every error, but the library is not patched. See [its assessment](CONTAINER-ADVISORIES.md).
+
 Preserve decoder isolation and the supplied nonroot, read-only, capability-free deployment. Use trusted, bounded DNS search configuration, protect the data directory and backups, and replace images to apply updates. The final runtime contains no shell or package manager. The historical assessments below remain relevant only where their corresponding package and triggering functionality are still present; removed package/tool paths must not be described as current exposure.
 
 ## Previous container OS advisory assessment

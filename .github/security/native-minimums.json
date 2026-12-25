@@ -2,14 +2,15 @@
   "schema": 1,
   "components": {
     "cpython": {
-      "minimum": "3.13.18",
-      "source": "The base image (python:3.13-slim, pinned by digest in the Dockerfile) builds CPython from source; it is no Debian package.",
-      "reason": "The security release of 3.13 that the base image carries since 0.2.1 (python:3.13-slim as Docker Hub served it on 2026-11-01, and on 2026-12-08 for 0.4.1: PYTHON_VERSION 3.13.18 on amd64 and arm64). 3.13.16, in the image of 0.2.0, lacks its security fixes (for Expat, CVE-2026-77214 and CVE-2026-102633; ssl refusing the compromised eMudhra intermediates; tarfile). When python.org publishes a security release of 3.13, raise this to it and move the Dockerfile's base image to a digest that has it."
+      "minimum": "3.14.11",
+      "source": "The base image (python:3.14-slim, pinned by digest in the Dockerfile) builds CPython from source; it is no Debian package.",
+      "reason": "The newest 3.14 when the image moved to it for 0.5.0 (python:3.14-slim as Docker Hub served it on 2026-12-22, whose index names 3.14.11 on amd64 and arm64). By python.org, 3.14 gets ordinary fixes until October 2027 and security fixes until October 2030; 3.13 gets security fixes alone since October 2026. 3.13.18, in the images of 0.2.1 to 0.4.2, lacks security fixes that 3.14.11 has, no newer 3.13 being out: the Expat it builds in, with which qKVM reads what an Intel AMT computer answers (CVE-2026-113351, CVE-2026-115506, CVE-2026-117610, CVE-2026-118370, CVE-2026-124317, CVE-2026-128241, CVE-2026-134703), and memory without bound in asyncio's TLS for a peer that stops reading (gh-160499), which serves the wall's https. When python.org publishes a security release of 3.14, raise this to it and move the Dockerfile's base image to a digest that has it."
     },
     "ffmpeg": {
-      "minimum": "8.1.3",
+      "minimum": "9.1",
+      "on_python": {"3.11": "8.1.3"},
       "source": "PyAV bundles FFmpeg's libraries in its wheel (av.libs): av 19.1.0 (FFmpeg 9.1) on Python 3.12 on and in the image, av 18.1.1 (FFmpeg 8.1.3) on Python 3.11, for which there is no av 19.",
-      "reason": "Raised for 0.4.1 to the oldest its wheels bundle (read 2026-12-08), and kept there for 0.4.2 (read 2026-12-21 out of the wheels of all twelve targets): 8.1.3, Python 3.11's; the image and Python 3.12 on have 9.1, by the lock. FFmpeg 8.1.1, in the images of 0.2.0 to 0.4.0, has known holes (CVE-2026-8461 and CVE-2026-30999, fixed in 8.1.2); six more fixed in 9.0 may still be in 8.1.3, none in the two decoders qKVM opens (CHANGELOG, Known). FFmpeg decodes what devices send: the video worker's H.264 and JPEG decoders are FFmpeg's own, in a process of their own. When Python 3.11 is no longer supported, raise this to 9.1; an FFmpeg security release means a PyAV that bundles it, and this raised to it."
+      "reason": "What PyAV's wheels bundle (read 2026-12-21 out of the wheels of all twelve targets): 9.1 in the image and on Python 3.12 on, held to it since 0.5.0 (until then every Python was held to Python 3.11's alone); 8.1.3 on Python 3.11. FFmpeg 8.1.1, in the images of 0.2.0 to 0.4.0, has known holes (CVE-2026-8461 and CVE-2026-30999, fixed in 8.1.2); six more fixed in 9.0 may still be in 8.1.3, none in the two decoders qKVM opens (CHANGELOG, Known). FFmpeg decodes what devices send: the video worker's H.264 and JPEG decoders are FFmpeg's own, in a process of their own. When Python 3.11 is no longer supported, take its line out; an FFmpeg security release means a PyAV that bundles it, and both of these raised to it."
     },
     "libvpx": {
       "minimum": "1.17.0",
@@ -22,9 +23,10 @@
       "reason": "What the images of 0.2.0 to 0.4.1 ship (read 2026-10-26 and 2026-12-08), and 0.4.2's wheels on every target (read 2026-12-21). aiortc decodes Opus audio with it; qKVM takes no audio from a device today. Gated all the same, so that an older one cannot come back unseen."
     },
     "libdav1d": {
-      "minimum": "1.5.4",
+      "minimum": "1.5.5",
+      "on_python": {"3.11": "1.5.4"},
       "source": "PyAV bundles dav1d, FFmpeg's AV1 decoder, in its wheel (av.libs): 1.5.5 in av 19.1.0 on Python 3.12 on and in the image, 1.5.4 in av 18.1.1 on Python 3.11.",
-      "reason": "Raised for 0.4.1 to what its wheels bundle (read 2026-12-08), and kept there for 0.4.2 at the oldest its wheels bundle (read 2026-12-21 out of the wheels of all twelve targets): 1.5.4, Python 3.11's; the image and Python 3.12 on have 1.5.5, by the lock. qKVM decodes no AV1 today. Gated all the same, so that an older one cannot come back unseen."
+      "reason": "What PyAV's wheels bundle (read 2026-12-21 out of the wheels of all twelve targets): 1.5.5 in the image and on Python 3.12 on, held to it since 0.5.0; 1.5.4 on Python 3.11. qKVM decodes no AV1 today. Gated all the same, so that an older one cannot come back unseen."
     },
     "cryptography-openssl": {
       "minimum": "4.1.1",

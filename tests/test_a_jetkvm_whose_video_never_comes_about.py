@@ -309,6 +309,53 @@ def test_a_tile_whose_offers_the_jetkvm_takes_and_never_answers_makes_one_more_a
         jet.stop()
 
 
+@pytest.mark.parametrize("issuers", [1, 2])
+def test_a_jetkvm_that_shows_issuers_with_its_certificate_is_refused_before_anything_is_said_and_not_asked_on_and_on(
+    monkeypatch: pytest.MonkeyPatch, a_video_worker_first: None, issuers: int
+) -> None:
+    # No JetKVM does, and the wall looks at none (video.install_aiortc_boundary): refused as the connection begins, so that no
+    # key, no question and no picture goes over it. To the tile it is a connection that never came up, as any other: said in
+    # plain words, tried once more, and then not until somebody opens it. Another JetKVM on the same wall knows nothing of it.
+    monkeypatch.setattr(jetkvm, "OFFER_AGAIN_FIRST", 0.5)
+    monkeypatch.setattr(jetkvm, "CONNECT_TIMEOUT", 60.0)  # (it is refused long before; room only, for the one that comes about)
+    state, good = JetState(issuers=issuers), JetState()
+    jet, neighbour = FakeJetKvm(state).start(), FakeJetKvm(good).start()
+
+    async def run() -> None:
+        device = jetkvm.JetKvmDevice(DeviceSpec("j9", "jet", jet.url, "", "secret", kind="jetkvm"))
+        beside = jetkvm.JetKvmDevice(DeviceSpec("j8", "beside", neighbour.url, "", "secret", kind="jetkvm"))
+        try:
+            assert await enlarged(beside, 120), "the JetKVM beside it never got a picture"
+            status = await said_after_a_while(device, TOOK_IT, 120)  # (room only: each offer starts a video worker first)
+            said = status["error"]["message"]
+            assert status["state"] == "error" and "Could not open a video connection to the JetKVM" in said and "tries once more" in said, status
+            status = await said_after_a_while(device, NO_MORE, 120)
+            assert status["state"] == "error" and "open it large" in status["error"]["message"], status
+            await shown(device, 4.0)  # (eight of the pauses there were)
+            assert len(state.offers_at) == state.sessions == 2, f"offers made by a tile on screen: {len(state.offers_at)}"
+            assert not state.hid_sent and not state.handshakes and not state.reports and not state.actions
+            assert (await beside.status())["state"] == "online" and good.sessions == 1
+            # Once it shows its own alone it is a JetKVM like any other.
+            state.issuers = 0
+            assert await enlarged(device, 120), "the enlarged view never got a picture"
+            # (Keys have a channel of their own, which may open after the picture came: the wall lets none go before it is answered
+            # there, and asks again every quarter of a second. A loaded runner had the picture first.)
+            until = time.monotonic() + 60
+            while not state.handshakes:
+                assert time.monotonic() < until, "the wall never asked it for its keyboard"
+                await asyncio.sleep(0.02)
+            assert len(state.offers_at) == 3
+        finally:
+            await device.close()
+            await beside.close()
+
+    try:
+        asyncio.run(run())
+    finally:
+        jet.stop()
+        neighbour.stop()
+
+
 def test_an_edit_of_a_tile_that_waits_to_be_opened_makes_it_offer_no_more(monkeypatch: pytest.MonkeyPatch, a_video_worker_first: None) -> None:
     # (The review of the hold round, L2.) An edit (a new name) made a new client that started counting again: two more offers
     # by itself, each taking the JetKVM's viewer. What its offers came to is carried over, where it is the same address.
@@ -656,14 +703,24 @@ def test_an_https_jetkvm_whose_video_never_comes_about_is_not_said_to_answer_ove
             device = add(client, secure.url)
             state.answers_offers = False
             said: list[tuple[str, str]] = []
-            until = time.monotonic() + 8
-            while time.monotonic() < until:
+
+            def look() -> str:
                 status = client.get("/api/v1/status").json()[device]
                 said.append((str(status.get("state")), str((status.get("error") or {}).get("code"))))
                 client.get(snap(device))
                 time.sleep(0.2)
+                return str((status.get("error") or {}).get("message"))
+
+            # (Its video worker is started before anything is offered, and a loaded Windows computer took more than eight seconds
+            # over that alone: what the tile says of the offer is waited for, two minutes, room only. Then it is looked at for
+            # eight seconds more, eight times the patience above.)
+            until = time.monotonic() + 120
+            while "open it large" not in (message := look()):
+                assert time.monotonic() < until, f"its tile never said that no video connection came about: {message}"
+            until = time.monotonic() + 8
+            while time.monotonic() < until:
+                message = look()
             assert ("error", "plain_only") not in said, said
-            message = (client.get("/api/v1/status").json()[device].get("error") or {}).get("message", "")
             assert "open it large" in message, message
             assert "http" not in state.passwords_over
     finally:

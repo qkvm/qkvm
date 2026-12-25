@@ -247,6 +247,24 @@ def not_own_way(data: Path) -> "tuple[Path, str] | None":
     return None
 
 
+def not_own_place(data: Path, *inside: Path) -> "tuple[Path, str] | None":
+    """The first of the data folder with the way to it (not_own_way) and the places `inside` it, in this order, that is a link
+    or not this user's alone to write, with why; None where none is. (A link on the way is judged there; inside, any is
+    refused.) Asked by a start before it runs an update (active_update), and by the installer before it puts one there, loads
+    it and names it (update.Updater._alone): one judgement, so that none is installed where none would be run."""
+    refused = not_own_way(data)
+    if refused is not None:
+        return refused
+    for path in inside:
+        try:
+            why = "is a link" if a_link(os.lstat(path)) else not_own(path)
+        except OSError:
+            why = "cannot be looked at"
+        if why is not None:
+            return path, why
+    return None
+
+
 def made(path: Path, append: bool = False) -> int:
     """os.open of a file the starter writes into the data folder: what it makes is its owner's alone from its first moment, on
     Windows by this copy's _folders.open_private (whatever the folder gives: the round 4 review, M1), on POSIX by its mode.
@@ -370,18 +388,7 @@ def active_update(data: Path, tell: bool = False) -> Path | None:
     # The data folder and the way to it first; the folders it lies in and its pointer, none of them a link (the package's own
     # folder, followed, would have the walk go where the link leads); then all that is in the version's folder: its package,
     # and the libraries it brought (lib/) with their note.
-    refused: "tuple[Path, str] | None" = not_own_way(data)
-    for path in () if refused is not None else (updates, updates / "current.json", package.parent, package):
-        try:
-            why = "is a link" if a_link(os.lstat(path)) else not_own(path)
-        except OSError:
-            why = "cannot be looked at"
-        if why is not None:
-            refused = path, why
-            break
-    else:
-        if refused is None:
-            refused = not_whole(package.parent)
+    refused = not_own_place(data, updates, updates / "current.json", package.parent, package) or not_whole(package.parent)
     if refused is None:
         # Libraries brought for another Python do not load under this one (a Python upgraded under the update, or a copy of
         # this program installed with another Python over the same data folder): this copy's own files run instead.

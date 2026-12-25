@@ -154,6 +154,19 @@ def told(page: Page, text: str) -> None:
     expect(page.locator("#toasts .toast", has_text=text).first).to_be_visible()
 
 
+@contextmanager
+def the_wall_as_it_was(page: Page) -> Iterator[list[Any]]:
+    """The page keeps the wall it has while this lasts: what it fetches of a newer one waits (it is yielded), and is let through
+    at the end. The page looks at every machine every few seconds, and by itself closes a question about a tile that an edit
+    has put another machine under; a test of what a yes given before that does must not depend on which comes first."""
+    fetched: list[Any] = []
+    page.route("**/api/v1/wall", lambda route: fetched.append(route))
+    yield fetched
+    for route in fetched:
+        route.continue_()
+    page.unroute("**/api/v1/wall")
+
+
 def tile(page: Page, name: str) -> Locator:
     return page.locator(f'#wall article[aria-label="{name}. Press Enter to enlarge."]')
 
@@ -383,12 +396,13 @@ def test_a_menu_opened_before_its_tile_was_pointed_elsewhere_sends_nothing_there
             page.get_by_role("button", name="Actions for Build server").click()
             menu = top(page)
             device = admin.get("/api/v1/wall").json()["devices"][0]["id"]
-            edited = admin.put(f"/api/v1/devices/{device}", json={"name": "Build server", "url": second.url, "username": "admin", "password": DEVICE_PASSWORD})
-            assert edited.status_code == 200, edited.text
             # Clicked before the wall is fetched again: the machine the menu was opened for goes with it, and is refused.
-            with page.expect_response(lambda reply: reply.url.endswith("/api/v1/wall")):  # (the wall, fetched anew after the refusal)
+            with the_wall_as_it_was(page) as fetched:
+                edited = admin.put(f"/api/v1/devices/{device}", json={"name": "Build server", "url": second.url, "username": "admin", "password": DEVICE_PASSWORD})
+                assert edited.status_code == 200, edited.text
                 menu.get_by_role("button", name="Lock screen").click()
                 told(page, "Build server: ")
+                until(page, lambda: bool(fetched), "the page never fetched the wall again")
             page.wait_for_timeout(400)
             assert first.state.actions == [] and second.state.actions == [], (first.state.actions, second.state.actions)
             told(page, "Nothing was sent")
@@ -1955,18 +1969,19 @@ def test_what_was_asked_for_one_machine_is_not_sent_once_an_admin_has_put_anothe
             menu.get_by_role("button", name="Ctrl+Alt+Del").click()
             expect(top(page).locator("h2")).to_have_text("Ctrl+Alt+Del")
             edit = {"name": "Build server", "url": spare.url, "username": "admin", "password": DEVICE_PASSWORD}
-            assert admin.put(f"/api/v1/devices/{build}", json=edit).status_code == 200
-            with page.expect_response(lambda reply: reply.url.endswith("/api/v1/wall")):  # (the wall, fetched anew after the refusal)
+            with the_wall_as_it_was(page) as fetched:
+                assert admin.put(f"/api/v1/devices/{build}", json=edit).status_code == 200
                 top(page).locator(".actions button").last.click()
                 told(page, "Build server is not the machine you saw any more")
+                until(page, lambda: bool(fetched), "the page never fetched the wall again")
             page.wait_for_timeout(600)
             assert fakes[0].state.actions == [] and spare.state.actions == [], (fakes[0].state.actions, spare.state.actions)
             # (Asked again from the tile's menu anew: the menu opened before the edit is closed once the wall is shown anew,
             # as its tile is at another machine now: the re-check of the outside review's fixes, R1.)
-            if not menu.is_visible():
-                page.get_by_role("button", name="Actions for Build server").click()
-                menu = top(page)
-            menu.get_by_role("button", name="Ctrl+Alt+Del").click()
+            expect(page.locator("dialog[open]")).to_have_count(0)
+            expect(tile(page, "Build server")).to_have_attribute("data-state", "online")
+            page.get_by_role("button", name="Actions for Build server").click()
+            top(page).get_by_role("button", name="Ctrl+Alt+Del").click()
             top(page).locator(".actions button").last.click()
             until(page, lambda: spare.state.actions != [], "asked again, it never went to the machine the tile is at now")
             assert spare.state.actions == ["shortcut ControlLeft,AltLeft,Delete"] and fakes[0].state.actions == []
@@ -1988,10 +2003,11 @@ def test_a_bulk_run_sends_nothing_to_a_tile_whose_machine_an_admin_replaced_whil
             asking = top(page)
             expect(asking.locator("ul.targets li")).to_have_count(2)
             edit = {"name": "Build server", "url": spare.url, "username": "admin", "password": DEVICE_PASSWORD}
-            assert admin.put(f"/api/v1/devices/{build}", json=edit).status_code == 200
-            asking.get_by_role("button", name="Run on 2 KVMs").click()
-            run = top(page)
-            expect(run.locator("p[role=status]")).to_have_text("1 succeeded, 1 failed.")
+            with the_wall_as_it_was(page):
+                assert admin.put(f"/api/v1/devices/{build}", json=edit).status_code == 200
+                asking.get_by_role("button", name="Run on 2 KVMs").click()
+                run = top(page)
+                expect(run.locator("p[role=status]")).to_have_text("1 succeeded, 1 failed.")
             expect(run.locator("ul.progress li.bad")).to_contain_text("Build server is not the machine you saw any more")
             expect(run.get_by_role("button", name=re.compile("Retry"))).to_be_hidden()  # (asked of afresh, not retried from here)
             page.wait_for_timeout(400)

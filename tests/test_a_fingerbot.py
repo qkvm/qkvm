@@ -638,8 +638,10 @@ def test_a_press_with_no_clear_answer_leaves_the_fingerbot_alone_for_as_long_as_
             assert len(fake.state.presses) == 1
             time.sleep(1.1)  # (the answer's time, the press's and the arm's, from when it was sent)
             assert press(client, device, "fingerbot_power")[1].status_code == 200
-            # Saved anew while the press is on its way: it may have been done, and the new client leaves it alone too.
+            # Saved anew while the press is on its way: it may have been done, and the new client leaves it alone too. (With seconds
+            # for its arm to come back: the tile is saved, and the next press asked for, within that, on a busy machine too.)
             fake.state.fingerbot_answer = 1.0
+            monkeypatch.setattr(kvm, "FINGERBOT_BACK", 8.0)
             answers: list[Any] = []
             pressing = threading.Thread(target=lambda: answers.append(press(client, device, "fingerbot_power")))
             pressing.start()

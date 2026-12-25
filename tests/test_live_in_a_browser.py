@@ -57,7 +57,7 @@ from qkvm.server import create_app
 from tests import ServerThread
 from tests.fake_kvm import FakeKvm, FakeState
 from tests.test_hardening import LiveWall
-from tests.test_in_a_browser import DEVICE_PASSWORD, PATIENCE, browser, fast, looking, settings, sign_in, tile, told, top, until  # noqa: F401  (the fixtures)
+from tests.test_in_a_browser import DEVICE_PASSWORD, PATIENCE, browser, fast, looking, settings, sign_in, the_wall_as_it_was, tile, told, top, until  # noqa: F401  (the fixtures)
 from tests.test_wall import CSRF, PASSWORD
 
 FORM = 2  # the form of the live connection the stand-in speaks
@@ -1299,10 +1299,11 @@ def test_a_view_of_a_tile_whose_machine_an_admin_replaced_opens_no_line_to_the_n
             with httpx.Client(base_url=live.url, headers=CSRF, timeout=30) as admin:
                 assert admin.post("/api/v1/login", json={"password": PASSWORD}).status_code == 200
                 edit = {"url": second.url, "name": "Machine 1", "username": "admin", "password": DEVICE_PASSWORD}
-                assert admin.put(f"/api/v1/devices/{live.device}", json=edit).status_code == 200  # type: ignore[attr-defined]
-            with page.expect_response(lambda reply: reply.url.endswith("/api/v1/wall")):  # (fetched anew after the refusal)
-                enlarged(page, "Machine 1")
-                expect(page.locator("#focus-live")).to_have_attribute("title", re.compile("is not the machine you saw any more"))
+                with the_wall_as_it_was(page) as fetched:
+                    assert admin.put(f"/api/v1/devices/{live.device}", json=edit).status_code == 200  # type: ignore[attr-defined]
+                    enlarged(page, "Machine 1")
+                    expect(page.locator("#focus-live")).to_have_attribute("title", re.compile("is not the machine you saw any more"))
+                    until(page, lambda: bool(fetched), "the page never fetched the wall again")
             expect(page.locator("#focus-again")).to_be_visible()
             page.keyboard.press("c")  # (nothing to take: no line was opened)
             page.wait_for_timeout(300)

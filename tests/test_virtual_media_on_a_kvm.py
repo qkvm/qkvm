@@ -661,23 +661,27 @@ def test_an_upload_takes_no_more_memory_however_large_the_image(live_wall: Wall,
     admin = live_wall.browser()
     device = live_wall.add(admin, comet.url, name="glkvm")
     wait_until(lambda: "media" in admin.get("/api/v1/status").json()[device].get("can", []), "the KVM's drive was never found", 10)
-    peaks = {}
-    for size in (8 * 1024 * 1024, 128 * 1024 * 1024):
+    # (What one small upload holds at the most comes in steps: 1.9 to 2.7 MB in 1,280 of them on a loaded computer, where 316 of
+    # 320 large ones held 2.7; and 1.6 once on GitHub, beside a large one's 2.8. So the level a small image reaches is the highest of
+    # four, two before the large one and two after, and not whatever one of them happened to hold.)
+    small, large = 8 * 1024 * 1024, 128 * 1024 * 1024
+    peaks: dict[int, list[int]] = {small: [], large: []}
+    for turn, size in enumerate((small, small, large, small, small)):
         gc.collect()
         tracemalloc.start()
         try:
             before = tracemalloc.get_traced_memory()[0]
             tracemalloc.reset_peak()
-            reply = upload(admin, device, pieces(size, size=256 * 1024), name=f"large-{size}.iso", length=size)
-            peaks[size] = tracemalloc.get_traced_memory()[1] - before
+            reply = upload(admin, device, pieces(size, size=256 * 1024), name=f"large-{turn}.iso", length=size)
+            peaks[size].append(tracemalloc.get_traced_memory()[1] - before)
         finally:
             tracemalloc.stop()
         assert reply.status_code == 200, reply.text
-        assert reply.json()["sha256"] == comet.state.msd_images[f"large-{size}.iso"]["sha256"] == hash_of(size)
+        assert reply.json()["sha256"] == comet.state.msd_images[f"large-{turn}.iso"]["sha256"] == hash_of(size)
     # Sixteen times the image, and what is held at the most hardly more: nothing of it piles up anywhere on its way. (Through
     # the guard's middleware the body grew by some 45 KB a megabyte, 5.4 MB more for this one: see server.CarriedThrough.)
-    assert peaks[128 * 1024 * 1024] - peaks[8 * 1024 * 1024] < 1024 * 1024, peaks
-    assert peaks[128 * 1024 * 1024] < 8 * 1024 * 1024, peaks
+    assert peaks[large][0] - max(peaks[small]) < 1024 * 1024, peaks
+    assert peaks[large][0] < 8 * 1024 * 1024, peaks
     # Nothing was kept on the wall's disk either: no file of that size anywhere in its folder.
     assert not [path for path in tmp_path.rglob("*") if path.is_file() and path.stat().st_size >= 1_000_000]
 

@@ -1,5 +1,137 @@
 # Changes
 
+## 0.5.0
+
+Sign the Desktop App 0.5.0 in through your browser, with your identity provider too. Find KVMs on my network finds
+KVMs it used to miss, the Docker image moves to Python 3.14, and a JetKVM's video goes through aiortc 1.18.0. Upgrade
+with `pip install --upgrade qkvm` or `docker pull qkvm/qkvm:0.5.0`; from 0.3.0 on, the app's own update installs it in
+place, with the libraries it brings.
+
+### Added
+
+- **Sign the Desktop App in through your browser.** The program shows a short code and opens the wall's page; you sign
+  in there as always, through the identity provider too, and type the code. The page says when and from which address
+  the program asked, which address it is connected to, and as whom it would be signed in. A code works once, for five
+  minutes, and five wrong ones end the request. The sign-in is one of your account's: a provider's ends eight hours
+  after you signed in there, a password's as any other does, and signing out in the browser does not end it. The
+  activity log has who asked, who let the program in or turned it away, and its sign-in; requests that come in quick
+  succession are counted in one entry. See *Sign the Desktop App in through your browser* in the guide. The Desktop
+  App has to be 0.5.0 for it.
+- **The API:** `POST /api/v1/handoff/begin` and `POST /api/v1/handoff/poll`, `handoff` in `GET /api/v1/session`, and
+  the refusals `denied` (403), `not_yet` and `other_address` (409). Nothing of before changes.
+
+### Changed
+
+- **aiortc 1.18.0**, the WebRTC library a JetKVM's video comes through. After a packet of the video that is lost for
+  good, the last whole picture stays until the JetKVM's next key frame, which it is asked for; before, pictures made
+  without the lost part were shown. The connection stays, with its keyboard and mouse. A JetKVM that sends no key
+  frame when asked has its connection made anew, as where decoding falls behind, and is not said to have stopped
+  sending video. Its video is decoded in the isolated worker process alone, as before, and qKVM still refuses any
+  aiortc but the one this was reviewed against.
+- **The Docker image has Python 3.14** (3.14.11, in place of 3.13.18). Python 3.13 gets security fixes alone since
+  October 2026; 3.14 still gets the ordinary ones too. 3.14.11 also has security fixes that 3.13.18 does not have,
+  among them a newer Expat, with which qKVM reads what an Intel AMT computer answers, and a limit on the memory an
+  HTTPS connection takes whose other side stops reading. The image is started as before, with the same volumes. An
+  image of your own built on qKVM's that names Python's folder (`/usr/local/lib/python3.13`) has to name 3.14's.
+- **A reset on a KVM with several inputs says whose screen was judged.** Where the screen is seen to change after the
+  press, the answer names the input on screen, and says that the KVM's power board may be wired to another computer.
+  For scripts: such an `atx_reset` is answered as done with a `"note"`, where it had none.
+
+### Fixed
+
+- **Find KVMs on my network finds KVMs it used to miss, and says what it could not hear or ask.** It gave each address
+  0.7 seconds to take the connection: one lost packet, or a moment in which the computer qKVM runs on was busy with
+  something else, and a KVM that was up was not in the list. It now gives three seconds, which makes no search longer.
+  On a network where most addresses answer nothing, some of its questions were never sent; now all of them are. An
+  address asked while the computer had no time to hear the answer is asked once more, and what could not be heard or
+  asked even then is said under the list, instead of looking like an address with nothing there. The log has a line on
+  each search, and with `--log-level debug` what became of each question.
+- **Find KVMs on my network no longer ends with "qKVM took too long to answer".** Where most addresses answer nothing,
+  a search took longer than the 30 seconds the page waited, most of all with a tailnet searched as well, and what it
+  had found was never shown. It now takes about half as long (16 seconds, not 32, for the 254 addresses of a network
+  where nobody answers), the page waits for it to end, and a line at the button says where it looks and that it can
+  take half a minute.
+- **A mount that comes to nothing after AMI's remote media was switched on says so.** To put an image in the virtual
+  CD-ROM drive of a server with AMI's controller, qKVM may first have to switch on the controller's remote media,
+  which stays on. Every refusal after that now says it, and none says that nothing was sent. Where the virtual drives
+  the controller lists are not the server's own, the mount says that at once instead of after 90 seconds, and AMI's
+  switch is not used on the word of a list that is not the server's own. The log names what was left out.
+- **A JetKVM's tile gives no old checksum at its first look.** After qKVM's connection to a JetKVM had ended, the
+  first seconds of the next one could still show the checksum of the image that was in its drive before, though
+  another may have been put there meanwhile at the JetKVM's own page.
+- **Pictures no longer come up to 60 ms late at times.** The last piece of an answer could wait in the computer qKVM runs
+  on until the browser had confirmed the piece before it. In a comparison, up to one picture in six took longer than
+  30 ms; now it is next to none. What qKVM writes goes out at once, on every connection to the wall.
+- **A token or an account asked for with groups alone is limited to them.** A script that sent `groups` and left out
+  `devices` got a token, an account or an alert destination for every KVM, with nothing said. The page's own boxes
+  always send both and were right. If a script of yours makes tokens this way, look at *Settings > Tokens*: one
+  that says all KVMs and should not is taken back there and made anew.
+- **An alert of many changes is no longer cut in the middle.** It names as many machines as the service takes and
+  counts the rest, and leaves out neither the link to the wall nor the activity log's daily seal.
+- **An alert destination given another address is told nothing of what the old one was told, reminders included.** The new
+  address was in use before it was saved: a reminder of a machine still in trouble that came due in that moment went to
+  it. It is now in use once it is saved. Where it cannot be saved, the old address stays, with all it was told.
+- **Add KVMs sends each KVM the password that was typed for it.** Where a line of the results waited for an answer
+  (*Add anyway*, *Keep both*, *Use this address instead*), its button took the user name and the password from the form
+  as it stood when it was pressed: with the next KVM's typed by then, the first one was sent and saved with those. Each
+  line now keeps what it was first sent with. If you added KVMs so and one of them does not sign in, type its password
+  anew in *Edit*, and change the one that went to it if you do not trust that KVM.
+
+### Security
+
+- **A JetKVM can no longer hold up qKVM with the certificates it shows.** As the connection for its video began, qKVM
+  had OpenSSL go through every certificate the other side showed, and some take it so long that the whole wall stood
+  still meanwhile (CVE-2026-120664, in the OpenSSL that the `cryptography` package brings, of which there is no fixed
+  version yet). It took a JetKVM on your wall that somebody else had in hand, or something else that answers in its
+  place. qKVM now looks at the JetKVM's own certificate alone, and refuses a connection that shows others with it. A
+  JetKVM shows its own alone; who it is, is checked as before.
+- **SQLite trusts less of what its two databases say of themselves.** A `history.sqlite` or `audit.sqlite` that
+  somebody else made could hold, under the name of one of qKVM's tables, a query of its own that SQLite would have
+  run. It now refuses such a query that uses SQLite's full-text search or its internal tables (its `trusted_schema` is
+  off). Putting such a file there already took the right to write in the data folder, or the wall's own key for a
+  backup.
+- **On Windows, qKVM removes only old video folders that it made itself.** With the first picture it clears away the
+  copies of its video libraries that earlier runs left in the temporary folder. It now makes sure that each is its own
+  before it touches it. This matters where several accounts share that folder, as they do where qKVM runs as a service
+  of the SYSTEM account on a computer that other people sign in to: update such a one. Elsewhere nothing changes.
+- **No update is installed into a data folder that others may write.** qKVM runs none from such a folder, and only the
+  next start said so. *Settings > Updates* now refuses it before anything is downloaded, says which folder is open, and
+  gives the line that closes it, as every start does; the same rule holds until the new version is in place. A data
+  folder that is qKVM's own takes updates as before. If every start of yours warns of the data folder, run the line it
+  gives.
+
+### Releasing
+
+- The gate on the native libraries holds FFmpeg to 9.1 and dav1d to 1.5.5 in the Docker image and on Python 3.12 and
+  newer. Python 3.11, for which there is no newer PyAV, keeps its own minimums (8.1.3 and 1.5.4); until now those held
+  for every Python.
+- A release waits up to five and a half hours for its tag's tests. 0.4.2's was given up on after 165 minutes, while
+  they still ran, green in the end.
+- Tests that could fail on a busy computer though qKVM was right have the time they need: those of the backups, of the
+  memory an upload takes, of a reset judged by the picture, and of the settings file read while it is written.
+- The Docker image's six exceptions for SQLite's findings are renewed (below), as Debian has not fixed them for trixie
+  and calls them minor. One is new, for a finding in glibc that 0.4.2's image has too and that is rated high since.
+  Another lies ready for CVE-2026-120664 in Debian's OpenSSL, should it be rated high before Debian's fix.
+
+### Known
+
+- The Docker image keeps seven exceptions until 2027-01-22 or Debian's fixes, whichever comes first, none reachable
+  from qKVM. Six are SQLite's (three in its FTS5 search, one in its FTS5 secure delete, one in its session extension,
+  one in its command-line shell, which the image does not have). One is glibc's (CVE-2026-146838), in programs that
+  run in a Yiddish (CP1255) or CP1258 locale: the image has no such locale, and qKVM sets none. Findings Debian has
+  not fixed for trixie remain in the image, none rated high but those seven; the image takes Debian's fixes at every
+  release. An eighth exception lies ready for one of them, CVE-2026-120664 in Debian's OpenSSL, rated medium so far:
+  Python's own connections use that OpenSSL, and they stop at the first error of a certificate.
+- On Python 3.11, PyAV 18.1.1's FFmpeg 8.1.3 may still have six holes fixed in FFmpeg 9.0, in decoders qKVM does not
+  open; Python 3.12 or newer, and the Docker image, have FFmpeg 9.1.
+- *Find KVMs on my network* does not list a KVM that takes no connection within three seconds: search again.
+- On a KVM with several inputs, a reset is judged by the screen of the computer on screen at the press, though the
+  KVM's power board may be wired to another, as the answer now says; and it may still be said done where somebody
+  switches to another computer at the KVM's own buttons within a second of the press. Look at the machine the board is
+  wired to.
+- The rest of 0.4.2's Known stands. What 0.4.0's said of the Desktop App, that it does not sign in to a wall through
+  its identity provider, no longer does.
+
 ## 0.4.2
 
 A fix release: a server's actions sent only among its own, newer libraries for a JetKVM's video, a reset no longer said

@@ -23,7 +23,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from qkvm import cli, exchange, history, kvm, server, update, vault
+from qkvm import activity, cli, exchange, history, kvm, server, update, vault
 from qkvm.history import History
 from qkvm.store import Store
 from tests.fake_amt import AmtState, FakeAmt
@@ -32,6 +32,7 @@ from tests.fake_redfish import BmcState, FakeBmc
 from tests.test_tokens import script
 from tests.test_users import account, browser
 from tests.test_wall import add, wait_until, wall
+from tests.test_activity_index import caught_up
 from tests.settings_file import settings_text, write_settings_text
 
 
@@ -444,6 +445,57 @@ def test_a_read_that_takes_too_long_is_given_up(kept: History, monkeypatch: pyte
         kept.read("dev", "summary", t0, t0 + 3000)
     monkeypatch.setattr(history, "READ_PATIENCE", 5.0)
     assert kept.read("dev", "summary", t0, t0 + 3000)["changes"] == 3000
+
+
+def test_a_query_hidden_in_the_historys_file_is_not_run(tmp_path: Path) -> None:
+    # A file somebody else made (put into the data folder, or into a backup that is restored): what this program reads as a
+    # table of its own is a view there, whose query searches an FTS5 table the file brought. SQLite runs none of that on the
+    # word of a file (trusted_schema off, 0.5.0): the read is refused, and the wall goes on.
+    kept = History(tmp_path / history.FILE)
+    kept.start()
+    kept.stop()
+    with closing(sqlite3.connect(tmp_path / history.FILE)) as conn, conn:
+        try:
+            conn.execute("CREATE VIRTUAL TABLE words USING fts5(a)")
+        except sqlite3.OperationalError:
+            pytest.skip("this SQLite has no FTS5")
+        conn.execute("INSERT INTO words VALUES ('hello there')")
+        conn.execute("DROP TABLE states")
+        conn.execute("CREATE VIEW states (device, t, state, code) AS SELECT 'dev', 1.0, a, '' FROM words WHERE words MATCH 'hello'")
+    kept = History(tmp_path / history.FILE)
+    kept.start()
+    try:
+        with pytest.raises(history.NotReadable, match="unsafe use of"):
+            kept.read("dev", "states", 0, 1e11)
+        assert kept.read("dev", "events", 0, 1e11)["rows"] == []
+    finally:
+        kept.stop()
+
+
+def test_the_history_and_the_search_of_the_activity_log_work_with_the_word_of_their_files_untrusted(tmp_path: Path, fake: FakeKvm, monkeypatch: pytest.MonkeyPatch) -> None:
+    trusted: dict[str, list[int]] = {"history": [], "activity": []}
+    for name, module in (("history", history), ("activity", activity)):
+
+        def opened(*args: Any, real: Any = module.sqlite_open, seen: list[int] = trusted[name], **how: Any) -> sqlite3.Connection:
+            conn: sqlite3.Connection = real(*args, **how)
+            seen.append(conn.execute("PRAGMA trusted_schema").fetchone()[0])
+            return conn
+
+        monkeypatch.setattr(module, "sqlite_open", opened)
+    with wall(tmp_path) as admin:
+        device = add(admin, fake.url, name="rack3-node07")
+
+        def states() -> list[str]:
+            admin.get("/api/v1/status")  # (a look at it, which the history takes down)
+            return [row["state"] for row in admin.get(f"/api/v1/devices/{device}/history", params={"what": "states"}).json()["rows"]]
+
+        wait_until(lambda: "online" in states(), "the history never had its state", 15)
+        caught_up(admin.core.activity)  # type: ignore[attr-defined]
+        found = admin.get("/api/v1/audit", params={"q": "rack3-node07"}).json()["entries"]
+        assert "device_added" in [entry["event"] for entry in found]
+        assert admin.get("/api/v1/audit", params={"q": "no-such-word-anywhere"}).json()["entries"] == []
+    for name, seen in trusted.items():
+        assert len(seen) >= 2 and set(seen) == {0}, (name, seen)  # (the writer's connection, and each read's)
 
 
 def test_a_read_is_bounded_and_asks_for_known_things_only(kept: History) -> None:

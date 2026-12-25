@@ -418,7 +418,7 @@ def _the_walls_jitter_buffer() -> Any:
     from qkvm.video import install_aiortc_boundary
 
     install_aiortc_boundary()  # (as the wall does before it connects to a JetKVM: the receiver's jitter buffer is the wall's)
-    return rtcrtpreceiver.JitterBuffer(capacity=512, is_video=True)  # (as the receiver of aiortc 1.17.2 makes it)
+    return rtcrtpreceiver.JitterBuffer(capacity=512, is_video=True)  # (as the receiver of aiortc 1.18.0 makes it)
 
 
 def test_a_frame_let_go_of_when_the_next_one_comes_is_stamped_with_when_its_own_packets_came() -> None:

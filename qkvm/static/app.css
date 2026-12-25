@@ -418,6 +418,16 @@ select { height: 32px; padding: 0 8px; cursor: pointer; }
 .provider-sign-in > .error { margin: 0; }
 .provider-sign-in .or { display: flex; align-items: center; gap: 10px; margin: 6px 0 0; font-size: 12px; color: var(--muted); }
 .provider-sign-in .or::before, .provider-sign-in .or::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
+/* A program asks to be signed in through the browser: when, from where and as whom, and the code it shows, typed. */
+.handoff strong { font-weight: 600; overflow-wrap: anywhere; }
+.handoff dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 16px; margin: 0 0 16px; }
+.handoff dt { color: var(--muted); }
+.handoff dd { margin: 0; overflow-wrap: anywhere; }
+.handoff dd .link { margin-left: 10px; }
+.handoff .note { margin-bottom: 16px; }
+.handoff .field > small { min-height: 3em; }  /* (two lines: why a code was not taken stands here as well) */
+.handoff .field > small.error { color: var(--bad); }
+.handoff-code { font-family: "Source Code Pro", "Cascadia Mono", ui-monospace, Consolas, monospace; font-size: 16px; letter-spacing: .12em; text-transform: uppercase; }
 .steps { display: flex; gap: 6px; margin: 0 44px 16px 0; padding: 0; list-style: none; color: var(--muted); }
 .steps li { flex: 1; padding-top: 7px; border-top: 2px solid var(--line-strong); font-size: 12px; transition: border-color var(--med), color var(--med); }
 .steps li[aria-current="step"] { border-top-color: var(--accent-text); color: var(--text); font-weight: 600; }

@@ -41,7 +41,7 @@ _rules: list[Any] = []
 def rules() -> Any:
     """This version's own __main__.py, loaded from beside this file under a name of its own (as the starter loads its
     _folders.py): the starter's rules (not_own, not_whole, a_link, not_own_way, target, roll_back, noted) as this version
-    has them."""
+    has them. (The updater asks not_own_place and not_whole of them, too: update.Updater._alone.)"""
     if not _rules:
         spec = importlib.util.spec_from_file_location("qkvm-libs-rules", Path(__file__).with_name("__main__.py"))
         if spec is None or spec.loader is None:

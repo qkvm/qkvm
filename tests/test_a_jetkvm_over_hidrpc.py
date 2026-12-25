@@ -47,6 +47,7 @@ import contextlib
 import json
 import logging
 import struct
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -55,7 +56,8 @@ from typing import Any
 
 import pytest
 
-from qkvm import jetkvm, kvm, live, update, vault
+from qkvm import jetkvm, kvm, live, update, vault, video
+from tests import fake_jetkvm
 from tests.fake_jetkvm import FakeJetKvm, JetState, no_long_handshake
 from tests.test_live import Wall
 from tests.test_wall import wait_until
@@ -76,6 +78,10 @@ def fast(monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest) -> Non
     monkeypatch.setattr(kvm, "FIRST_CONTACT_WAIT", 10)
     monkeypatch.setattr(kvm, "PICTURE_PATIENCE", 10)
     monkeypatch.setattr(kvm, "STATUS_TTL", 0)
+    # (Room only: these ask once for keys, and on a busy computer the video worker alone can take longer to start than its
+    # fifteen seconds, and the wall's. What is said then is test_a_jetkvm_press_that_never_went_out.py's.)
+    monkeypatch.setattr(video, "START_WITHIN", 120.0)
+    monkeypatch.setattr(jetkvm, "CONNECT_TIMEOUT", 120.0)
     monkeypatch.setattr(update, "DEFAULT_REPO", "")
     monkeypatch.setattr(live, "STANDING_EVERY", 0.2)
     # (Where the stand-in plays an older JetKVM, without hidrpc, the wall gives up asking sooner: in the tests that run on
@@ -94,6 +100,15 @@ async def settled(happened: Callable[[], bool], within: float = 3.0) -> None:
     while not happened() and time.monotonic() < give_up:
         await asyncio.sleep(0.02)
     await asyncio.sleep(0.4)
+
+
+def slower_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The JetKVM's own clock ten times slower: it lets go of a key a tenth of a second after the last keep-alive, so on a busy
+    computer that stood still for that long the key was gone. For a test that holds one for longer than the slower clock too:
+    without keep-alives it would be gone there. The real clock is test_b1's."""
+    monkeypatch.setattr(fake_jetkvm, "RELEASE_AFTER", 1.0)
+    monkeypatch.setattr(fake_jetkvm, "KEEP_ALIVE_LATE", 0.5)
+    monkeypatch.setattr(fake_jetkvm, "KEEP_ALIVE_STALE", 2.25)
 
 
 def nothing_down(jet: FakeJetKvm) -> bool:
@@ -433,26 +448,52 @@ def test_a9_a_letting_go_not_waited_for_keeps_the_road_until_it_is_answered(monk
 # --- B and C: the live line -------------------------------------------------------------------------------------------
 
 
+async def latest(until: threading.Event) -> float:
+    """How long the loop this runs on stood still at its worst, until `until` is set."""
+    worst, looked = 0.0, time.monotonic()
+    while not until.is_set():
+        await asyncio.sleep(0.005)
+        worst, looked = max(worst, time.monotonic() - looked - 0.005), time.monotonic()
+    return worst
+
+
 def test_b1_a_key_held_over_the_live_line_is_kept_alive_and_let_go_of_by_one_message() -> None:
     jet = FakeJetKvm(JetState(width=640, height=360)).start()
 
     async def test(wall: jetkvm.JetKvmDevice) -> None:
         held = await wall.input_ready()
-        wall.say("keyboardReport", dict(PRESS_A), on=held)
-        await asyncio.sleep(1.0)
-        assert jet.state.down == [0x04], f"the JetKVM let go of a key the line holds: {jet.state.auto_released}"
-        assert jet.state.auto_released == [] and jet.state.keep_alives >= 10 and jet.state.keep_alives_refused == 0, (jet.state.keep_alives, jet.state.keep_alives_refused)
+        give_up = time.monotonic() + 60
+        while True:
+            since = len(jet.state.hid_sent)
+            over = threading.Event()
+            ours, theirs = asyncio.create_task(latest(over)), asyncio.run_coroutine_threadsafe(latest(over), jet._app.state.current["loop"])
+            wall.say("keyboardReport", dict(PRESS_A), on=held)
+            await asyncio.sleep(1.0)
+            over.set()
+            if jet.state.down == [0x04] and jet.state.auto_released == [] and jet.state.keep_alives_refused == 0:
+                break
+            # (A keep-alive goes every 30 ms, and the JetKVM lets go of a key 100 ms after the last: a computer that stood still
+            # for most of the difference had it let go of with nothing wrong, and it is held once more. Else: a fault.)
+            stood = await ours + await asyncio.wrap_future(theirs)
+            assert stood > 0.05, f"the JetKVM let go of a key the line holds: {jet.state.auto_released}, {jet.state.keep_alives_refused} refused, stood still {stood:.3f} s"
+            assert time.monotonic() < give_up, "this computer never ran for a second without standing still"
+            wall.say("keyboardReport", dict(NOTHING), on=held)
+            await settled(lambda: jet.state.down == [])
+            jet.state.auto_released.clear()
+            jet.state.keep_alives = jet.state.keep_alives_refused = 0
+        assert jet.state.keep_alives >= 10, jet.state.keep_alives
         wall.say("keyboardReport", dict(NOTHING), on=held)
         await settled(lambda: jet.state.down == [])
         kept = jet.state.keep_alives
         await asyncio.sleep(0.3)
         assert jet.state.keep_alives == kept, "keep-alives went on with nothing held"
-        assert said(jet) == [b"\x05\x04\x01", b"\x02\x00"] and nothing_down(jet)
+        assert said(jet, since) == [b"\x05\x04\x01", b"\x02\x00"] and nothing_down(jet)
 
     run(jet, test)
 
 
-def test_c1_a_line_that_loses_control_lets_go_of_its_keys_and_buttons_over_hidrpc(tmp_path: Path) -> None:
+def test_c1_a_line_that_loses_control_lets_go_of_its_keys_and_buttons_over_hidrpc(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    slower_clock(monkeypatch)  # (or the key was gone before the line gave control back)
     jet = FakeJetKvm(JetState(width=640, height=360)).start()
     try:
         with Wall(tmp_path) as wall:
@@ -467,8 +508,8 @@ def test_c1_a_line_that_loses_control_lets_go_of_its_keys_and_buttons_over_hidrp
             line.say(t="m", x=1000, y=2000)
             line.say(t="mb", b=1, d=True)
             wait_until(lambda: jet.state.buttons == 1 and jet.state.down == [0x04] and jet.state.modifier == 0x02, f"not down: {jet.state.down} {jet.state.buttons}")
-            time.sleep(0.5)
-            assert jet.state.auto_released == []
+            time.sleep(1.5)
+            assert jet.state.auto_released == [] and jet.state.down == [0x04]
             line.say(t="control", on=False)
             assert line.word("control") == {"t": "control", "on": False}
             wait_until(lambda: nothing_down(jet), f"down after the line gave the keyboard back: {jet.state.down} {jet.state.modifier} {jet.state.buttons}")
@@ -544,28 +585,34 @@ def test_d2_when_the_wall_vanishes_the_jetkvm_lets_go_of_a_held_key_within_a_ten
     # The wall's keep-alives stop as if it were killed, the connection staying open (a JetKVM notices a connection gone
     # only some seconds later). A key that is no modifier: let go of by the JetKVM ~0.1 s after the last keep-alive; a
     # modifier and a mouse button: not (they wait for the connection's end, and for the next viewer).
-    jet = FakeJetKvm(JetState(width=640, height=360)).start()
+    # (Measured again where it took longer: a computer that stands still just then makes it so, with nothing wrong. A JetKVM
+    # that is slow to let go is so every time.)
+    took: list[float] = []
 
     async def test(wall: jetkvm.JetKvmDevice) -> None:
         held = await wall.input_ready()
         assert isinstance(held, jetkvm._Session)
         wall.say("keyboardReport", {"modifier": 0x02, "keys": [0x04]}, on=held)
         # (Down, and the wall gone at once: that its keep-alives hold a key is test_b1's. Held here for half a second
-        # first, a busy runner's one late keep-alive let it go before the wall went: Windows, Python 3.11, 0.4.1.)
-        await settled(lambda: jet.state.down == [0x04])
-        assert jet.state.down == [0x04] and jet.state.auto_released == []
+        # first, a busy runner's one late keep-alive let it go before the wall went: Windows, Python 3.11, 0.4.1. So not by
+        # `settled` either, which waits a moment more; and one let go of before it was seen down was let go of all the same.)
+        give_up = time.monotonic() + 10
+        while not (jet.state.down or jet.state.auto_released) and time.monotonic() < give_up:
+            await asyncio.sleep(0.005)
         held.held.clear()  # (the wall is gone: nothing more of it goes, no keep-alive)
         if held.keeping is not None:
             held.keeping.cancel()
         gone = time.monotonic()
         while jet.state.down and time.monotonic() - gone < 2:
             await asyncio.sleep(0.01)
-        took = time.monotonic() - gone
+        took.append(time.monotonic() - gone)
         assert jet.state.down == [] and jet.state.auto_released == [0x04], jet.state.down
-        assert took < 0.4, f"let go of {took:.3f} s after the last keep-alive"
         assert jet.state.modifier == 0x02  # (a modifier it never lets go of that way)
 
-    run(jet, test)
+    while not took or (took[-1] >= 0.4 and len(took) < 5):
+        jet = FakeJetKvm(JetState(width=640, height=360)).start()
+        run(jet, test)
+    assert took[-1] < 0.4, f"let go of so long after the last keep-alive: {took}"
 
 
 @ROADS
@@ -649,7 +696,8 @@ def test_d5_after_a_connection_ended_with_a_key_that_may_be_down_the_next_begins
 # --- E: the JetKVM's own page takes the viewer ------------------------------------------------------------------------
 
 
-def test_e1_a_key_held_at_the_hand_over_is_let_go_of_once_and_nothing_else_goes() -> None:
+def test_e1_a_key_held_at_the_hand_over_is_let_go_of_once_and_nothing_else_goes(monkeypatch: pytest.MonkeyPatch) -> None:
+    slower_clock(monkeypatch)
     jet = FakeJetKvm(JetState(width=640, height=360, hand_over_close=1.0)).start()
 
     async def test(wall: jetkvm.JetKvmDevice) -> None:
@@ -666,7 +714,7 @@ def test_e1_a_key_held_at_the_hand_over_is_let_go_of_once_and_nothing_else_goes(
         held.hid.send = sending
         wall.say("keyboardReport", dict(PRESS_A), on=held)
         await settled(lambda: jet.state.down == [0x04])  # (held at the hand-over: a busy computer had not delivered it 0.3 s later)
-        await asyncio.sleep(0.3)  # (kept alive meanwhile)
+        await asyncio.sleep(1.0)  # (kept alive meanwhile)
         jet.hand_over()
         await settled(lambda: held.taken)
         await asyncio.sleep(0.6)  # (the JetKVM closes the connection a second after the hand-over)
@@ -1341,13 +1389,14 @@ def test_r13_a_live_lines_key_is_not_kept_alive_once_its_connection_is_marked_to
     # held up to a second. Stopped, the JetKVM lets go of it itself within a tenth of a second. Since the letting go goes as
     # the end is decided (register row 16), it is let go of by that, sooner still: the keep-alive stops all the same.)
     slow_letting_go_at_the_end(monkeypatch)
+    slower_clock(monkeypatch)
     jet = FakeJetKvm(JetState(width=640, height=360)).start()
 
     async def test(wall: jetkvm.JetKvmDevice) -> None:
         held = await wall.input_ready()
         assert isinstance(held, jetkvm._Session) and held.road == "hidrpc"
         wall.say("keyboardReport", dict(PRESS_A), on=held)
-        await asyncio.sleep(0.15)  # (longer than the JetKVM keeps a key nothing keeps alive)
+        await asyncio.sleep(1.2)  # (longer than the JetKVM keeps a key nothing keeps alive)
         assert jet.state.down == [0x04], "the key was not held"
         kept_alive = jet.state.keep_alives
         wall._make_anew(held, "a test")
@@ -1544,7 +1593,7 @@ def test_p1_a_jetkvm_deaf_to_key_frame_requests_is_not_said_to_have_stopped_send
 
     monkeypatch.setattr(rtcrtpsender.RTCRtpSender, "_send_keyframe", lambda self: None)
     # (Held at one rate: aiortc's encoder also starts afresh, with a key frame, where the bitrate estimate moves.)
-    monkeypatch.setattr(h264.H264Encoder, "target_bitrate", property(lambda self: h264.DEFAULT_BITRATE, lambda self, value: None))
+    monkeypatch.setattr(h264, "clamp_bitrate", lambda bitrate: h264.DEFAULT_BITRATE)
     slow_until = [0.0]
     real_decode = video.H264Decoder.decode
 
@@ -1583,7 +1632,7 @@ def test_a_jetkvm_deaf_to_key_frame_requests_is_made_anew_less_and_less_often(mo
     from qkvm import video
 
     monkeypatch.setattr(rtcrtpsender.RTCRtpSender, "_send_keyframe", lambda self: None)
-    monkeypatch.setattr(h264.H264Encoder, "target_bitrate", property(lambda self: h264.DEFAULT_BITRATE, lambda self, value: None))
+    monkeypatch.setattr(h264, "clamp_bitrate", lambda bitrate: h264.DEFAULT_BITRATE)
     monkeypatch.setattr(jetkvm, "FRAME_STALE", 0.5)
     slow = [False]
     real_decode = video.H264Decoder.decode

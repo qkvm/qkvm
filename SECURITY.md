@@ -43,8 +43,12 @@ and what happened. A way to reproduce it helps most.
 - Whoever can write to the data folder can stop qKVM; the account qKVM runs as and the
   computer's administrators can also put there what it runs after an update: that folder is
   the program's, as much as its settings'. qKVM runs no update from a folder anybody else may
-  write, and a data folder it finds open to others is never changed: every start says so,
-  with what to do.
+  write, and installs none into one: it looks at every start, and at an install before anything
+  is downloaded and again before what it unpacked is loaded. A folder opened to others while
+  qKVM runs is noticed at the next of these. A data folder it finds open to others is never
+  changed: every start says so, and so does a refused install, with what to do. The folders above
+  it have to be the account's or the system's own as well: whoever may rename the data folder can
+  put another in its place, and qKVM does not judge those.
 - The network between qKVM and a KVM may be hostile; that is why certificates are remembered.
   The network between a browser and qKVM should be trusted, or HTTPS switched on.
 - A VNC server at a plain `vnc://` address is spoken to without encryption: the answer to its
@@ -404,7 +408,10 @@ and a folder of that name under Packages) stays, and so may the runtime bundle i
 the temporary folder if a worker still held its files. They hold no qKVM data and
 are never reused, each worker having a profile of its own. A later run removes such
 a bundle once nothing in it is open (a running qKVM keeps a file in its own bundle
-open, so another wall's bundle is left alone). qKVM does not sweep such
+open, so another wall's bundle is left alone), and only one that its own account made
+and in which nobody else may write: in a temporary folder that accounts share, any
+other folder of that name is left as it is, and no link is followed. The log says how
+many were left. qKVM does not sweep such
 profiles when it starts: another qKVM on the same computer may own them.
 
 Only the explicit input, output and null-error handles are inherited: they are

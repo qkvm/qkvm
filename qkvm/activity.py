@@ -80,7 +80,8 @@ MOST_WORDS, LONGEST_WORD = 20, 100  # words looked for at once, and characters o
 # download of this log, "activity_exported".) What each entry is of is kept in the index: a change to this table makes
 # the index again (KINDS_MARK), so that it can never say the old kinds.
 KINDS: dict[str, frozenset[str]] = {
-    "signin": frozenset({"login", "login_failed", "login_code_asked", "logout", "setup", "password_recovered", "recovery_failed", "display_opened"}),
+    "signin": frozenset({"login", "login_failed", "login_code_asked", "logout", "setup", "password_recovered", "recovery_failed", "display_opened",
+                         "handoff_begun", "handoff_approved", "handoff_denied"}),
     "action": frozenset({
         "action", "action_failed", "console_opened", "console_failed", "live_control", "live_opened", "live_closed", "activity_left_out",
         "media_mounted", "media_mount_failed", "media_booted", "media_boot_failed", "media_restarted", "media_restart_failed",

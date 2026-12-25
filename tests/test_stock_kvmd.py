@@ -12,6 +12,7 @@ driver already took as it comes: its session as a cookie only, 403 for a session
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -252,12 +253,15 @@ def test_a_stock_pikvm_that_rejects_the_password_says_so(tmp_path: Path, stock: 
         assert reply.status_code == 422 and reply.json()["code"] == "auth_failed", reply.text  # 403 at its login
 
 
-def test_a_stock_pikvm_is_found_by_the_search_and_is_no_server_for_its_redfish_root(tmp_path: Path, stock: FakeKvm, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_stock_pikvm_is_found_by_the_search_and_is_no_server_for_its_redfish_root(
+    tmp_path: Path, stock: FakeKvm, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="qkvm")  # (should it come back empty, the log beside the failure says which question failed, and why)
     # Stock kvmd answers a Redfish service root to anybody, at /redfish/v1 (and sends /redfish/v1/ there). It is a KVM.
     monkeypatch.setattr(discover, "targets", searched([Target("127.0.0.1", stock.url, "http://127.0.0.1:9", "pikvm")], ["test network"]))
     with wall(tmp_path) as admin:
-        found = admin.post("/api/v1/discover").json()["found"]
-        assert [(each["kind"], each["url"]) for each in found] == [("kvmd", stock.url)]
+        result = admin.post("/api/v1/discover").json()
+        assert [(each["kind"], each["url"]) for each in result["found"]] == [("kvmd", stock.url)], result
         assert stock.state.logins == 0
 
 

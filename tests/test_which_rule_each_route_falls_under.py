@@ -132,6 +132,14 @@ ROUTES: dict[tuple[str, str], tuple[str, str]] = {
     ("GET", "/api/v1/oidc/offer"): ("nobody", ""),
     ("POST", "/api/v1/oidc/begin"): ("nobody", ""),
     ("GET", "/api/v1/oidc/callback"): ("nobody", "T"),  # makes or updates the account, under one_change
+    # Signing a program in through the browser (0.5.0, handoff.py): the program's two are anybody's (it has no sign-in yet), the
+    # page's two a person's, for themselves. Nothing of it is saved: the request, the yes to it and the session it gives are in
+    # memory, as a sign-in's are. None takes the turn, on purpose: strangers' beginnings and an answer's check of a password would
+    # hold every change of the wall in it, and after that check the answer asks everything again and is done in one piece.
+    ("POST", "/api/v1/handoff/begin"): ("nobody", ""),
+    ("POST", "/api/v1/handoff/poll"): ("nobody", ""),
+    ("POST", "/api/v1/handoff/look"): ("viewer", "O"),  # reads
+    ("POST", "/api/v1/handoff/answer"): ("viewer", "O"),
     # Checking the activity log's chain (0.4.0): an admin's, changing nothing (POST starts a check, GET reads its outcome).
     ("POST", "/api/v1/audit/check"): ("admin", ""),
     ("GET", "/api/v1/audit/check"): ("admin", ""),
@@ -197,7 +205,7 @@ def test_every_route_falls_under_the_rule_it_is_meant_to(app: object) -> None:
     assert lines == LINES
     # Everything of the wall's own is under the one version, and nothing without one.
     api = [path for _, path in found if path.startswith("/api/")]
-    assert len(api) == 101 and all(path.startswith("/api/v1/") for path in api) and all(path.startswith("/api/v1/") for path in lines)
+    assert len(api) == 105 and all(path.startswith("/api/v1/") for path in api) and all(path.startswith("/api/v1/") for path in lines)
     # What was public before a sign-in, and no more than that: the paths of PUBLIC, and what is below PUBLIC_UNDER, which is
     # the page's files and a mounted image, nothing else.
     assert {path for (_, path), (role, _) in ROUTES.items() if role == "nobody" and not path.startswith(server.PUBLIC_UNDER)} == server.PUBLIC

@@ -619,6 +619,14 @@ class NotSeen(AlreadySo):
     button a second time on a computer that may be on its way."""
 
 
+class SeenOnInput(AlreadySo):
+    """A reset was pressed, and the screen of the computer on this input of the KVM's changed as at a restart. Done, with a
+    word on whose screen was judged: a KVM of several inputs does not say which of its computers its power board is wired to."""
+
+    def __init__(self, port: int) -> None:
+        super().__init__(f"pressed; the screen of the computer on input {port + 1} changed, as at a restart (the KVM's power board may be wired to another computer)")
+
+
 def wait_after_rejections(times: int) -> float:
     """How long a password is not offered to a device again that it rejected this many times in a row."""
     return LOGIN_BACKOFFS[min(max(times, 1), len(LOGIN_BACKOFFS)) - 1]
@@ -3551,7 +3559,8 @@ class KvmDevice(Device):
         most, looked at every RESET_LOOK_EVERY. Not seen: NotSeen, which says it was pressed and the restart not seen (a
         machine may keep its picture a while through a restart), never that it was not done. Where `before`'s picture cannot
         be read (no video worker here), nothing is looked for. On a KVM of several inputs a change is the restart only where
-        its switch, read after the screen, says the input of `before` is on screen still: else NotSeen says why it was not."""
+        its switch, read after the screen, says the input of `before` is on screen still: else NotSeen says why it was not;
+        and SeenOnInput says whose screen it was."""
         from .video import VideoSession
 
         deadline = time.monotonic() + SEEN_WITHIN
@@ -3611,6 +3620,8 @@ class KvmDevice(Device):
                         raise NotSeen(seen)
                     if seen:
                         self._refresh_soon()
+                        if before.input is not None:
+                            raise SeenOnInput(before.input)
                         return
                 left = deadline - time.monotonic()
                 if left <= 0:
@@ -4025,7 +4036,7 @@ class KvmDevice(Device):
             await self.act(action, still=still)
         except AlreadySo as so:
             if action == "atx_reset":
-                # (Its restart not seen in its picture, `_restart_seen`: said as pressed, not as restarted.)
+                # (Its restart not seen in its picture, or seen on a KVM of several inputs, `_restart_seen`: as it is said there.)
                 return f"Its reset button was {so}; then pick the KVM's drive in its boot menu where it does not start from it by itself."
             said = f"{said} ({so})"
         return f"{said}: pick the KVM's drive in its boot menu where it does not start from it by itself."

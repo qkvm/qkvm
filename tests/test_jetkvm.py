@@ -32,6 +32,11 @@ def jet() -> Iterator[FakeJetKvm]:
     server.stop()
 
 
+# Room only, for what the wall says after one look at a JetKVM or two: before each it starts a video worker, which alone can take
+# many seconds on a busy computer.
+A_LOOK_OR_TWO = 120.0
+
+
 def picture(client: object, device: str) -> object:
     """Ask for the tile's picture until the video connection has delivered one."""
     reply = None
@@ -338,7 +343,7 @@ def test_a_jetkvm_whose_https_mode_is_switched_off(tmp_path: Path, both_ways: tu
         logins = plain.state.logins
         mark = saved(client, device)["fingerprint"]
         secure.stop()  # its owner turns its HTTPS mode off (with nobody looking at the wall just then)
-        wait_until(lambda: client.get("/api/v1/status").json()[device]["state"] == "error", "it was never said why it does not answer", timeout=20)
+        wait_until(lambda: client.get("/api/v1/status").json()[device]["state"] == "error", "it was never said why it does not answer", timeout=A_LOOK_OR_TWO)
         status = client.get("/api/v1/status").json()[device]
         assert status["error"]["code"] == "plain_only" and "plain HTTP" in status["error"]["message"] and plain.url in status["error"]["message"]
         assert ("password" in status["error"]["message"]) == bool(password)
@@ -364,12 +369,12 @@ def test_the_certificate_remembered_for_a_jetkvm_is_not_let_go_of_by_itself(tmp_
         mark = saved(client, device)["fingerprint"]
         secure.stop()
         # Its port held for the impostor below from the moment it is quiet: bound, nothing listens, and a connection is refused
-        # as at a port nobody has. Let go of for the twenty seconds the wall may take to see it quiet, the port was handed
+        # as at a port nobody has. Let go of for the many seconds the wall may take to see it quiet, the port was handed
         # to a stand-in of another test file on a computer running fourteen at once, and the impostor could not have it
         # (the Linux runner, 2026-11-17: "OSError: [Errno 98] Address already in use"). The system hands no bound port out.
         held = local_socket(secure.port)
         try:
-            wait_until(lambda: client.get("/api/v1/status").json()[device]["state"] == "error", "it was never said that only plain HTTP answers", timeout=20)
+            wait_until(lambda: client.get("/api/v1/status").json()[device]["state"] == "error", "it was never said that only plain HTTP answers", timeout=A_LOOK_OR_TWO)
             impostor = FakeJetKvm(JetState(password=""), sock=held, tls_dir=tmp_path / "another").start()
             deadline = time.monotonic() + 4
             while time.monotonic() < deadline:
@@ -487,7 +492,7 @@ def test_a_password_switched_on_at_the_jetkvm_later_is_asked_for_and_then_used(t
     with wall(tmp_path) as client:
         device = add(client, jet.url, password="")
         jet.state.password = "secret"  # its owner switches its authentication mode to a password
-        wait_until(lambda: client.get(snap(device)).json().get("code") == "no_password", "it was never said that it asks for a password now")
+        wait_until(lambda: client.get(snap(device)).json().get("code") == "no_password", "it was never said that it asks for a password now", timeout=A_LOOK_OR_TWO)
         status = client.get("/api/v1/status").json()[device]
         assert status["state"] == "auth" and status["error"]["code"] == "no_password"
         changed = client.put(f"/api/v1/devices/{device}", json={"url": jet.url, "password": "secret"})

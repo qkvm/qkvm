@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
+import contextlib
 import hashlib
 import importlib.metadata
 import io
@@ -55,7 +56,7 @@ from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 from . import _libraries, _libs
-from ._folders import open_private, own_folder
+from ._folders import GENERAL, folder_judged, judged, not_ours, open_private, own_folder
 from ._version import __version__
 from .kvm import public_context
 from .store import _settle
@@ -350,6 +351,32 @@ def _named(staging: Path, destination: Path) -> None:
     shutil.rmtree(destination, ignore_errors=True)
     staging.rename(destination)
     _settle(destination.parent)
+
+
+def _not_alone(data: Path, place: Path, why: str, staged: Path | None) -> UpdateError:
+    """The refusal of an install where a start would run no update: what is open (`place`, and `why` in the starter's words), and
+    what to do about it, by the lines a start gives."""
+    from . import cli  # (which imports this module; every wall has it loaded)
+
+    if staged is not None and (place == staged or staged in place.parents):
+        to_do = f"delete {staged} if it is still there"  # (made anew by every install)
+    elif why == "is a link":
+        to_do = cli._lines(f"delete the link alone, {cli._removal(place)}")
+    elif sys.platform == "win32":
+        if place == data / "updates":
+            said = judged(place)
+        else:  # (the data folder and the way to it as a start says them: the folder as given, and every line at once)
+            place, said = Path(os.path.abspath(data)), folder_judged(data)
+        why, advice = said if said is not None else (why, "")
+        to_do = cli._lines(advice or GENERAL)
+    elif why == "can be written to by others":
+        to_do = f"chmod go-w {shlex.quote(str(cli._in_full(place)))} makes it yours alone"
+    elif os.path.islink(place):
+        to_do = "name the folder itself with --data-dir, not a link to it"
+    else:
+        to_do = f"as root, {'; '.join(cli._take_over(place))} makes it the account qKVM runs as here; or run qKVM as the account that owns it"
+    rule = "qKVM follows no link there" if why == "is a link" else "qKVM runs no update from a folder others may write"
+    return UpdateError(f"{place} {why}. {rule}, so nothing was installed. What to do: {to_do}. Then install the update again.")
 
 
 class Updater:
@@ -686,11 +713,12 @@ class Updater:
 
         Returns the version installed. The running program is not touched.
 
-        In steps, each of which leaves the pointer and every named folder as they were where it stops: the program's package
-        and the release's list of libraries, downloaded and checked; what it brings, worked out again (this computer may have
-        changed since it was found); the package and the libraries put into updates/<version>.tmp (copied from the running
-        version's folder, or fetched by the list's address and held to its hash, and unpacked); a throwaway process of this
-        Python that loads the new version as a start would; and only then the name, and the pointer.
+        Refused first, before anything is downloaded, where a start would run no update (_place). Then in steps, each of which
+        leaves the pointer and every named folder as they were where it stops: the program's package and the release's list of
+        libraries, downloaded and checked; what it brings, worked out again (this computer may have changed since it was found);
+        the package and the libraries put into updates/<version>.tmp (copied from the running version's folder, or fetched by
+        the list's address and held to its hash, and unpacked); a throwaway process of this Python that loads the new version as
+        a start would; and only then the name, and the pointer. (Who may write what was staged is asked before the last two.)
 
         `still`: whether whoever asked may still have it installed, asked once the download is in and checked, right before
         anything is written (the download takes seconds, and more on a slow line), and again once all of it is written and
@@ -709,6 +737,7 @@ class Updater:
                     "does not install one by itself. Install the new version by hand, or start qKVM with "
                     "--allow-unsigned-updates."
                 )
+            await asyncio.to_thread(self._place)
             async with await self._client() as client:
                 wheel, lock = await self._fetch_verified(client, release)
                 metadata = await asyncio.to_thread(metadata_of, wheel, release.version)
@@ -770,12 +799,37 @@ class Updater:
         if staging is not None:
             await asyncio.to_thread(shutil.rmtree, staging, True)
 
+    def _alone(self, *inside: Path, staged: Path | None = None) -> None:
+        """UpdateError, with what to do about it, where a start would run no update from here: unless the data folder with the
+        way to it, `inside` (updates/) and the `staged` version with all that is in it are this account's alone to write, by the
+        starter's own judgement (__main__.not_own_place, not_whole). Whoever else may write there may put a version of their own
+        in the place of the one that was checked: so it is asked right before anything there is loaded, or named, whatever was
+        asked before. Blocking."""
+        rules, data = _libs.rules(), self.directory.parent
+        refused = rules.not_own_place(data, *inside, *(() if staged is None else (staged,)))
+        if refused is None and staged is not None:
+            refused = rules.not_whole(staged)
+        if refused is not None:
+            place, why = refused
+            raise _not_alone(data, place, why, staged)
+
+    def _place(self) -> None:
+        """Before anything is downloaded, and again before anything is unpacked: _alone, of the data folder and of updates/ where
+        it is there. On POSIX an updates/ of this account's is closed to others first, as it always was (one that came back from
+        a copy, say): in a data folder that is its own, that is all it takes. Blocking."""
+        own_folder(self.directory.parent)  # (a wall's is there)
+        self._alone()
+        if os.path.lexists(self.directory):
+            if os.name == "posix" and not_ours(self.directory) is None:  # (not through a link)
+                with contextlib.suppress(OSError):  # (root's: said below)
+                    self.directory.chmod(0o700)
+            self._alone(self.directory)
+
     def _stage(self, version: str, wheel: bytes, plan: _libraries.Plan | None) -> Path:
         """The program's package unpacked into updates/<version>.tmp, made anew; refused first where the data folder's disk
         has too little room for what the version brings. Blocking: off the event loop."""
+        self._place()
         own_folder(self.directory)
-        if os.name == "posix":
-            self.directory.chmod(0o700)
         staging = self.directory / f"{version}.tmp"
         if plan is not None and plan.brought:
             shutil.rmtree(staging, ignore_errors=True)  # (what a cut-off install left: not counted as room taken)
@@ -854,6 +908,7 @@ class Updater:
         and nothing is named. Blocking: off the event loop."""
         import qkvm
 
+        self._alone(self.directory, staged=staging)
         modules = _libraries.extension_modules(staging / "lib") if plan is not None and (staging / "lib").is_dir() else []
         if plan is not None and not (staging / "qkvm" / "_libs.py").is_file():
             raise Unfit(f"Version {version} brings libraries and has nothing that puts them in place.")
@@ -883,6 +938,7 @@ class Updater:
         next start at it, and keep only it and the version before it."""
         if isinstance(staged, bytes):
             staged = self._stage(version, staged, None)
+        self._alone(self.directory, staged=staged)
         _named(staged, self.directory / version)
         pointer = self.directory / "current.json"
         try:

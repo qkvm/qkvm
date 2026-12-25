@@ -11,6 +11,7 @@ import os
 import queue
 import importlib.util
 from pathlib import Path
+import re
 import struct
 import subprocess
 import sys
@@ -634,8 +635,9 @@ class H264Decoder:
 
 
 # The one aiortc whose receiver this boundary was written and reviewed against: its decoder thread's arguments, its jitter
-# buffer's `add`, the decoder queue it fills (see jetkvm's `_hold`). Another is refused until it has been read the same way.
-AIORTC_REVIEWED = "1.17.2"
+# buffer's `add` and `give_up`, what it takes for a key frame, the decoder queue it fills (see jetkvm's `_hold`). Another is
+# refused until it has been read the same way.
+AIORTC_REVIEWED = "1.18.0"
 
 
 # How many sources (SSRCs) the packets of one connection may come from: a JetKVM sends its picture and its resends of it,
@@ -661,18 +663,25 @@ def install_aiortc_boundary() -> None:
     rate: Any = importlib.import_module("aiortc.rate")
     _looks_up(receiver.RTCRtpReceiver.__init__, "JitterBuffer", "NackGenerator", "RemoteBitrateEstimator", "_RTCRtpReceiver__decoder_queue")
     _looks_up(receiver.RTCRtpReceiver.receive, "decoder_worker")
+    _looks_up(receiver.RTCRtpReceiver._handle_encoded_frames, "is_keyframe", "_RTCRtpReceiver__keyframe_required", "_RTCRtpReceiver__decoder_queue")
+    _looks_up(receiver.RTCRtpReceiver._handle_rtp_packet, "_RTCRtpReceiver__last_packet", "_handle_encoded_frames")
+    _looks_up(receiver.RTCRtpReceiver._retry_feedback, "give_up", "_handle_encoded_frames")
     _looks_up(dtls.RTCDtlsTransport._setup_srtp, "Session")
+    _looks_up(dtls.RTCDtlsTransport.start, "_create_ssl_context")
+    _looks_up(dtls.RTCCertificate._create_ssl_context, "set_verify")
     _looks_up(rate.RemoteBitrateEstimator.__init__, "RateCounter")
 
     # Never preserve an alternate video fallback, including a future codec added by
     # aiortc. qKVM only negotiates H.264; no audio receiver is configured here.
     receiver.get_decoder = isolated_decoder
     receiver.decoder_worker = decoder_worker
+    receiver.is_keyframe = _begins_a_picture
     receiver.JitterBuffer = _stamping(importlib.import_module("aiortc.jitterbuffer").JitterBuffer)
     receiver.NackGenerator = _bounded_nack(receiver.NackGenerator, receiver)
     rate.RateCounter = _bounded_rate(rate.RateCounter)
     pylibsrtp: Any = importlib.import_module("pylibsrtp")
     dtls.Session = _from_few_sources(pylibsrtp.Session, pylibsrtp.Error)
+    dtls.RTCCertificate._create_ssl_context = _taking_its_own_alone(dtls.RTCCertificate._create_ssl_context)
     sctp: Any = importlib.import_module("aiortc.rtcsctptransport")
     if not isinstance(sctp.asyncio, _SctpAsyncio):
         sctp.asyncio = _SctpAsyncio()
@@ -690,8 +699,8 @@ _NACKING: Any = None
 
 def _bounded_nack(base: Any, receiver: Any) -> Any:
     """aiortc's tracker of the packets missing from a stream (`base`: `receiver`'s `NackGenerator`), but for a jump of the sequence
-    number past what it keeps track of (the last RTP_HISTORY_SIZE, 128): it went through every number jumped over, up to
-    32,766 a packet, then through each again to forget all but those last 128. About 10 ms of the event loop a packet,
+    number past what it keeps track of (the last RTP_HISTORY_SIZE, 512): it went through every number jumped over, up to
+    32,766 a packet, then through each again to forget all but those last 512. About 10 ms of the event loop a packet,
     which a JetKVM could send a hundred times a second (the review of 0.4.1's aiortc move, H1). What lies before them is
     now passed over at once: what it keeps track of after each packet, and what it asks to be sent again, are as before."""
     global _NACKING
@@ -744,6 +753,33 @@ def _bounded_rate(base: Any) -> Any:
 
         _RATING = BoundedRateCounter
     return _RATING
+
+
+_ITS_OWN_ALONE: Any = None
+
+
+def _taking_its_own_alone(made: Any) -> Any:
+    """aiortc's making of the TLS context of a connection (`made`: RTCCertificate's `_create_ssl_context`), but of the certificates
+    the other side shows, its own alone is taken: one shown with its issuers is refused. The library takes any, as the
+    fingerprint decides who it is; but that is looked at after the handshake, and OpenSSL looked at each issuer shown before
+    it, on the event loop (CVE-2026-120664: a JetKVM could hold the wall with them, at each connection). A JetKVM shows
+    one certificate, signed by itself, and so does every WebRTC there is reason to expect.
+    (By the level at which OpenSSL says what is wrong, 0 for the certificate itself: with an issuer in the chain it always says
+    something at a level above, for the wall trusts none here, and says it before it looks at what the certificates hold.
+    Not by a depth limit, set_verify_depth(0), which looks like the same and is not: one issuer is let in at a depth of 0.)"""
+    global _ITS_OWN_ALONE
+    if _ITS_OWN_ALONE is None:
+
+        def its_own_alone(connection: Any, certificate: Any, error: int, level: int, fine: int) -> bool:
+            return level == 0
+
+        def create_ssl_context(self: Any, srtp_profiles: Any) -> Any:
+            context = made(self, srtp_profiles)
+            context.set_verify(context.get_verify_mode(), its_own_alone)
+            return context
+
+        _ITS_OWN_ALONE = create_ssl_context
+    return _ITS_OWN_ALONE
 
 
 _FEW_SOURCES: Any = None
@@ -843,7 +879,8 @@ def _stamping(base: Any) -> Any:
     screen came back, and was taken for that screen until the next one was let go of (found for 0.4.0: 2.03 s after the
     screen came back, with the stand-in). Only a packet the buffer keeps counts (one that came too late for its picture is
     let go of, as is one whose picture was given up on), and the first one: a stamp errs early, which can make a picture
-    count as from before, never one from before count as new."""
+    count as from before, never one from before count as new. (Since aiortc 1.18 pictures are let go of by a timer of the
+    receiver's too, which gives up on a packet that never came while nothing else comes: `give_up`, not `add`.)"""
     global _STAMPING
     if _STAMPING is None:
 
@@ -856,21 +893,30 @@ def _stamping(base: Any) -> Any:
                 first = packet.timestamp not in self.came
                 if first:
                     self.came[packet.timestamp] = time.monotonic()
-                asked, frames = super().add(packet, retransmitted=retransmitted)
+                asked, frames = super().add(packet, retransmitted=retransmitted)  # (`give_up` may be called from within it)
                 # (Kept: it is in the buffer, or its picture was made whole and went with those let go of. Not kept: it came
                 # too late, or its picture was given up on.)
                 kept = self._packets[packet.sequence_number % self._capacity] is packet or any(
                     frame.timestamp == packet.timestamp for frame in frames
                 )
+                self._stamp(frames)
                 if first and not kept:
                     del self.came[packet.timestamp]
-                now = time.monotonic()
-                for frame in frames:
-                    frame.came_at = self.came.get(frame.timestamp, now)
                 if frames or len(self.came) > self._capacity:
                     held = {waiting.timestamp for waiting in self._packets if waiting is not None}
                     self.came = {timestamp: at for timestamp, at in self.came.items() if timestamp in held}
                 return asked, frames
+
+            def give_up(self, timestamp: int) -> Any:
+                asked, frames = super().give_up(timestamp)
+                self._stamp(frames)
+                return asked, frames
+
+            def _stamp(self, frames: list[Any]) -> None:
+                now = time.monotonic()
+                for frame in frames:
+                    if not hasattr(frame, "came_at"):
+                        frame.came_at = self.came.get(frame.timestamp, now)
 
         _STAMPING = StampingJitterBuffer
     return _STAMPING
@@ -885,19 +931,35 @@ def isolated_decoder(codec: Any) -> H264Decoder:
 KEY_FRAME_ASK_EVERY = 1.0  # seconds between asks for a key frame while one is awaited (an ask goes over UDP: it can be lost)
 
 
+# The first NAL unit that tells a key frame from a picture that needs others: a slice (1 to 5), or a sequence parameter set (7).
+_TELLS = re.compile(b"\x00\x00\x01([" + b"".join(b"\\x%02x" % byte for byte in range(256) if byte & 0x1F in (1, 2, 3, 4, 5, 7)) + b"])")
+
+
 def key_frame(data: bytes) -> bool:
     """Whether a unit of H.264, as the WebRTC library puts it together (Annex B: each NAL unit after a start code), is a
     picture that needs none before it: an IDR slice, or the sequence parameter set a key frame begins with. Its NAL units
-    are read up to the first slice only (a picture's slices are all of one kind), never through the picture itself."""
-    at = data.find(b"\x00\x00\x01")
-    while at != -1 and at + 3 < len(data):
-        nal = data[at + 3] & 0x1F
-        if nal in (5, 7):
-            return True
-        if 1 <= nal <= 4:
-            return False  # (a slice of a picture that needs those before it)
-        at = data.find(b"\x00\x00\x01", at + 3)
-    return False
+    are read up to the first slice only (a picture's slices are all of one kind), never through the picture itself.
+    (Looked for as one pattern: a unit made of nothing but start codes held the event loop for each of them.)"""
+    told = _TELLS.search(data)
+    return told is not None and told[1][0] & 0x1F in (5, 7)
+
+
+def _begins_a_picture(codec: Any, data: bytes) -> bool:
+    """aiortc's `is_keyframe`, by `key_frame`. Since 1.18 the receiver lets go of every unit up to a key frame, as a stream
+    begins and after a packet lost for good. Its own takes an IDR slice alone for one: parameter sets sent as a unit of
+    their own were let go of, and no picture after them could be decoded; and it looks through each unit NAL unit by NAL unit.
+    A unit of any other codec goes on to `decoder_worker`, which ends the stream for it."""
+    return str(codec.mimeType).lower() != "video/h264" or key_frame(data)
+
+
+STILL_COMES = 2.0  # seconds since a stream's newest packet, up to which it is said to come (a JetKVM sends all the time)
+
+
+def held_back(receiver: Any) -> bool:
+    """Whether aiortc's receiver lets go of a stream that comes, up to its next key frame (after a packet that was lost for
+    good), as BoundedDecoderQueue does where decoding fell behind. Its video has not stopped, though no picture comes of it."""
+    newest = receiver._RTCRtpReceiver__last_packet
+    return bool(receiver._RTCRtpReceiver__keyframe_required) and newest is not None and time.monotonic() - newest[0] < STILL_COMES
 
 
 class BoundedDecoderQueue(queue.Queue[Any]):
@@ -967,9 +1029,9 @@ class BoundedDecoderQueue(queue.Queue[Any]):
 def decoder_worker(loop: asyncio.AbstractEventLoop, input_q: Any, output_q: Any, decode_error: Any = None) -> None:
     """The receiver's decoder thread, in aiortc's place: each unit to the isolated decoder, each picture to the track.
 
-    (`decode_error` is the receiver's flag for a unit that failed to decode, on which it asks the sender for a key frame. It
-    is left alone: the isolated decoder says of such a unit only that no picture came of it, as it says of a unit that
-    makes none yet, and BoundedDecoderQueue asks for key frames where decoding falls behind.)"""
+    (`decode_error` is the receiver's flag for a unit that failed to decode, on which it asks the sender for a key frame and
+    lets go of everything up to one. It is left alone: the isolated decoder says of such a unit only that no picture came of
+    it, as it says of a unit that makes none yet, and BoundedDecoderQueue asks for key frames where decoding falls behind.)"""
     decoder = None
 
     def deliver(frame: VideoFrame | None) -> None:
@@ -1101,14 +1163,19 @@ def sweep_runtimes(folder: Path) -> list[Path]:
     runs, whose making a clock set forward since put before the start, was emptied but for the files open in it: the review
     of the hold round, L1.) One left partly removed is said in the log, and removed by the next run that can. Nothing else:
     not a file, a link or a junction of that name, not one this run holds, and never one a running qKVM holds (a second
-    wall's). Elsewhere nothing is made there, and nothing is removed."""
+    wall's); and nothing that is not surely a runtime this account made (_video_windows.surely_own), looked at before
+    anything in it is touched and again as it is removed: how many were left for that is said in the log. Elsewhere nothing
+    is made there, and nothing is removed."""
     if sys.platform != "win32":
         return []
     import shutil
     import stat
 
+    from ._video_windows import surely_own
+
     booted = _booted_at()
     removed: list[Path] = []
+    not_ours = 0
     try:
         entries = [entry for entry in os.scandir(folder) if entry.name.startswith(RUNTIME_PREFIX)]
     except OSError:
@@ -1122,6 +1189,11 @@ def sweep_runtimes(folder: Path) -> list[Path]:
         except OSError:
             continue
         if mine or not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+            continue
+        with surely_own(path) as own:
+            pass
+        if not own:
+            not_ours += 1
             continue
         marked = False
         if not entry.name.endswith(RUNTIME_REMOVING):  # (one an earlier sweep found nobody's, and removed only in part)
@@ -1144,13 +1216,22 @@ def sweep_runtimes(folder: Path) -> list[Path]:
                 continue
         else:
             going = path
-        shutil.rmtree(going, ignore_errors=True)
+        with surely_own(going) as own:
+            if own:
+                shutil.rmtree(going, ignore_errors=True)
+        if not own:
+            not_ours += 1
+            continue
+        with contextlib.suppress(OSError):
+            os.rmdir(going)  # (the emptied folder itself, which nobody could remove as long as it was held)
         if os.path.lexists(going):
             log.warning("A video runtime folder that an earlier run of qKVM left in the temporary folder was removed only in part: %s", going)
         else:
             removed.append(path)
     if removed:
         log.info("Removed %d video runtime folder(s) that earlier runs of qKVM left in the temporary folder", len(removed))
+    if not_ours:
+        log.info("Left %d folder(s) named like a video runtime of qKVM's in the temporary folder: not surely made by the account qKVM runs as", not_ours)
     return removed
 
 
@@ -1201,7 +1282,8 @@ def shutdown() -> None:
             # (Its held file first: a file held open cannot be removed, by this process either.)
             _let_go_of_runtime(getattr(windows, "_bundle", None))
             try:
-                windows.cleanup_runtime()
+                if windows.cleanup_runtime() is False:
+                    log.info("Left this run's video runtime folder in the temporary folder: it is no longer as qKVM made it")
             except OSError:
                 pass  # a file still in use by a worker that is ending: the bundle stays (see above)
 

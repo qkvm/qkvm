@@ -33,11 +33,11 @@ from fastapi import FastAPI, Query, Request, WebSocket
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
 
-from . import about, activity, alerts, amt, backup, chain, destinations, discover, egress, exchange, history, live, metrics, oidc, open_in, proxmox, qr, screens, tailcert, tailnet, totp, unlock, video, vncdevice, webpush
+from . import about, activity, alerts, amt, backup, chain, destinations, discover, egress, exchange, handoff, history, live, metrics, oidc, open_in, proxmox, qr, screens, tailcert, tailnet, totp, unlock, video, vncdevice, webpush
 from ._version import __version__
 from .core import RUN_STILL_WAITING, Core, DeviceManager, auth_mark, driver_for, identity, unknown_kind
 from .kvm import FINGERBOT_PRESSES, INPUT_ASKED, KEYBOARD_ACTIONS, KEYS, MAX_PROBE, MAX_TEXT, MOST_UPLOAD, ONE_INPUT, POWER_KEY_REFUSED, PRESS_ANSWERED, PRESS_SENT, REJECTED, RETIRED, AlreadySo, Carried, Device, DeviceSpec, KvmError, MediaOffer, UploadCut, bounded, can_do, fetch_certificate, fingerprint, https_instead, input_refused, listens, names_the_power_key, on_https, one_input_refused, other_way, plain, publicly_trusted, read_json, saved_fingerprint, saved_mark
@@ -94,6 +94,9 @@ PUBLIC = {"/", "/healthz", "/metrics", "/api/v1/session", "/api/v1/setup", "/api
 # POST, so the page's own header is asked of it like every change), and the way back from the provider (a GET the provider's
 # redirect makes, which carries the browser's cookie of the sign-in and nothing the wall trusts by itself).
 PUBLIC |= {"/api/v1/oidc/offer", "/api/v1/oidc/begin", oidc.CALLBACK}
+# ...and signing a program in through the browser (handoff.py): its beginning, and its asking whether somebody said yes. (Who
+# says it is somebody signed in: _VIEWER.)
+PUBLIC |= {"/api/v1/handoff/begin", "/api/v1/handoff/poll"}
 OIDC_REFUSALS_SAID = 60.0  # seconds between lines in the activity log of ways back from a provider that no sign-in on this wall began
 # ...and what is below these: the page's files, and an image mounted on a server, which its controller reads by an address
 # made for that mount alone, from its own address alone (served.py; "/media/{token}/{name}").
@@ -152,11 +155,13 @@ _DEVICE = r"/api/v1/devices/[^/]+"
 _VIEWER = re.compile(
     rf"GET (/api/v1/wall|/api/v1/status|/api/v1/about|{_DEVICE}/snapshot|{_DEVICE}/history|/api/v1/push)"
     rf"|POST (/api/v1/logout|/api/v1/password|/api/v1/totp/(begin|enable|disable|codes)|{_DEVICE}/live|/api/v1/push(/key|/[^/]+/test)?)"
+    r"|POST /api/v1/handoff/(look|answer)"
     r"|DELETE /api/v1/push/[^/]+"
 )
 # What an account does for itself. A token is nobody's account: it has no password to change or to be asked for, and no
-# browser of its own to be told the alerts in (Web Push: a phone is a person's).
-_OWN_ACCOUNT = re.compile(r"POST /api/v1/(password|totp/(begin|enable|disable|codes))|(GET|POST|DELETE) /api/v1/push(/[^/]+(/test)?)?")
+# browser of its own to be told the alerts in (Web Push: a phone is a person's); nor does it sign a program in (handoff.py),
+# which would then be signed in by a link or a key an admin takes back and outlast it.
+_OWN_ACCOUNT = re.compile(r"POST /api/v1/(password|totp/(begin|enable|disable|codes)|handoff/(look|answer))|(GET|POST|DELETE) /api/v1/push(/[^/]+(/test)?)?")
 # All that an account can do while it has to set up two-factor sign-in and has not: set it up, or leave.
 _ENROLLING = re.compile(r"POST /api/v1/(logout|totp/(begin|enable))")
 _OPERATOR = re.compile(rf"GET (/api/v1/actions|{_DEVICE}/wol)|POST {_DEVICE}/(actions|console)|PUT {_DEVICE}/view")
@@ -268,6 +273,37 @@ class LoginIn(BaseModel):
     remember: bool = False
 
 
+class HandoffBeginIn(BaseModel):
+    challenge: str = Field(pattern=handoff.CHALLENGE)  # PKCE, S256: of a verifier the program keeps to itself
+    wall: str = Field(max_length=handoff.LONGEST_WALL)  # the address the program is connected to, as a browser writes it
+
+    @field_validator("wall")
+    @classmethod
+    def _an_address(cls, given: str) -> str:
+        if not handoff.is_an_address(given):
+            raise ValueError("not an address as a browser writes a page's: http or https, a host in small letters, and a port that is not the scheme's own")
+        return given
+
+
+class HandoffPollIn(BaseModel):
+    id: str = Field(max_length=100)
+    verifier: str = Field(pattern=handoff.VERIFIER)
+
+
+class HandoffLookIn(BaseModel):
+    id: str = Field(max_length=100)
+
+
+class HandoffAnswerIn(BaseModel):
+    id: str = Field(max_length=100)
+    yes: bool
+    code: str = Field("", max_length=24)  # as typed; nothing of it is asked for a no
+    account: str = Field("", max_length=64)  # whose sign-in the page said it would be: asked again, as another tab may have changed it
+    mine: bool = False  # said by the person: the program is theirs, and they began this
+    other_address: bool = False  # ...and: they know the address the program is connected to, which is not this page's
+    password: str = Field("", max_length=256)  # the account's own, where it was typed too long ago (handoff.TYPED_WITHIN)
+
+
 def _group_names(names: list[str]) -> list[str]:
     """The groups an account or a token is limited to, each a line as a group's name is one (a device's
     is: DeviceIn). Unasked, half a character in one was saved, and the list of accounts was an error from
@@ -281,8 +317,18 @@ def _group_names(names: list[str]) -> list[str]:
     return kept
 
 
+def _groups_alone(said: Any) -> Any:
+    """Groups are named and single KVMs are not mentioned: these groups alone are meant. Left out, `devices` says every KVM,
+    which made the groups count for nothing: a token asked for with the groups only was one for every KVM (since 0.2.0).
+    Said as null, every KVM is meant, as the page's own box sends it."""
+    if "devices" not in said.model_fields_set and any(name.strip() for name in said.groups):
+        said.devices = []
+    return said
+
+
 class UserIn(BaseModel):
     _groups = field_validator("groups")(_group_names)
+    _alone = model_validator(mode="after")(_groups_alone)
     name: str = Field(pattern=USER_NAME)
     role: Literal["admin", "operator", "viewer"]
     password: str = Field("", max_length=256)  # empty on an edit means "keep the current one"
@@ -310,6 +356,7 @@ class DestinationIn(BaseModel):
     """A place the alerts go (destinations.py), as the page's box for its kind sends it. A secret left empty keeps the one
     saved (an address with a token in it, a key, a token, a password)."""
 
+    _alone = model_validator(mode="after")(_groups_alone)
     kind: str = Field(max_length=20)
     name: str = Field("", max_length=80)
     enabled: bool = True
@@ -367,6 +414,7 @@ class RemoveIn(BaseModel):
 
 class TokenIn(BaseModel):
     _groups = field_validator("groups")(_group_names)
+    _alone = model_validator(mode="after")(_groups_alone)
     name: str = Field(min_length=1, max_length=60)
     kind: Literal["api", "display"] = "api"
     role: Literal["viewer", "operator"] = "viewer"  # never an admin: what manages qKVM itself takes a person
@@ -1202,15 +1250,23 @@ def create_app(core: Core) -> FastAPI:
     store, audit = core.store, Attributed(core.audit)
     saving = asyncio.Lock()  # settings reach the disk one write at a time, in the order they were made
 
-    async def save(leaving: frozenset[str] = frozenset()) -> None:
+    async def save(leaving: frozenset[str] = frozenset(), coming: tuple[Callable[[], None], Callable[[], None]] | None = None) -> None:
         """Write the settings to disk without making every tile wait for the disk. `leaving`: devices written down as
-        gone already, which are taken off the wall once that is done (see remove_devices)."""
+        gone already, which are taken off the wall once that is done (see remove_devices). `coming`: a change written down
+        before it is in force (see change_destination): what makes it, and what takes it back. It is made for the copy
+        that is written alone, and taken back before anything else runs."""
         async with saving:
             # Taken on the event loop, where nothing can change it halfway, and when its turn has come: taken
             # before the wait, it would still hold a change whose own write failed meanwhile and which was
             # taken back for that, and would then save it after all.
             try:
-                data = store.snapshot()
+                if coming is not None:
+                    coming[0]()
+                try:
+                    data = store.snapshot()
+                finally:
+                    if coming is not None:
+                        coming[1]()
                 if leaving:
                     data["devices"] = [device for device in data["devices"] if device["id"] not in leaving]
                 await asyncio.to_thread(store.write, data)
@@ -1232,8 +1288,9 @@ def create_app(core: Core) -> FastAPI:
         log.error("%s could not be saved: %s", what, ex)
         return fail(507, "not_saved", f"{what} could not be saved ({ex.strerror or ex}), so nothing was changed.")
 
-    async def saved(what: str, undo: Callable[[], None]) -> JSONResponse | None:
+    async def saved(what: str, undo: Callable[[], None], coming: Callable[[], None] | None = None) -> JSONResponse | None:
         """Save a change. Where that fails, take it back; the refusal is then the answer, and None means saved.
+        `coming`: what makes the change, where it is not made yet and is to be in force only once it is saved (save).
 
         If the disk refuses (it is full, or something holds the file), a change left in memory would hold
         until the next restart and be gone then; or, worse, be made permanent by whatever is saved next,
@@ -1241,7 +1298,7 @@ def create_app(core: Core) -> FastAPI:
         where taking it back has to wait for something (a device's connection), in the same manner by hand.
         """
         try:
-            await save()
+            await save(coming=None if coming is None else (coming, undo))
         except OSError as ex:
             undo()
             return not_saved(what, ex)
@@ -1521,7 +1578,10 @@ def create_app(core: Core) -> FastAPI:
         """A destination edited to send elsewhere (another address, chat, routing key or recipients), saved so: its new receiver
         knows nothing of what the one before was told. What it knew of the machines, where a screen watch's start went, its
         reminders, what quiet hours held for it, a backup's failure it was told and what is on its way are forgotten there;
-        what waited for it was dropped (sent_elsewhere). Saved where who is owed a backup's end changed."""
+        what waited for it is dropped (sent_elsewhere). Saved where who is owed a backup's end changed.
+        Called with the new receiver put in force, and nothing waited for in between. (It was in force before it was saved, and
+        all this forgotten after: a reminder that fell due while the disk wrote went to the new receiver.)"""
+        sent_elsewhere[destination_id] = courier.handed
         for kept in (on_way, reminded, quiet_held, quiet_ends, backup_owed, backup_going):
             kept.pop(destination_id, None)
         # Each machine's trouble as not told there (""): nothing known is no book at all, which tells every end, as 0.3.2 did.
@@ -3422,6 +3482,7 @@ def create_app(core: Core) -> FastAPI:
             "recovery": store.recovery is not None,  # a forgotten password can be replaced with the recovery key
             "recovery_created": store.recovery_created if user is not None and user.role == "admin" else None,
             "setup_code_required": core.setup_code is not None and not core.initialized and not is_local(request),
+            "handoff": core.initialized and core.vault.unlocked,  # a program can be signed in through the browser just now (handoff.py)
             "min_password": MIN_PASSWORD,
             # Whether qKVM carries on by itself after a restart (it was started with an unlock file that fits).
             "unlocks_at_start": user is not None and core.unlock_secret is not None and store.unlock is not None,
@@ -4347,6 +4408,190 @@ def create_app(core: Core) -> FastAPI:
         token = new_session(request, False, user, lasts=oidc.SIGNED_IN_FOR, granted=oidc.granted_by(settings))
         audit.write("login", ip, user=user.name, provider=True)
         return without_the_sign_ins_cookie(with_cookie(RedirectResponse("/", status_code=303), request, token, False), request)
+
+    # --- signing a program in through the browser (handoff.py, 0.5.0) -------------------------------------------------------
+    # The program's two requests are anybody's, and hand out nothing but to the one verifier. The page's two are a person's who
+    # is signed in: `look` names a request, `answer` says yes to it with the code typed, or no. Every one of the four is done
+    # in one piece on the event loop once its body is read: nothing is awaited between what is asked and what is done by it.
+
+    handoffs = core.handoffs
+    HANDOFF_UNKNOWN = "This sign-in is not known here: it took too long, was finished already, or qKVM was restarted. Begin it again."
+
+    def handoff_locked() -> JSONResponse:
+        return fail(503, "locked", "qKVM was restarted and nobody has signed in with a password since, so it cannot sign a program in through the browser yet")
+
+    @app.post("/api/v1/handoff/begin")
+    async def handoff_begin(body: HandoffBeginIn, request: Request) -> Response:
+        """A program asks to be signed in through the browser: the id its page is opened with. (The code it shows is worked out on
+        both sides, and never sent: handoff.code_of.)"""
+        if not core.initialized:
+            return fail(409, "not_initialized", "qKVM has not been set up yet")
+        ip = client_ip(request)
+        if blocked := throttled(ip):
+            return blocked
+        if not core.vault.unlocked:
+            return handoff_locked()
+        counted = core.limiter.counted_as(ip)
+        made = handoffs.begin(body.challenge, body.wall, ip, counted)
+        if made is None:
+            # (Said to whoever looks after the wall as well: while it is so, nobody is signed in this way.)
+            if (beside := handoffs.turned_away.take("")) is not None:
+                audit.write("handoff_begun", ip, full=True, **beside)
+            return fail(429, "busy", "Too many sign-ins through the browser are under way just now. Try again in a few minutes.", **{"Retry-After": "60"})
+        if (beside := handoffs.begun.take(counted)) is not None:
+            audit.write("handoff_begun", ip, **beside)
+        # Where people sign in through the provider at another address of this wall than this one: the page is opened there, as
+        # the provider sends a browser back to that one alone. An address an admin saved, never one of the asker's.
+        settings, at = store.oidc, None
+        if oidc.offered(settings):
+            back = urlsplit(settings.redirect_uri)
+            if not oidc.same_host(back.netloc, request.headers.get("host", "")):
+                at = f"{back.scheme}://{back.netloc}"
+        return JSONResponse({"id": made.id, "expires_in": made.left(), "interval": handoff.POLL_EVERY, "at": at})
+
+    @app.post("/api/v1/handoff/poll")
+    async def handoff_poll(body: HandoffPollIn, request: Request) -> Response:
+        """The program asks whether somebody said yes, with the verifier only it has: waiting still, or one sign-in, once."""
+        ip = client_ip(request)
+        one, anothers = handoffs.polled_by(body.id, body.verifier)
+        if one is None:
+            if anothers is not None and not anothers.stolen_said:
+                # Somebody has the id and not the verifier: a link that got about (the id is in a browser's address), or somebody who
+                # began it themselves to have this written. Told what everybody is told, and written down, once for a request and
+                # seldom. Not counted as a wrong password: 256 random bits are not guessed, and the people at that address
+                # would be locked out by it.
+                anothers.stolen_said = True
+                if (beside := handoffs.not_its_own.take(core.limiter.counted_as(ip))) is not None:
+                    audit.write("login_failed", ip, handoff=True, why="verifier", asked_from=anothers.address, **beside)
+            return fail(404, "not_found", HANDOFF_UNKNOWN)
+        if one.over is not None:
+            return fail(403, *one.over)
+        if not core.vault.unlocked:
+            handoffs.let_go(one)
+            return handoff_locked()
+        if handoffs.too_soon(one):
+            return fail(429, "rate_limited", f"Ask again in {handoff.POLL_EVERY} s.", **{"Retry-After": str(handoff.POLL_EVERY)})
+        if one.yes is None:
+            return JSONResponse({"state": "waiting", "left": one.left()})
+        # What is handed over is decided now, and not when the code was typed: the sign-in that said yes holds still, by all a
+        # request of its own is asked, and nothing has ended the account's sign-ins since.
+        yes = one.yes
+        given_by, user = core.sessions.standing(yes.session), store.user(yes.user)
+        good = given_by is not None and user is not None and given_by.user == user.id and not user.suspended and not given_by.sso
+        if given_by is None or user is None or not good or (user.subject and not provider_holds(given_by, user)) \
+                or auth_mark(user) != yes.mark or core.sessions.ended_since(user.id, yes.ends):
+            one.over = ("stopped", "The sign-in in the browser that let this program in has ended meanwhile, so nobody was signed in. Begin again.")
+            audit.write("login_failed", ip, user=user.name if user is not None else "", handoff=True, why="stopped", approved_from=yes.address)
+            return fail(403, *one.over)
+        # Never longer than the sign-in it comes from could last, whose role was read from the groups when it was made (or whose
+        # password was typed then): eight hours each, one handing on to the next, was a sign-in without an end.
+        lasts = core.sessions.left(given_by)
+        handoffs.let_go(one)
+        token = new_session(request, False, user, lasts=max(1.0, lasts), granted=given_by.granted)
+        audit.write("login", ip, user=user.name, handoff=True, approved_from=yes.address, **({"provider": True} if user.subject else {}))
+        return with_cookie(JSONResponse({"state": "signed_in", "user": me(user), "lasts": max(1, math.floor(lasts))}), request, token, False)
+
+    def handing_on(request: Request, key: str) -> tuple[JSONResponse | None, handoff.Handoff | None]:
+        """What the page's two requests ask alike: (why not, the request that waits for a person). (That whoever asks may still do so,
+        the guard has asked when the request was there in full, and `own_password` after its check.)"""
+        if by_sso(request):
+            # It holds only while the proxy's word comes with each request (see current_user), and the program's own requests
+            # would carry none: handed on, it would go on without the proxy's word.
+            return fail(409, "not_offered", "You are signed in here by the proxy in front of qKVM, which has to vouch for you on every request: that cannot be handed on to a program."), None
+        if not core.vault.unlocked:
+            return handoff_locked(), None
+        one = handoffs.waiting(key)
+        return (None, one) if one is not None else (fail(404, "not_found", HANDOFF_UNKNOWN), None)
+
+    def at_another_address(request: Request, one: handoff.Handoff) -> bool:
+        """Whether the program is connected to another address than the page is at, by what the browser itself says of the page: what
+        stands between the two would be named so. (Letter by letter; a browser that names none is not known to be at it.)"""
+        return request.headers.get("origin") != one.wall
+
+    def password_again(request: Request, user: UserRecord) -> bool:
+        """Whether this person types their password once more to say yes. Not an account of the provider's, which has none here: its
+        eight hours from signing in there are all that a program gets."""
+        held = core.sessions.held(request.cookies.get(COOKIE))
+        return not user.subject and (held is None or not core.sessions.typed_within(held[1], handoff.TYPED_WITHIN))
+
+    @app.post("/api/v1/handoff/look")
+    async def handoff_look(body: HandoffLookIn, request: Request) -> Response:
+        """For the page: when and from where this request was begun, by a program connected to which address, and as whom a yes would sign it in."""
+        refused, one = handing_on(request, body.id)
+        if one is None:
+            return refused or fail(404, "not_found", HANDOFF_UNKNOWN)
+        user: UserRecord = request.state.user
+        # (The program's address and the browser's, side by side, and no word of whether they are one computer: behind one
+        # gateway or proxy everybody has one address, and what a header says of that is whoever's who sent it.)
+        return JSONResponse({
+            "asked": one.asked, "address": one.address, "browser": client_ip(request), "left": one.left(),
+            "wall": one.wall, "other_address": at_another_address(request, one), "password": password_again(request, user),
+            "account": {"id": user.id, "name": user.name, "role": user.role},
+        })  # fmt: skip
+
+    def answering(request: Request, body: HandoffAnswerIn) -> tuple[JSONResponse | None, handoff.Handoff | None]:
+        """What an answer is held to, but for the password: (why not, the request it is for)."""
+        ip = client_ip(request)
+        refused, one = handing_on(request, body.id)
+        if one is None:
+            return refused, None
+        user: UserRecord = request.state.user
+        if wait := handoffs.answers_again_in(user.id):
+            return fail(429, "busy", f"Your account has answered {handoff.MOST_ANSWERED} programs in the last minutes. Try again in {wait} s. What nobody answers runs out by itself.", **{"Retry-After": str(wait)}), None
+        if not body.yes:
+            return None, one
+        if blocked := throttled(ip):
+            return blocked, None
+        if body.account != user.id:
+            return fail(409, "changed", f"You are signed in as {user.name} now, not as the account this page showed. Look again."), None
+        if not body.mine:
+            return fail(422, "invalid", "Say first that the program is yours, and that you began this."), None
+        if not one.code:
+            return fail(409, "not_yet", "The program has not reported yet. Try again in a moment."), None
+        if at_another_address(request, one) and not body.other_address:
+            return fail(409, "other_address", f"The program is connected to {one.wall}, which is not the address of this page. Say first that you know it."), None
+        if not handoff.Handoffs.is_its_code(one, body.code):
+            # Counted as a wrong password is, by the address and under the account's name; and for the request, whoever types.
+            core.limiter.fail(ip, user.name)
+            one.wrong += 1
+            if one.wrong >= handoff.TRIES:
+                one.over = ("denied", "Too many wrong codes were typed for this sign-in. Begin it again.")
+            audit.write("login_failed", ip, user=user.name, handoff=True, step="handoff_code", asked_from=one.address, **({"ended": True} if one.over else {}))
+            if one.over:
+                return fail(403, "denied", "That is not the code, and too many wrong ones were typed for this sign-in. Begin it again in the program."), None
+            return fail(401, "bad_code", "That is not the code the program shows. Look at it there, and type it again."), None
+        return None, one
+
+    @app.post("/api/v1/handoff/answer")
+    async def handoff_answer(body: HandoffAnswerIn, request: Request) -> Response:
+        """The person's word: yes, with the code the program shows, typed; or no, which ends the request."""
+        ip = client_ip(request)
+        refused, one = answering(request, body)
+        user: UserRecord = request.state.user
+        if one is not None and body.yes and password_again(request, user):
+            if not body.password:
+                return fail(422, "password_needed", "You signed in here a while ago. Type your password as well to let a program in.")
+            checked = user.auth
+            if refused := await own_password(request, body.password) or changed_meanwhile(user, checked):
+                return refused
+            refused, one = answering(request, body)  # (the check took its time, beside everything else; from here on it is done in one piece)
+        if one is None:
+            return refused or fail(404, "not_found", HANDOFF_UNKNOWN)
+        if not body.yes:
+            handoffs.answered(user.id)
+            one.over = ("denied", "The person asked in the browser said no")
+            audit.write("handoff_denied", ip, asked_from=one.address)
+            return JSONResponse({"ok": True})
+        held = core.sessions.held(request.cookies.get(COOKIE))
+        if held is None:  # (the guard found it a moment ago)
+            return fail(401, "unauthorized", "Sign in first")
+        # (The address's count of wrong passwords is not taken back by a right code, as a right password does: whoever is signed
+        # in has a right code whenever they like, by beginning a request of their own, and would guess at the account's password
+        # for ever in between.)
+        handoffs.answered(user.id)
+        handoff.Handoffs.say_yes(one, handoff.Yes(held[0], user.id, auth_mark(user), core.sessions.ends, ip))
+        audit.write("handoff_approved", ip, asked_from=one.address, **({"wall": one.wall} if at_another_address(request, one) else {}))
+        return JSONResponse({"ok": True})
 
     def new_user_id() -> str:
         while (made := secrets.token_hex(4)) in {user.id for user in store.users}:
@@ -7130,33 +7375,33 @@ def create_app(core: Core) -> FastAPI:
                 link = alerts.wall_link(body.link) if body.link.strip() else ""
             except ValueError:
                 return fail(422, "invalid", "The link in alerts has to be the address of this wall, starting with http:// or https://")
-        before, places = dataclasses.asdict(settings), list(store.destinations)
-        marked = dict(sent_elsewhere)
-        if elsewhere and made is not None:
-            sent_elsewhere[made.id] = courier.handed
+        before = {name: getattr(settings, name) for name in ("link", "enabled", "offline", "no_signal", "problem", "recovered")}
+        places = list(store.destinations)
+        gone = first if made is None and body.forget_webhook else None
+
+        def as_typed() -> None:
+            if made is not None:
+                store.destinations = [made, *(places[1:] if first is not None and made.id == first.id else places)]
+            elif gone is not None:
+                store.destinations = places[1:]
+            settings.link = link
+            settings.enabled = body.enabled
+            settings.offline, settings.no_signal = body.offline, body.no_signal
+            settings.problem, settings.recovered = body.problem, body.recovered
 
         def as_it_was() -> None:
             for name, value in before.items():
                 setattr(settings, name, value)
             store.destinations = places
-            sent_elsewhere.clear()
-            sent_elsewhere.update(marked)
 
-        gone: DestinationRecord | None = None
-        if made is not None and first is not None and made.id == first.id:
-            store.destinations = [made, *places[1:]]
-        elif made is not None:
-            store.destinations = [made, *places]
-        elif body.forget_webhook and first is not None:
-            gone, store.destinations = first, places[1:]
-        settings.link = link
-        settings.enabled = body.enabled
-        settings.offline, settings.no_signal = body.offline, body.no_signal
-        settings.problem, settings.recovered = body.problem, body.recovered
+        # (Another receiver is written down first, and in force once it is: change_destination.)
+        if not elsewhere:
+            as_typed()
         # (An address that was to be forgotten and was not, for one: it would go on being sent to after a restart.)
-        if refused := await saved("The alert settings", as_it_was):
+        if refused := await saved("The alert settings", as_it_was, as_typed if elsewhere else None):
             return refused
         if elsewhere and made is not None:
+            as_typed()
             started_anew(made.id)
         if before["enabled"] and not settings.enabled:
             alerts_switched_off()
@@ -7277,23 +7522,23 @@ def create_app(core: Core) -> FastAPI:
             return fail(422, "invalid", str(ex))
         changed = dataclasses.replace(record, host=host, config=config, **rest)
         changed.secret = core.vault.encrypt(json.dumps(sealed), sealed_for(record.id))
-        place = store.destinations.index(record)
-        store.destinations[place] = changed
-        # Another receiver (destinations.receiver): what waits for it goes to neither, from the moment it is changed.
+        # Another receiver (destinations.receiver) is written down first. Until it is, all goes on at the one before, and stays so
+        # where it cannot be written; then the new one is in force, and what waits for it goes to neither (started_anew).
         elsewhere = kept is None or destinations.receiver(record.kind, record.config, kept) != destinations.receiver(changed.kind, config, sealed)
-        marked = dict(sent_elsewhere)
-        if elsewhere:
-            sent_elsewhere[record.id] = courier.handed
+
+        def as_typed() -> None:
+            store.destinations[store.destinations.index(record)] = changed
 
         def as_it_was() -> None:
             if changed in store.destinations:
                 store.destinations[store.destinations.index(changed)] = record
-            sent_elsewhere.clear()
-            sent_elsewhere.update(marked)
 
-        if refused := await saved("The destination", as_it_was):
+        if not elsewhere:
+            as_typed()
+        if refused := await saved("The destination", as_it_was, as_typed if elsewhere else None):
             return refused
         if elsewhere:
+            as_typed()
             started_anew(record.id)
         if record.enabled and not changed.enabled:
             switched_off[record.id] = courier.handed  # (what waits for it goes no more, even switched on before its next try)

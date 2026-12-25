@@ -184,7 +184,8 @@ def test_a_run_by_the_clock_at_its_hour(tmp_path: Path, monkeypatch: pytest.Monk
         time.sleep(0.3)
         assert backup.listed(folder) == []  # (switched on within the hour: its first run is the next time the hour comes)
         admin.core.store.backups.since = time.time() - 2 * 86400  # (as if switched on two days ago)
-        wait_until(lambda: len(backup.listed(folder)) == 1, "the clock made a backup at its hour")
+        # (Its run over, not only its file there: when it ran, which the next run is counted from, is kept after that.)
+        wait_until(lambda: events(admin, "backup_made"), "the clock made a backup at its hour", 20)
         time.sleep(0.3)
         assert len(backup.listed(folder)) == 1  # (and only one: the next is tomorrow)
         assert admin.get("/api/v1/backups").json()["next"] == backup.next_run(time.localtime().tm_hour, admin.core.store.backups.last_at)
@@ -230,12 +231,13 @@ def test_a_folder_that_never_answers_is_said_and_holds_up_nothing_else(tmp_path:
         gone.wait(30)
         raise OSError(5, "the share went away")
 
-    monkeypatch.setattr(server, "BACKUP_STUCK", 0.5)
     try:
         with wall(tmp_path / "data") as admin:
             made_key(admin)
             set_up(admin, tmp_path / "backups")
             assert admin.post("/api/v1/backups/run").json()["ok"] is True  # (one made, before the share went away)
+            # (The bound is shortened from here on: half a second was too short for the whole one above on GitHub's Linux.)
+            monkeypatch.setattr(server, "BACKUP_STUCK", 0.5)
             monkeypatch.setattr(backup, "make", hangs)
             monkeypatch.setattr(backup, "verify", hangs)
             monkeypatch.setattr(backup, "listed", hangs)
@@ -433,7 +435,9 @@ def test_a_run_cut_off_by_its_bound_has_none_beside_it_and_its_late_end_is_kept(
             shown = admin.get("/api/v1/backups").json()
             assert (shown["last"]["ok"], shown["latest"]["name"]) == (True, made.name)
             assert admin.post("/api/v1/backups/verify").json()["name"] == made.name
-            # And each run has a copy of the history of its own, which goes with it.
+            # And each run has a copy of the history of its own, which goes with it. (Whole runs: half a second may be too short
+            # for one on a loaded computer.)
+            monkeypatch.setattr(server, "BACKUP_STUCK", 30)
             names = []
             real_copy = server.history.History.copy_to
 
@@ -497,7 +501,8 @@ def test_a_run_cut_off_never_takes_away_the_history_copy_of_a_run_begun_after_it
             admin.core.history.flush()
             set_up(admin, first, history=True)
             cut_off = admin.post("/api/v1/backups/run").json()
-            assert looking.is_set() and cut_off["ok"] is False and "did not finish" in cut_off["error"], cut_off
+            # (Cut off by its hour; its thread, slow on a loaded computer, still comes to its look and is held there.)
+            assert cut_off["ok"] is False and "did not finish" in cut_off["error"] and looking.wait(20), cut_off
             set_up(admin, second, history=True)  # (another folder: not held by the run cut off)
             monkeypatch.setattr(server, "BACKUP_STUCK", 30)
             done = admin.post("/api/v1/backups/run").json()
@@ -687,10 +692,11 @@ def test_a_folder_that_never_answers_holds_only_itself_and_what_waits_is_said_un
     dead, healthy = tmp_path / "nas" / "qkvm", tmp_path / "disk" / "qkvm"
     for each in (dead, healthy):
         each.parent.mkdir(parents=True)
-    real = backup.make
+    real, entered = backup.make, threading.Event()
 
     def make(folder: Path, *given: Any, **said: Any) -> Any:
         if "nas" in str(folder):
+            entered.set()
             gone.wait(30)  # (a hard NFS mount whose server is gone: for good, in the real case)
             raise OSError(5, "the share went away")
         return real(folder, *given, **said)
@@ -707,7 +713,8 @@ def test_a_folder_that_never_answers_holds_only_itself_and_what_waits_is_said_un
             set_up(admin, dead, hour=time.localtime().tm_hour, history=True)
             monkeypatch.setattr(backup, "make", make)
             cut = admin.post("/api/v1/backups/run").json()
-            assert cut["ok"] is False and "did not finish" in cut["error"]
+            # (Cut off by its hour; its thread, slow on a loaded computer, still copies the history and comes to the share.)
+            assert cut["ok"] is False and "did not finish" in cut["error"] and entered.wait(20), cut
             [in_use] = [name for name in os.listdir(tmp_path / "data") if backup.HISTORY_COPIES.fullmatch(name)]
             refused = admin.post("/api/v1/backups/run")
             assert (refused.status_code, refused.json()["code"]) == (409, "busy") and "still waiting" in refused.json()["message"]
@@ -1146,7 +1153,7 @@ def test_times_saved_while_the_clock_was_ahead_hold_no_backup_back(tmp_path: Pat
         kept, now = admin.core.store.backups, time.time()
         if which == "clock behind":
             kept.since, kept.last_at = now - 181 * 86400, now - 180 * 86400
-            wait_until(lambda: len(backup.listed(folder)) == 1, "the clock made the backup it owes")
+            wait_until(lambda: events(admin, "backup_made"), "the clock made the backup it owes", 20)  # (its run over: see above)
             time.sleep(0.5)
             kept = admin.core.store.backups
             assert len(backup.listed(folder)) == 1 and not events(admin, "backup_times_mended")
@@ -1199,6 +1206,7 @@ def test_another_name_for_the_folder_a_run_holds_is_that_folder(tmp_path: Path, 
             first = admin.post("/api/v1/backups/run").json()
             # (Cut off by its hour; its thread, slow on a loaded computer, still comes to its file in the making and is held there.)
             assert first.get("ok") is False and "did not finish" in first["error"] and entered.wait(20), first
+            monkeypatch.setattr(server, "BACKUP_STUCK", 30)  # (a run by the other name looks at the folder before it is refused)
             set_up(admin, alias, hour=hour)
             for _ in range(2):  # (looked at on its thread the first time; known by that name the next)
                 refused = admin.post("/api/v1/backups/run")
@@ -1251,6 +1259,7 @@ def test_another_name_for_a_folder_the_first_run_made_is_that_folder(tmp_path: P
             if spelling == "junction or link":
                 another_name_for(folder, alias)
             assert os.path.samefile(folder, alias)
+            monkeypatch.setattr(server, "BACKUP_STUCK", 30)  # (a run by the other name looks at the folder before it is refused)
             set_up(admin, alias)
             second = admin.post("/api/v1/backups/run")
             assert (second.status_code, second.json()["code"]) == (409, "busy") and "still waiting" in second.json()["message"], second.text

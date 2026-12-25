@@ -76,6 +76,41 @@ KEEP_ALIVE_LATE = 0.05  # how late one may be and still count (it then extends b
 KEEP_ALIVE_STALE = 0.225  # a keep-alive this long after the last one that counted is not taken at all
 
 
+def chain_of(certificates: int) -> tuple[Any, list[Any]]:
+    """A key, and that many ordinary certificates: the holder's own first, then each one's issuer; the last signed by itself."""
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes
+    from cryptography.hazmat.primitives.asymmetric import ec
+
+    keys = [ec.generate_private_key(ec.SECP256R1()) for _ in range(certificates)]
+    names = [x509.Name([x509.NameAttribute(x509.NameOID.COMMON_NAME, f"JetKVM {n}")]) for n in range(certificates)]
+    now, chain = datetime.datetime.now(datetime.timezone.utc), []
+    for n in range(certificates):
+        issuer = min(n + 1, certificates - 1)
+        chain.append(
+            x509.CertificateBuilder().subject_name(names[n]).issuer_name(names[issuer]).public_key(keys[n].public_key())
+            .serial_number(x509.random_serial_number()).not_valid_before(now - datetime.timedelta(days=1)).not_valid_after(now + datetime.timedelta(days=30))
+            .add_extension(x509.BasicConstraints(ca=n > 0, path_length=None), critical=True).sign(keys[issuer], hashes.SHA256())
+        )  # fmt: skip
+    return keys[0], chain
+
+
+def shows_issuers(pc: RTCPeerConnection, issuers: int) -> None:
+    """The video connection `pc` shows an ordinary certificate with that many issuers, and not its own alone."""
+    from aiortc.rtcdtlstransport import RTCCertificate
+
+    key, chain = chain_of(1 + issuers)
+
+    class WithIssuers(RTCCertificate):
+        def _create_ssl_context(self, srtp_profiles: Any) -> Any:
+            context = super()._create_ssl_context(srtp_profiles)
+            for issuer in chain[1:]:
+                context.add_extra_chain_cert(issuer)
+            return context
+
+    pc._RTCPeerConnection__certificates = [WithIssuers(key=key, cert=chain[0])]  # type: ignore[attr-defined]
+
+
 @dataclass
 class JetState:
     password: str = "secret"  # empty: the device runs in "no password" mode
@@ -148,6 +183,8 @@ class JetState:
     # False: it answers an offer, and so takes the viewer, as a real one does as it answers (cloud.go), and then lets that
     # connection go at once, its network addresses never sent: the connection never comes up (UDP blocked between the two).
     connects: bool = True
+    # How many issuers its video connection shows with its own certificate. (A real one shows its own alone, signed by itself.)
+    issuers: int = 0
     # True: it refuses every offer in so many words ({"error": ...}, as a real one does where it cannot make a session of
     # it), and so takes nothing from the viewer it has.
     refuses_offers: bool = False
@@ -835,6 +872,8 @@ def make_fake_jetkvm(state: JetState) -> FastAPI:
                     continue
 
                 pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+                if state.issuers:
+                    shows_issuers(pc, state.issuers)
                 peers.add(pc)
                 current.update(pc=pc, rpc=None, hid=None, shaken=False, screen=FakeScreen(state))
                 state.sessions += 1

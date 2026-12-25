@@ -8,6 +8,11 @@ read out of them by a pattern of its own, exactly; a component that is below its
 read, blocks the image. Every component recorded must have a minimum, and every minimum a component recorded, each
 with the reason it is what it is. Exit status: 0 = passed, 1 = blocked, 2 = malformed or incomplete input.
 
+Where the wheels for one Python bundle an older library than the others' (no newer wheel is made for it), `on_python`
+names that Python and its own lower minimum: {"3.11": "8.1.3"}. It holds for what an update installed in place runs on
+that Python (--wheels-only), and for nothing else: the image, any other Python, and one whose version cannot be read are
+held to the minimum itself.
+
 A minimum keeps a release from going out with a library older than the reviewed one; it does not know of an advisory
 published later. When one is, raise the minimum to the fixed version (with the reason), and the gate holds every image
 to it from then on.
@@ -21,6 +26,7 @@ import sys
 
 ARCHITECTURES = {"amd64", "arm64"}
 VERSION = re.compile(r"\d+(?:\.\d+)+")
+PYTHON = re.compile(r"3\.\d+")
 # How each component says its version (see native-versions.py), and nothing looser.
 PATTERNS = {
     "cpython": re.compile(r"(\d+\.\d+\.\d+)"),
@@ -60,7 +66,13 @@ def text_value(value, label):
     return value
 
 
-def minimums_of(document):
+def below(version, minimum):
+    length = max(len(version), len(minimum))
+    return padded(version, length) < padded(minimum, length)
+
+
+def minimums_of(document, python=None):
+    """Each component's minimum; `python` ("3.11"): of what the wheels for that Python bring."""
     if not isinstance(document, dict) or set(document) != {"schema", "components"} or document["schema"] != 1:
         raise InvalidInput("minimums must be {schema: 1, components: {...}}")
     components = document["components"]
@@ -68,11 +80,20 @@ def minimums_of(document):
         raise InvalidInput(f"minimums must name exactly: {', '.join(sorted(PATTERNS))}")
     minimums = {}
     for name, entry in components.items():
-        if not isinstance(entry, dict) or set(entry) != {"minimum", "source", "reason"}:
-            raise InvalidInput(f"{name} must have exactly a minimum, a source and a reason")
+        if not isinstance(entry, dict) or set(entry) - {"on_python"} != {"minimum", "source", "reason"}:
+            raise InvalidInput(f"{name} must have exactly a minimum, a source and a reason (and on_python, where one Python's is lower)")
         text_value(entry["source"], f"{name}.source")
         text_value(entry["reason"], f"{name}.reason")
-        minimums[name] = parse_version(entry["minimum"])
+        minimum = parse_version(entry["minimum"])
+        lower = {}
+        if "on_python" in entry:
+            if name == "cpython" or not isinstance(entry["on_python"], dict) or not entry["on_python"]:
+                raise InvalidInput(f"{name}.on_python must name a Python and its minimum")
+            for version, text in entry["on_python"].items():
+                lower[version] = parse_version(text)
+                if not PYTHON.fullmatch(version) or not below(lower[version], minimum):
+                    raise InvalidInput(f"{name}.on_python must name a Python as 3.11 is, and a minimum lower than {entry['minimum']}")
+        minimums[name] = lower.get(python, minimum)
     return minimums
 
 
@@ -81,7 +102,11 @@ def evaluate(record, document, arch, wheels_only=False):
     update installed in place runs, on a release's runner): the CPython is the computer's own, and is not asked."""
     if arch not in ARCHITECTURES:
         raise InvalidInput(f"unsupported architecture: {arch}")
-    minimums = minimums_of(document)
+    python = None
+    if wheels_only and isinstance(record, dict) and isinstance(record.get("raw"), dict):
+        said = version_of("cpython", record["raw"].get("cpython"))
+        python = f"{said[0]}.{said[1]}" if said else None
+    minimums = minimums_of(document, python)
     if wheels_only:
         minimums.pop("cpython")
         record = {**record, "raw": {name: text for name, text in record.get("raw", {}).items() if name != "cpython"}} if isinstance(record, dict) and isinstance(record.get("raw"), dict) else record
@@ -99,8 +124,7 @@ def evaluate(record, document, arch, wheels_only=False):
             blocked.append(f"{name}: cannot read a version from {raw[name]!r}")
             continue
         versions[name] = version
-        length = max(len(version), len(minimums[name]))
-        if padded(version, length) < padded(minimums[name], length):
+        if below(version, minimums[name]):
             blocked.append(f"{name} {'.'.join(map(str, version))} is below its minimum {'.'.join(map(str, minimums[name]))}")
     return versions, blocked
 

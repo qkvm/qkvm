@@ -1,9 +1,17 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import logging
+import socket
+import sys
+import threading
+import time
 from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
+from typing import Any
 
+import httpx
 import pytest
 
 from qkvm import discover, kvm, tailnet, update, vault
@@ -115,6 +123,245 @@ def test_an_error_of_the_programs_own_in_a_search_is_said_and_the_search_is_made
     ]
     told = [record for record in caplog.records if record.levelname == "ERROR" and record.exc_info]
     assert {type(record.exc_info[1]).__name__ for record in told if record.exc_info} == {"RuntimeError", "TypeError"}
+
+
+# --- a search that does not miss what is there (0.5.0) -----------------------------------------------------------------
+# On GitHub's runners two searches of 0.4.2's tests came back empty, with a stand-in KVM up on loopback, and nothing said why.
+
+
+def held_as_it_connects(monkeypatch: pytest.MonkeyPatch, seconds: float, times: int) -> list[str]:
+    """This program's event loop stands still for so long, each of the first `times` times a KVM is asked (/api/auth/check), at
+    the moment its connection is being made: a loaded computer, or a garbage collection of a large program. Which were held."""
+    held: list[str] = []
+    real = discover.bounded
+
+    async def bounded(client: Any, request: httpx.Request, *given: Any) -> httpx.Response:
+        async def seen(event: str, info: Any) -> None:
+            if event == "connection.connect_tcp.started" and len(held) < times:
+                held.append(str(request.url))
+                asyncio.get_running_loop().call_soon(time.sleep, seconds)  # (as the connection is on its way)
+
+        if request.url.path == "/api/auth/check":
+            request.extensions["trace"] = seen
+        return await real(client, request, *given)
+
+    monkeypatch.setattr(discover, "bounded", bounded)
+    return held
+
+
+def looked_for(targets: list[Target], monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """One search of these addresses."""
+    monkeypatch.setattr(discover, "targets", searched(targets, ["test network"]))
+    return asyncio.run(discover.scan())
+
+
+def test_a_kvm_is_found_though_the_program_stands_still_as_it_is_asked(fake: FakeKvm, monkeypatch: pytest.MonkeyPatch) -> None:
+    held = held_as_it_connects(monkeypatch, 1.0, 1)
+    result = looked_for([Target("127.0.0.1", fake.url, "http://127.0.0.1:9")], monkeypatch)
+    assert held and [entry["url"] for entry in result["found"]] == [fake.url] and result["notes"] == []
+
+
+def test_a_kvm_asked_while_the_program_stood_still_too_long_to_hear_it_is_asked_once_more(fake: FakeKvm, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(discover, "CONNECT_WITHIN", 0.5)
+    monkeypatch.setattr(discover, "LISTENED", 0.3)
+    held = held_as_it_connects(monkeypatch, 1.0, 1)
+    result = looked_for([Target("127.0.0.1", fake.url, "http://127.0.0.1:9")], monkeypatch)
+    assert len(held) == 1 and [entry["url"] for entry in result["found"]] == [fake.url] and result["notes"] == []
+
+
+def test_a_search_says_which_addresses_the_computer_was_too_busy_to_hear(fake: FakeKvm, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    # Asked twice, and unheard both times: nothing is found, and that is said, never left to be taken for "no KVM there".
+    caplog.set_level(logging.DEBUG, logger="qkvm")
+    monkeypatch.setattr(discover, "CONNECT_WITHIN", 0.5)
+    monkeypatch.setattr(discover, "LISTENED", 0.3)
+    held = held_as_it_connects(monkeypatch, 1.0, 2)
+    result = looked_for([Target("127.0.0.1", fake.url, "http://127.0.0.1:9")], monkeypatch)
+    assert len(held) == 2 and result["found"] == []
+    assert result["notes"] == ["1 address could not be heard: the computer qKVM runs on was too busy while it was asked, twice (127.0.0.1). Search again."]
+    # The log says which question it was, and why it failed.
+    [first, second] = [said for said in caplog.messages if "/api/auth/check" in said]
+    for said in (first, second):
+        assert f"{fake.url}/api/auth/check: no connection in time" in said and "stood still" in said, said
+
+
+def test_an_address_that_is_silent_is_asked_once_and_is_no_note(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    # What takes a connection and never answers (or an address nobody is at) is the ordinary case: asked once, and no sentence
+    # for the person who searched. The log's one line on the search names it; which question it was is there at debug.
+    caplog.set_level(logging.DEBUG, logger="qkvm")
+    monkeypatch.setattr(discover, "ANSWER_WITHIN", 0.6)
+    monkeypatch.setattr(discover, "LISTENED", 0.3)
+    stood: list[float] = []  # how long the search's loop stood still at a time, as this test sees it
+
+    async def searching() -> dict[str, Any]:
+        async def look() -> None:
+            while True:
+                looked = time.monotonic()
+                await asyncio.sleep(0.01)
+                if (late := time.monotonic() - looked - 0.01) > 0.03:
+                    stood.append(late)
+
+        looking = asyncio.create_task(look())
+        try:
+            return await discover.scan()
+        finally:
+            looking.cancel()
+
+    # (A computer that stood still for a moment is not the ordinary case: the log says so, rightly, and it is searched once more.
+    # GitHub's Windows runner, 0.5.0. Said with nothing of it seen here is a fault.)
+    for _ in range(50):
+        caplog.clear()
+        stood.clear()
+        with socket.create_server(("127.0.0.1", 0), backlog=50) as silent:
+            url = f"http://127.0.0.1:{silent.getsockname()[1]}"
+            monkeypatch.setattr(discover, "targets", searched([Target("127.0.0.1", url, "http://127.0.0.1:9")], ["test network"]))
+            result = asyncio.run(searching())
+        if not (said := [each for each in caplog.messages if "/api/auth/check" in each and "stood still" in each]):
+            break
+        assert sum(stood) > 0.05, f"nothing stood still: {said}"
+    else:
+        pytest.fail("this computer never ran for a second without standing still")
+    assert result["found"] == [] and result["notes"] == []
+    [asked] = [said for said in caplog.messages if "/api/auth/check" in said]
+    assert "a connection, and no answer in time" in asked, asked
+    [refused] = [said for said in caplog.messages if "http://127.0.0.1:9/device/status" in said]
+    assert "no connection (ConnectionRefusedError)" in refused, refused
+    [line] = [record.getMessage() for record in caplog.records if record.levelno == logging.INFO and record.getMessage().startswith("a search asked")]
+    assert "1 address" in line and "0 found" in line and "127.0.0.1 took a connection and did not answer in time" in line, line
+
+
+def test_a_kvm_among_many_silent_addresses_is_asked_and_not_left_waiting_for_a_connection(fake: FakeKvm, monkeypatch: pytest.MonkeyPatch) -> None:
+    # 64 addresses are asked at once, six questions each, and the HTTP library made 100 connections at the most: the rest
+    # waited two seconds for a free one and were then given up unasked, with nothing said. On a network where nobody answers
+    # at most addresses, a KVM that was up was missed 3 times in 12.
+    monkeypatch.setattr(discover, "VNC_PORTS", ())
+    sockets = [socket.create_server(("127.0.0.1", 0), backlog=100) for _ in range(8)]
+    try:
+        silent = [f"http://127.0.0.1:{each.getsockname()[1]}" for each in sockets]
+        wanted = [Target(f"127.0.1.{number}", silent[number % 8], silent[number % 8]) for number in range(1, 64)]
+        result = looked_for([*wanted, Target("127.0.0.1", fake.url, silent[0], "last")], monkeypatch)
+    finally:
+        for each in sockets:
+            each.close()
+    assert [entry["name"] for entry in result["found"]] == ["last"] and result["notes"] == []
+
+
+def test_silent_addresses_cost_one_wait_for_a_vnc_server_and_not_one_for_each_of_its_ports(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The two ports were asked one after the other, four seconds each: 32 s for a /24 of silent addresses, 40 s with a tailnet
+    # beside it, and the page had given up on the search after 30 s, though it found what was there.
+    monkeypatch.setattr(discover, "ANSWER_WITHIN", 3.0)
+    monkeypatch.setattr(discover, "AMT_PORTS", ())
+    with socket.create_server(("127.0.0.1", 0), backlog=100) as first, socket.create_server(("127.0.0.1", 0), backlog=100) as second:
+        monkeypatch.setattr(discover, "VNC_PORTS", (first.getsockname()[1], second.getsockname()[1]))
+        nowhere = "http://127.0.0.1:9"
+        began = time.monotonic()
+        result = looked_for([Target("127.0.0.1", nowhere, nowhere)] * discover.AT_ONCE, monkeypatch)
+        took = time.monotonic() - began
+    assert result["scanned"] == 64 and result["found"] == [] and result["notes"] == []
+    assert 2.9 < took < 5.5, f"{took:.1f} s for 64 addresses that take the connection and say nothing: one wait is 3 s, two are 6"
+
+
+@pytest.mark.parametrize(("greets_after", "port"), [({5900: 0.4, 5901: 0.0}, 5900), ({5900: 0.0, 5901: None}, 5900), ({5900: None, 5901: 0.0}, 5901)])
+def test_a_vnc_server_is_listed_at_its_first_port_where_both_greet(monkeypatch: pytest.MonkeyPatch, greets_after: dict[int, float | None], port: int) -> None:
+    # Both are asked at once. The first display is the one listed, though the second is quicker; and where it has greeted,
+    # nobody waits for a second one that is silent.
+    monkeypatch.setattr(discover, "AMT_PORTS", ())
+    monkeypatch.setattr(discover, "ANSWER_WITHIN", 8.0)
+    under_way: set[int] = set()
+    together: list[set[int]] = []
+
+    async def greeting(host: str, asked: int, within: float) -> str | None:
+        under_way.add(asked)
+        try:
+            await asyncio.sleep(0.05)
+            together.append(set(under_way))
+            after = greets_after[asked]
+            await asyncio.sleep(3.0 if after is None else after)
+            return None if after is None else "3.8"
+        finally:
+            under_way.discard(asked)
+
+    monkeypatch.setattr(discover, "greeting", greeting)
+    result = looked_for([Target("127.0.0.1", "http://127.0.0.1:9", "http://127.0.0.1:9")], monkeypatch)
+    assert [(entry["kind"], entry["url"]) for entry in result["found"]] == [("vnc", discover.vnc_url(f"127.0.0.1:{port}"))] and result["notes"] == []
+    assert {5900, 5901} in together and not under_way
+
+
+def test_a_vnc_server_asked_while_the_program_stood_still_is_asked_once_more(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(discover, "AMT_PORTS", ())
+    monkeypatch.setattr(discover, "ANSWER_WITHIN", 0.5)
+    monkeypatch.setattr(discover, "LISTENED", 0.3)
+    asked: list[int] = []
+
+    async def greeting(host: str, port: int, within: float) -> str | None:
+        asked.append(port)
+        if len(asked) > 2:
+            return "3.8"
+        asyncio.get_running_loop().call_soon(time.sleep, within)  # (this program stands still for the whole wait)
+        await asyncio.sleep(0)
+        return None
+
+    monkeypatch.setattr(discover, "greeting", greeting)
+    result = looked_for([Target("127.0.0.1", "http://127.0.0.1:9", "http://127.0.0.1:9")], monkeypatch)
+    assert asked == [5900, 5901, 5900, 5901] and [entry["kind"] for entry in result["found"]] == ["vnc"] and result["notes"] == []
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="a full queue of connections drops the next one's first packet on Linux alone")
+def test_a_kvm_whose_first_packet_was_lost_is_found(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The system sends the first packet of a connection again after a second: a search that waited 0.7 s never saw that answered.
+    with socket.create_server(("127.0.0.1", 0), backlog=0) as listening:
+        port = listening.getsockname()[1]
+        filling = []
+        for _ in range(3):  # (its queue is full: what comes now is dropped, as a packet lost on the way)
+            one = socket.socket()
+            one.setblocking(False)
+            one.connect_ex(("127.0.0.1", port))
+            filling.append(one)
+        time.sleep(0.2)
+        over = threading.Event()
+
+        def answer(taken: socket.socket) -> None:
+            with taken:
+                taken.settimeout(5)
+                try:
+                    asked = taken.recv(65536)
+                    body = b'{"ok": true, "result": {}}' if b" /api/auth/check " in asked else b"{}"
+                    taken.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+                except OSError:
+                    pass
+
+        def serve() -> None:
+            time.sleep(0.5)  # (the first packets of the search's questions are lost by now)
+            listening.listen(50)
+            listening.settimeout(0.2)
+            while not over.is_set():
+                try:
+                    taken, _ = listening.accept()
+                except TimeoutError:
+                    continue
+                threading.Thread(target=answer, args=(taken,), daemon=True).start()
+
+        serving = threading.Thread(target=serve, daemon=True)
+        serving.start()
+        try:
+            url = f"http://127.0.0.1:{port}"
+            result = looked_for([Target("127.0.0.1", url, "http://127.0.0.1:9")], monkeypatch)
+        finally:
+            over.set()
+            serving.join(10)
+            for one in filling:
+                one.close()
+    assert [(entry["kind"], entry["url"]) for entry in result["found"]] == [("kvmd", url)]
+
+
+def test_a_computer_with_no_connection_to_give_a_question_is_not_taken_for_a_refusal(fake: FakeKvm, monkeypatch: pytest.MonkeyPatch) -> None:
+    async def none_left(client: Any, request: httpx.Request, *given: Any) -> httpx.Response:
+        # (As the library says it: its own error, made of the system's.)
+        raise httpx.ConnectError("All connection attempts failed") from OSError(errno.EMFILE, "Too many open files")
+
+    monkeypatch.setattr(discover, "bounded", none_left)
+    result = looked_for([Target("127.0.0.1", fake.url, "http://127.0.0.1:9")], monkeypatch)
+    assert result["found"] == []
+    assert result["notes"] == ["1 address could not be asked: the computer qKVM runs on had no connection to give just now (EMFILE). Search again in a moment."]
 
 
 def test_kvms_can_be_put_in_groups(tmp_path: Path, fake: FakeKvm) -> None:

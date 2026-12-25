@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import time
 from collections.abc import Iterator
@@ -465,7 +466,12 @@ def test_while_nobody_looks_frames_are_let_go_of_and_the_screen_is_whole_again_w
             assert client.drawing is True and not client.stale
             # Asked for the whole screen after the look, not for what changed. (Not the last request: it asks again for what
             # changed every LOOK_PACE, and on a loaded machine this line's turn may come after the next one, as on a hosted
-            # runner on 2026-12-14.) The whole of it: a heartbeat asks for one pixel, not incrementally, too.
+            # runner on 2026-12-14.) The whole of it: a heartbeat asks for one pixel, not incrementally, too. (Waited for: this
+            # server pushes frames unasked, so one may be drawn before its own thread has read what was asked of it.)
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(10):
+                    while (False, 0, 0, 64, 48) not in server.state.requests[asked:]:
+                        await asyncio.sleep(0.02)
             assert (False, 0, 0, 64, 48) in server.state.requests[asked:], server.state.requests[asked:]
         finally:
             await device.close()

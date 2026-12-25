@@ -17,6 +17,7 @@ Every send goes by the wall's outbound rules (egress.py): the address judged, an
 from __future__ import annotations
 
 import base64
+import bisect
 import dataclasses
 import email.utils
 import hashlib
@@ -522,11 +523,34 @@ def _slack(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def _summary(alerts: list[Any], minimal: bool) -> tuple[str, str]:
-    lines = [f"- {alert.title}" for alert in alerts[:MOST_LISTED]]
-    if len(alerts) > MOST_LISTED:
-        lines.append(f"and {len(alerts) - MOST_LISTED} more")
-    return f"{len(alerts)} changes on the wall", "\n".join(lines)
+def _fits(kind: str, title: str, text: str, link: str) -> bool:
+    """Whether a service takes this as one message: Discord 2000 characters and Telegram 4096, with the title and the wall's
+    address in them; ntfy 4096 bytes of the text (it makes a file of a longer one). The others take far more than a list is."""
+    if kind == "discord":
+        return len(f"**{_inert(title)}**\n{_inert(text)}\n{link}") <= 2000
+    if kind == "telegram":
+        return len(f"{title}\n{text}\n{link}") <= 4096
+    return kind != "ntfy" or len(text.encode()) <= 4096
+
+
+def _cut(kind: str, title: str, text: str, link: str) -> str:
+    """The text of one alert, as much of it as fits, with "..." where that is not all."""
+    if _fits(kind, title, text, link):
+        return text
+    at = bisect.bisect_left(range(len(text)), True, key=lambda most: not _fits(kind, title, f"{text[:most]}...", link))
+    return f"{text[: max(0, at - 1)]}..."
+
+
+def _summary(kind: str, alerts: list[Any], link: str) -> tuple[str, str]:
+    """Many alerts as one message: a line for each, whole, MOST_LISTED of them or as many as fit, and how many more there are.
+    The activity log's daily seal first: kept at the destination as that day's proof, it is never one of those only counted."""
+    title, text = f"{len(alerts)} changes on the wall", ""
+    lines = [f"- {alert.title}" for alert in sorted(alerts, key=lambda alert: alert.event != "log_seal")]
+    for named in range(min(len(lines), MOST_LISTED), -1, -1):
+        text = "\n".join(lines[:named] + ([f"and {len(lines) - named} more"] if named < len(lines) else []))
+        if _fits(kind, title, text, link):
+            break
+    return title, text
 
 
 def _json(said: Any) -> bytes:
@@ -691,9 +715,9 @@ def outgoing(kind: str, config: Mapping[str, Any], secrets: Mapping[str, str], a
         return []
     if len(alerts) == 1:
         title, text = _words(alerts[0], minimal)
-        problem = alerts[0].kind not in NO_PROBLEM
-        return [_one_message(kind, config, secrets, title, text, _link(alerts[0], link), problem, SEVERITY.get(alerts[0].event, "info"))]
-    title, text = _summary(alerts, minimal)
+        problem, link = alerts[0].kind not in NO_PROBLEM, _link(alerts[0], link)
+        return [_one_message(kind, config, secrets, title, _cut(kind, title, text, link), link, problem, SEVERITY.get(alerts[0].event, "info"))]
+    title, text = _summary(kind, alerts, link)
     problem = any(alert.kind not in NO_PROBLEM for alert in alerts)
     return [_one_message(kind, config, secrets, title, text, link, problem, _worst(alerts))]
 

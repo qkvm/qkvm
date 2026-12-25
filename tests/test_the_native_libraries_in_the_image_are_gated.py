@@ -53,7 +53,9 @@ def test_every_minimum_has_its_reason_and_says_where_the_library_comes_from() ->
         "cpython", "ffmpeg", "libvpx", "libopus", "libdav1d", "cryptography-openssl", "pylibsrtp-libsrtp", "pylibsrtp-openssl",
     }
     for name, entry in minimums["components"].items():
-        assert set(entry) == {"minimum", "source", "reason"}, name
+        # (`on_python`: what Python 3.11's wheels bring is older for these two, for want of a newer PyAV; test-native-versions.py)
+        assert set(entry) - {"on_python"} == {"minimum", "source", "reason"}, name
+        assert ("on_python" in entry) == (name in ("ffmpeg", "libdav1d")), name
         assert re.fullmatch(r"\d+(\.\d+)+", entry["minimum"]), name
         assert len(entry["reason"]) > 40 and len(entry["source"]) > 10, name
 
