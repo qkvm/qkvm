@@ -12,7 +12,7 @@ Self-hosted, open source, no cloud and no device limit.
 
 [Website](https://qkvm.com) · [Live demo](https://demo.qkvm.com) · [Documentation](https://qkvm.com/docs/) · [Desktop App](https://qkvm.com/#desktop) · [Releases](https://github.com/qkvm/qkvm/releases)
 
-<a href="https://demo.qkvm.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/qkvm/.github/main/profile/hero-dark.png"><img src="https://raw.githubusercontent.com/qkvm/.github/main/profile/hero-light.png" width="100%" alt="The wall: fifteen machines with their live screens, their names and their state, and one of them in a window of its own."></picture></a>
+<a href="https://demo.qkvm.com"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/qkvm/.github/main/profile/hero-dark.webp"><img src="https://raw.githubusercontent.com/qkvm/.github/main/profile/hero-light.webp" width="100%" alt="The wall: twenty-two machines with their live screens, their names and their state, and one of them in a window of its own."></picture></a>
 
 <sub>Shown: the live demo. Its machines are made up.</sub>
 
@@ -72,14 +72,14 @@ qKVM puts them all on one wall. Every KVM, server, PC and virtual machine shows 
 
 qKVM comes in two ways. Both are free and open source under the same licence; pick by where you work, or run both.
 
-| | **qKVM Web App** | **qKVM Desktop App** (beta) |
+| | **qKVM Web App** | **qKVM Desktop App** |
 | --- | --- | --- |
 | **What it is** | A self-hosted server you open in any browser | A native app for Windows 10 and 11 |
 | **Made for** | A team that shares one wall, from anywhere that can reach it | One person at a desk, a NOC screen, a laptop on the road |
 | **Needs a server** | Yes: one small program on a server, a mini PC or your own computer | No. Install it and add your KVMs |
 | **Install** | pip or Docker, on Linux or Windows | A setup or a ZIP, no administrator rights |
 | **People** | Accounts with three roles, two-factor sign-in and a recovery key | One per PC, with an app password and a lock |
-| **Machines** | KVMs, JetKVM, servers, PCs with Intel AMT, Proxmox VE and VNC servers | Comet and other kvmd KVMs, JetKVM, servers over Redfish, and everything a qKVM server 0.3 or later has |
+| **Machines** | KVMs, JetKVM, servers, PCs with Intel AMT, Proxmox VE and VNC servers | Comet and other kvmd KVMs, JetKVM, servers over Redfish, PCs with Intel AMT, Proxmox VE and VNC servers, and everything a qKVM server 0.3 or later has |
 | **Keyboard and video** | In the browser | The Windows key and Alt+Tab taken in its window, video decoded on your graphics card |
 
 **Rather not run a server?** Download the Desktop App, add your KVMs, and they are on your screen. When your team sets up a Web App later, the Desktop App shows that wall too, in the same window.

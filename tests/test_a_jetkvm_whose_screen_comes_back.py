@@ -33,7 +33,7 @@ import pytest
 from qkvm import jetkvm
 from qkvm.kvm import DeviceSpec
 from tests.fake_jetkvm import FakeJetKvm, JetState
-from tests.test_jetkvm import fast, picture  # noqa: F401  (the fixture)
+from tests.test_jetkvm import A_LOOK_OR_TWO, fast, picture, worker_starts  # noqa: F401  (the fixture)
 from tests.test_live import Picture, Wall
 from tests.test_wall import add, snap, wait_until, wall
 
@@ -208,11 +208,14 @@ def test_the_last_picture_before_the_screen_went_is_not_taken_for_it_when_the_sc
             wait_until(lambda: said(client, device, "online"), "the screen back was not said")
             late.mode = "one"  # the wall's look at last: the newest of what waited (from before, and let go of as such)...
             assert late.handed.wait(20), "what waited was not looked at"
+            # (One picture of the screen's until then: the track keeps only the newest, and with a second one here before the look
+            # came it was the screen's own first picture that was looked at, and rightly shown.)
+            jet.state.pictures_left = 1
             jet.state.frames_from = time.monotonic()  # ...then the screen's first picture, whose first packet lets the last
             assert late.judged.wait(20), "the last picture from before was not let go of"  # one from before go, looked at now
             reply = client.get(snap(device), params={"age": 0})
             assert reply.status_code == 503 and reply.json()["message"] == "Waiting for the JetKVM's video", reply.headers
-            late.mode = "through"
+            late.mode, jet.state.pictures_left = "through", None
             wait_until(lambda: screen_shown(client, device), "the picture of the screen did not come", timeout=20)
     finally:
         jet.stop()
@@ -231,7 +234,7 @@ def test_a_connection_that_gets_no_picture_once_the_screen_is_back_is_taken_for_
             assert asleep.headers["x-kvm-signal"] == "0"  # type: ignore[attr-defined]
             connections = jet.state.sessions
             jet.say_signal(True)
-            wait_until(lambda: screen_shown(client, device), "no picture came once the screen was back", timeout=20)
+            wait_until(lambda: screen_shown(client, device), "no picture came once the screen was back", timeout=A_LOOK_OR_TWO)
             assert jet.state.sessions == connections + 1  # connected again, once
     finally:
         jet.stop()
@@ -264,8 +267,10 @@ def test_a_jetkvm_that_stops_sending_pictures_of_a_screen_it_shows_is_still_take
                 client.get(snap(device))
                 return jet.state.sessions > connections
 
-            wait_until(ended, "its last picture went on being taken for the screen", timeout=15)
-            assert time.monotonic() - began < 10
+            with worker_starts() as starts:
+                wait_until(ended, "its last picture went on being taken for the screen", timeout=A_LOOK_OR_TWO)
+            took, workers = time.monotonic() - began, sum(seconds for seconds, _ in starts)  # (the next connection's own, on a busy computer)
+            assert took - workers < 10, f"{took:.1f} s, of which video workers: {[how for _, how in starts]}"
     finally:
         jet.stop()
 
@@ -278,7 +283,7 @@ def test_the_live_line_hands_out_no_picture_from_before_the_screen_came_back(tmp
             admin = live.browser()
             device = live.add(admin, jet.url)
             first = live.line(admin, device, max_fps=5)
-            before = first.picture(timeout=20)
+            before = first.picture(timeout=A_LOOK_OR_TWO)
             jet.say_signal(False)
             first.until(lambda: admin.get("/api/v1/status").json()[device]["state"] == "no_signal", "the screen asleep was not said")
             time.sleep(DARK_AT_LEAST)
@@ -487,7 +492,7 @@ def test_a_connection_opened_with_a_signal_that_never_sends_a_first_picture_is_t
     try:
         with wall(tmp_path) as client:
             device = add(client, jet.url)
-            wait_until(lambda: screen_shown(client, device), "no picture came on a new connection", timeout=20)
+            wait_until(lambda: screen_shown(client, device), "no picture came on a new connection", timeout=A_LOOK_OR_TWO)
             assert jet.state.sessions == 2  # (the first, silent, given up on; the second shows the screen)
     finally:
         jet.stop()

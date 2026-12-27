@@ -34,6 +34,7 @@ pytest.importorskip("playwright.sync_api", reason="the browser tests need Playwr
 from playwright.sync_api import Browser, Error, Locator, Page, Request, expect, sync_playwright
 
 from qkvm import exchange, kvm, update, vault
+from tests import PREPARING
 from tests.fake_amt import AmtState, FakeAmt
 from tests.fake_jetkvm import FakeJetKvm, JetState
 from tests.fake_kvm import FakeKvm, FakeState
@@ -136,12 +137,13 @@ def looking(browser: Browser, live: LiveWall, **options: Any) -> Iterator[Page]:
 
 
 def sign_in(page: Page, live: LiveWall, password: str = PASSWORD, name: str = "", then: str = "") -> None:
-    page.goto(live.url + "/" + then)
+    given = PREPARING * 1000
+    page.goto(live.url + "/" + then, timeout=given)
     if name:
-        page.locator("#auth-card input[autocomplete=username]").fill(name)
-    page.locator("#auth-card input[type=password]").fill(password)
-    page.get_by_role("button", name="Sign in").click()
-    expect(page.locator("#shell")).to_be_visible()
+        page.locator("#auth-card input[autocomplete=username]").fill(name, timeout=given)
+    page.locator("#auth-card input[type=password]").fill(password, timeout=given)
+    page.get_by_role("button", name="Sign in").click(timeout=given)
+    expect(page.locator("#shell")).to_be_visible(timeout=given)
 
 
 def top(page: Page) -> Locator:
@@ -187,6 +189,25 @@ def until(page: Page, happened: Callable[[], bool], or_else: str) -> None:
             return
         page.wait_for_timeout(100)
     raise AssertionError(or_else)
+
+
+WHOLE = """el => { const r = el.getBoundingClientRect(), at = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+  return r.top >= 0 && r.bottom <= innerHeight && at !== null && (el.contains(at) || at.contains(el)); }"""
+
+
+def wheeled_to(page: Page, what: Locator, turn: int) -> None:
+    """The wheel, over the middle of the window, brings this whole into sight; `turn` is one notch of it, below zero for up."""
+    size = page.viewport_size
+    assert size is not None
+    page.mouse.move(size["width"] / 2, size["height"] / 2)
+
+    def in_sight() -> bool:
+        if what.evaluate(WHOLE):
+            return True
+        page.mouse.wheel(0, turn)
+        return False
+
+    until(page, in_sight, f"the wheel does not bring {what} into sight")
 
 
 ASK = """async ([method, path, body]) => (await fetch(path, { method, cache: 'no-store',
@@ -237,6 +258,27 @@ def test_the_first_run_from_a_password_to_a_picture(tmp_path: Path, browser: Bro
         # The key the page showed is the key: it sets a new password.
         reset = httpx.post(live.url + "/api/v1/recover", headers=CSRF, json={"recovery_key": key, "new_password": OTHER})
         assert reset.status_code == 200, reset.text
+
+
+@pytest.mark.parametrize(("width", "height"), [(1366, 620), (844, 390)], ids=["a laptop", "a phone on its side"])
+def test_all_of_the_first_runs_last_step_can_be_reached_in_a_low_window(tmp_path: Path, browser: Browser, width: int, height: int) -> None:
+    # The card is higher than these windows. Its top stood over the window's edge, with no way to it: "What to add" and, on a
+    # phone, the addresses were there and could not be seen.
+    with LiveWall(tmp_path) as live, looking(browser, live, viewport={"width": width, "height": height}) as page:
+        page.goto(live.url)
+        for box in (0, 1):
+            page.locator("#auth-card input[type=password]").nth(box).fill(PASSWORD)
+        page.get_by_role("button", name="Continue").click()
+        page.get_by_label("I have saved the recovery key").check()
+        page.get_by_role("button", name="Continue").click()
+        expect(page.get_by_role("heading", name="Where should qKVM be reachable?")).to_be_visible()
+        page.get_by_role("button", name="Continue").click()
+        heading = page.get_by_role("heading", name="Add your KVMs")
+        expect(heading).to_be_visible()
+        wheeled_to(page, page.get_by_role("button", name="Finish"), 40)
+        for what in (page.locator("#auth-card textarea"), page.locator("#auth-card select"), heading, page.locator("#auth-card .steps")):
+            wheeled_to(page, what, -40)
+        wheeled_to(page, page.get_by_role("button", name="Finish"), 40)
 
 
 def test_signing_in_with_a_wrong_password_and_then_the_right_one(tmp_path: Path, browser: Browser, fakes: list[FakeKvm]) -> None:
@@ -1644,7 +1686,7 @@ def test_a_certificate_box_trusts_nothing_once_its_tile_is_at_another_machine(tm
 
 def test_a_forgotten_password_is_replaced_with_the_recovery_key_on_the_page(tmp_path: Path, browser: Browser, fakes: list[FakeKvm]) -> None:
     with LiveWall(tmp_path) as live, looking(browser, live) as page:
-        made = httpx.post(live.url + "/api/v1/setup", headers=CSRF, json={"password": PASSWORD})
+        made = httpx.post(live.url + "/api/v1/setup", headers=CSRF, json={"password": PASSWORD}, timeout=PREPARING)
         assert made.status_code == 200, made.text
         key = made.json()["recovery_key"]
         page.goto(live.url)

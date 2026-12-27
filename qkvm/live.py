@@ -423,7 +423,7 @@ class Hid:
                     except KvmError:
                         pass
         except (TimeoutError, OSError):
-            pass  # the device is gone, and with it what it held down
+            pass  # the way to the device is gone (over RFB the next one lets go of it: VncDevice._take_over)
         except Exception:
             log.debug("letting go again of what landed after the end failed", exc_info=True)
 
@@ -616,9 +616,32 @@ class RfbHid(Hid):
         self._buttons = 0
         self._at = (0, 0)  # where the pointer is, in the screen's pixels
         self._to: tuple[int, int] | None = None  # the last place said, in the line's units, until the screen's size is known
+        # What went down on the machine and was not let go of since: keys, and the mouse's buttons. (`_buttons` are those the
+        # line holds, also where their word still waits for the machine's next session.)
+        self._went: set[int] = set()
+        self._went_buttons = 0
 
     async def open(self) -> None:
         await self._device.input_ready()
+        self._hands().append(self.held)
+
+    async def close(self) -> None:
+        hands = self._hands()
+        if self.held in hands:
+            hands.remove(self.held)
+
+    def _hands(self) -> list[Callable[[], tuple[set[int], bool]]]:
+        """Where the machine's screen asks who holds what down on it (see VncDevice.hands)."""
+        hands: list[Callable[[], tuple[set[int], bool]]] = getattr(self._device, "hands", [])
+        return hands
+
+    def held(self) -> tuple[set[int], bool]:
+        """The keys whoever has the machine through this holds down on it, and whether a button of the mouse, as far as the
+        line has been read: a session opened anew lets go of what the one before left down, but for these
+        (VncDevice._take_over). Nothing once the line has lost keyboard and mouse."""
+        if self.ended or (self.authorized is not None and not self.authorized()):
+            return set(), False
+        return set(self._went), self._went_buttons > 0
 
     def _may_go(self) -> bool:
         """Whether a word that waited on its way (for the engine's next session, a console opened again) may still go:
@@ -630,11 +653,16 @@ class RfbHid(Hid):
         return self.authorized is None or self.authorized()
 
     async def _say_key(self, usage: int, down: bool) -> None:
+        if not down:
+            self._went.discard(usage)
         try:
             await self._device.press(usage, down, still=self._may_go)
         except KvmError as ex:
             if ex.code != "invalid":  # (a key with no keysym: nothing to send, and no reason to take the keyboard away)
                 raise
+            return
+        if down and usage in self.keys_down:  # (not one let go of while it waited)
+            self._went.add(usage)
 
     async def _size(self) -> tuple[int, int]:
         size = self._device.screen_size()
@@ -669,6 +697,7 @@ class RfbHid(Hid):
         if carried is not None:
             carried.update(button for button, bit in self.BITS.items() if held & bit)  # (what this word puts down: Hid._said)
         await self._device.pointer(*self._at, held, still=None if always else self._may_go)
+        self._went_buttons = held & self._buttons  # (not one let go of while this waited, nor the wheel)
         return True
 
     async def _say_place(self, x: int, y: int) -> None:
@@ -683,6 +712,7 @@ class RfbHid(Hid):
         if bit is None:
             return
         self._buttons = self._buttons | bit if down else self._buttons & ~bit
+        self._went_buttons &= self._buttons
         if down:
             await self._pointer()
             return
@@ -1865,7 +1895,7 @@ class Machine:
                 finally:
                     await hid.close()
         except (KvmError, TimeoutError, OSError):
-            pass  # the device is gone, and with it what it held down
+            pass  # the way to the device is gone (over RFB the next one lets go of it: VncDevice._take_over)
         except Exception:
             log.debug("letting go of keys and buttons failed", exc_info=True)
 

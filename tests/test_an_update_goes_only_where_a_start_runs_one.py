@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
@@ -306,6 +307,112 @@ def test_an_updates_folder_others_may_change_is_refused_with_its_own_line(github
     assert asyncio.run(update.install()) == "9.9.9" and starter.active_update(data) == updates / "9.9.9" / "qkvm"
 
 
+# --- behind a link, by the folder's own path --------------------------------------------------------
+
+def of_length(above: Path, characters: int) -> Path:
+    """A folder below `above` whose path has so many characters."""
+    path = str(above)
+    while (room := characters - len(path)) > 0:
+        path += "\\" + "d" * (room - 1 if room <= 61 else 58)  # (never one left over, which no name takes)
+    assert len(path) == characters, path
+    return Path(path)
+
+
+EVERY = r"\updates\9.9.9\qkvm\__pycache__\_version.cpython-314.pyc"  # (what every version has, once Python has written it)
+LIBRARYS = r"\updates\9.9.9\lib\library\%s.pyd" % ("n" * 80)
+
+
+def with_a_library(monkeypatch: pytest.MonkeyPatch) -> None:
+    """What is staged has a library with a long name in it, as one the version brings puts it there."""
+    after(monkeypatch, "_stage", lambda staged: placed(Path(LIBRARYS.replace(r"\updates\9.9.9", str(staged)))))
+
+
+def placed(file: Path) -> None:
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text('__version__ = "9.9.9"\n', encoding="utf-8")
+
+
+def no_trial(*args: Any, **how: Any) -> Any:
+    raise AssertionError("a trial was started")
+
+
+@windows
+@pytest.mark.parametrize("longest", [EVERY, LIBRARYS], ids=["a file every version has", "a library's file"])
+def test_behind_a_link_an_update_is_installed_as_far_as_a_start_runs_one_by_the_folders_own_path(
+    github: FakeGitHub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], longest: str
+) -> None:
+    if longest == LIBRARYS:
+        with_a_library(monkeypatch)
+    length = starter.own_folders().LONGEST - len(longest)
+    (short := of_length(tmp_path, length)).mkdir(parents=True)
+    (long := of_length(tmp_path, length + 1)).mkdir(parents=True)
+    link(tmp_path / "way", short)
+    link(tmp_path / "way on", long)
+
+    update = updater(github, tmp_path / "way")
+    asyncio.run(update.check())
+    if longest == EVERY:
+        # (Asked only. A real version's own files are longer than this. One of this alone is not unpacked so deep where Windows is
+        # not set to take long paths: while a file is written it has a name of 29 characters.)
+        update._place("9.9.9")
+    else:
+        assert asyncio.run(update.install()) == "9.9.9"
+        assert starter.held_update(tmp_path / "way") == short / "updates" / "9.9.9" / "qkvm"
+        os.close(starter.HELD.pop())
+
+    update = updater(github, tmp_path / "way on")
+    asyncio.run(update.check())
+    asked = list(github.asked)
+    with monkeypatch.context() as patched:
+        patched.setattr(update_module, "_Popen", no_trial)
+        with pytest.raises(UpdateError) as refused:
+            asyncio.run(update.install())
+    said = str(refused.value)
+    assert update.view()["state"] == "failed" and update.view()["error"] == said and update.installed is None
+    assert (github.asked == asked) == (longest == EVERY)  # (nothing downloaded where that much is known before)
+    assert [path.name for path in long.rglob("*")] == ([] if longest == EVERY else ["updates"])  # and nothing is left there
+    to = tmp_path.anchor + "qkvm"
+    to_do = f"with qKVM stopped, move that folder to a shorter path, {to} say, and {long.name}.keys beside it, which holds its storage key, to {to}.keys; then start qKVM with the new path in --data-dir"
+    why = f"{long} is reached by another path, and its own is too long: the update's files there have paths of up to 251 characters, and Windows loads no library by one of more than 250"
+    # (The words are true under an older starter too, which goes on running an update by the link: that is not safe.)
+    assert f"{why}. No update can be loaded safely from there, so nothing was installed. What to do: {to_do}. Then install the update again." in said, said
+    capfd.readouterr()
+    for file in {EVERY.replace(r"__pycache__\_version.cpython-314.pyc", "_version.py"), longest.replace("__pycache__", "x")}:
+        placed(Path(str(long) + file))
+    placed(long / "updates" / "9.9.9" / "qkvm" / "cli.py")
+    (long / "updates" / "current.json").write_text('{"version": "9.9.9", "previous": null}', encoding="utf-8")
+    shutil.rmtree(long / "updates" / "9.9.9" / "qkvm" / "x", ignore_errors=True)
+    assert starter.held_update(tmp_path / "way on") is None  # (a start says it of one that got there all the same)
+    assert f"{why}; {to_do}. This runs the version that was installed" in capfd.readouterr().err
+    shutil.rmtree(long / "updates")
+
+    # By its own path, in whatever capitals, it is installed and run as it always was; and once it is moved as it says, too.
+    for own in (tmp_path / "qkvm",) if longest == EVERY else (long, Path(str(long).swapcase()), tmp_path / "qkvm"):
+        if own.name == "qkvm":
+            os.rename(long, own)
+        update = updater(github, own)
+        asyncio.run(update.check())
+        assert asyncio.run(update.install()) == "9.9.9"
+        assert starter.held_update(own) == (own if own.name == "qkvm" else long) / "updates" / "9.9.9" / "qkvm"
+        os.close(starter.HELD.pop())
+
+
+@windows
+def test_the_path_a_folder_truly_has_is_asked_of_only_where_another_leads_to_it() -> None:
+    judged = _libs.rules().not_by_its_path
+    long = "D:\\" + "d" * 150
+    assert judged(Path("D:/way"), long, 250) is None and judged(Path("D:/way"), "\\\\?\\" + long, 254) is None
+    assert judged(Path("D:/way"), long, 251)[0] == judged(Path("D:/way"), "\\\\?\\" + long, 255)[0] == Path(long)
+    for own in (long, long.swapcase()):
+        assert judged(Path(own), long, 400) is None and judged(Path(own), "\\\\?\\" + long, 404) is None
+    assert judged(Path("\\\\?\\" + long), "\\\\?\\" + long, 404) is None  # (given whole, it is answered whole)
+    dotted = r"\\?\D:\data."  # (Windows drops the dot of a path written plainly; mklink makes no link to such a folder)
+    place, why, to_do = judged(Path("D:/way"), dotted, 100)
+    assert place == Path(dotted) and "ends in a dot or a space" in why
+    assert r"to a shorter path, D:\qkvm say, and data..keys beside it, which holds its storage key, to D:\qkvm.keys;" in to_do, to_do
+    assert r"to a shorter path, \\server\share\qkvm say, and" in judged(Path("Z:/way"), r"\\?\UNC\server\share\way" + "\\" + "d" * 150, 400)[2]
+
+
 # --- between the steps -----------------------------------------------------------------------------
 
 
@@ -403,6 +510,47 @@ def test_what_is_put_in_its_place_after_the_trial_is_not_named(
     with pytest.raises(UpdateError, match=why):
         asyncio.run(update.install())
     assert starter.pointer(data) is None and not (data / "updates" / "9.9.9").exists()
+
+
+def test_a_link_on_the_way_led_elsewhere_after_the_look_changes_nothing_of_what_is_tried_and_named(github: FakeGitHub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The link is this account's, and the folder it lies in others may rename: another one, whose link leads to theirs, is put in
+    # its place between the look and the trial's load.
+    mark, theirs = tmp_path / "it-ran", tmp_path / "theirs" / "data"
+    (tmp_path / "far" / "data").mkdir(parents=True)
+    package = theirs / "updates" / "9.9.9.tmp" / "qkvm"
+    package.mkdir(parents=True)
+    (package / "_version.py").write_text('__version__ = "9.9.9"\n', encoding="utf-8")
+    (package / "cli.py").write_text(f"open({str(mark)!r}, 'w').write('ran')\n", encoding="utf-8")
+    for folder, leads in (("shared", "far"), ("other", "theirs")):
+        (tmp_path / folder).mkdir()
+        link(tmp_path / folder / "way", tmp_path / leads)
+    update = updater(github, tmp_path / "shared" / "way" / "data")
+    asyncio.run(update.check())
+    real = update_module._Popen
+
+    def exchanged(*args: Any, **how: Any) -> Any:
+        os.rename(tmp_path / "shared", tmp_path / "away")
+        os.rename(tmp_path / "other", tmp_path / "shared")
+        return real(*args, **how)
+
+    monkeypatch.setattr(update_module, "_Popen", exchanged)
+    assert asyncio.run(update.install()) == "9.9.9"
+    assert (tmp_path / "away").exists() and not mark.exists()
+    assert starter.active_update(tmp_path / "far" / "data") == tmp_path / "far" / "data" / "updates" / "9.9.9" / "qkvm"
+    assert sorted(path.name for path in (theirs / "updates").iterdir()) == ["9.9.9.tmp"]
+
+
+def test_an_update_goes_where_the_data_folder_leads_as_it_is_installed(github: FakeGitHub, tmp_path: Path) -> None:
+    for name in ("before", "now"):
+        (tmp_path / name).mkdir()
+    way = tmp_path / "way"
+    link(way, tmp_path / "before")
+    update = updater(github, way)
+    asyncio.run(update.check())
+    os.rename(way, tmp_path / "old way")
+    link(way, tmp_path / "now")
+    assert asyncio.run(update.install()) == "9.9.9"
+    assert starter.active_update(way) is not None and list((tmp_path / "before").iterdir()) == []
 
 
 def test_no_step_by_itself_goes_round_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

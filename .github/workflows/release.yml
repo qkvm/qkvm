@@ -148,7 +148,7 @@ jobs:
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     # The tag's own Tests run took 200 minutes on 2026-12-21, when this wait gave up after 165: its jobs may wait for runners
-    # (main's run of the same commit runs beside it), a job of it may take 150 minutes, and may have waited behind one that
+    # (main's run of the same commit runs beside it), a job of it may take 165 minutes, and may have waited behind one that
     # took as long. (GitHub ends any job at 360.)
     timeout-minutes: 345
     permissions:
@@ -441,7 +441,7 @@ jobs:
         runner: [ubuntu-24.04, ubuntu-24.04-arm, windows-2025]
         python: ["3.11", "3.12", "3.13", "3.14"]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 150  # (the whole suite: 79 to 88 minutes on Windows in 0.3.1's rehearsals, and once past 90)
+    timeout-minutes: 165  # (the whole suite: 79 to 88 minutes on Windows in 0.3.1's rehearsals, reckoned at 137 to 152 for 0.6.0)
     defaults:
       run:
         shell: bash

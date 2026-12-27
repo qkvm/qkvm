@@ -369,11 +369,15 @@ def test_a_muted_kvm_and_a_pause_keep_quiet_and_what_is_still_wrong_is_told_afte
             assert paused.status_code == 200 and paused.json()["paused_until"] > time.time() + 3500
             assert admin.get("/api/v1/alerts").json()["paused_until"] == paused.json()["paused_until"]
             assert '"paused_until"' in settings_text(tmp_path / "qkvm.json")  # a restart in the middle of it does not end it
+            def held() -> tuple[str, str, bool]:
+                """The newest change of a machine in the activity log: from what, to what, and whether its alert was held back."""
+                newest = next(e for e in admin.get("/api/v1/audit").json()["entries"] if e["event"] == "alert")
+                return newest["was"], newest["state"], newest.get("held") is True
+
             loud.state.signal = False
-            time.sleep(1.0)
+            wait_until(lambda: held() == ("online", "no_signal", True), "it was not written down that the signal was lost")  # (all the same)
+            time.sleep(0.5)
             assert len(inbox.titles()) == 2
-            events = [e for e in admin.get("/api/v1/audit").json()["entries"] if e["event"] == "alert"]
-            assert (events[0]["was"], events[0]["state"], events[0]["held"]) == ("online", "no_signal", True)  # written down all the same
             # ...and when it is over, what is not as it was before is told: nothing went wrong unseen.
             assert admin.post("/api/v1/alerts/pause", json={"minutes": 0}).json()["paused_until"] is None
             wait_until(lambda: inbox.titles()[2:] == ["Build server has no video signal"], "what went wrong during the pause was never told")
@@ -383,9 +387,9 @@ def test_a_muted_kvm_and_a_pause_keep_quiet_and_what_is_still_wrong_is_told_afte
             wait_until(lambda: len(inbox.titles()) == 4, "no alert for the signal coming back")
             assert admin.post("/api/v1/alerts/pause", json={"minutes": 5}).status_code == 200
             loud.state.signal = False
-            time.sleep(0.8)
+            wait_until(lambda: held() == ("online", "no_signal", True), "it was not seen that the signal was lost")
             loud.state.signal = True
-            time.sleep(0.8)
+            wait_until(lambda: held() == ("no_signal", "online", True), "it was not seen that the signal came back")
             assert admin.post("/api/v1/alerts/pause", json={"minutes": 0}).status_code == 200
             time.sleep(0.6)
             assert len(inbox.titles()) == 4

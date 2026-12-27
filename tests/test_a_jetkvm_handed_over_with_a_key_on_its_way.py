@@ -588,10 +588,11 @@ class FakeChannel:
         self.sent.append(json.loads(text))
 
 
-def test_23_a_press_whose_own_wait_ends_as_the_wall_looks_at_the_hand_over_is_still_waited_for() -> None:
+def test_23_a_press_whose_own_wait_ends_as_the_wall_looks_at_the_hand_over_is_still_waited_for(monkeypatch: pytest.MonkeyPatch) -> None:
     # (Found by the fourth review: where the press's own wait ran out in the same turn of the loop as the wall looked,
     # and the wall's look came first, the press was neither under way any more nor yet among those given up on: the wait
     # for answers returned at once, and its answer was never heard.)
+    monkeypatch.setattr(jetkvm, "HAND_OVER_GRACE", 60.0)  # (so that no computer that stands still is taken for a wait sat out)
 
     async def main() -> None:
         loop = asyncio.get_running_loop()
@@ -606,14 +607,14 @@ def test_23_a_press_whose_own_wait_ends_as_the_wall_looks_at_the_hand_over_is_st
         session.taken = True  # its own page took the viewer meanwhile
         session.pending[number].cancel()  # its own wait ends: the call is over, and has not yet tidied up after itself
         assert number not in session.given_up
-        loop.call_later(0.3, wall._on_message, session, json.dumps({"jsonrpc": "2.0", "id": number, "result": None}))
         began = time.monotonic()
+        loop.call_later(0.3, wall._on_message, session, json.dumps({"jsonrpc": "2.0", "id": number, "result": None}))
         await wall._answers_due(session)  # as the wall's look runs it, before the call's own end
         took = time.monotonic() - began
         with pytest.raises((kvm.KvmError, asyncio.CancelledError)):
             await calling
         assert took >= 0.25, f"the wait for answers returned after {took:.3f} s, before the press's answer"
-        assert took < 1.0, f"the wait for answers sat out {took:.3f} s after the press's answer"
+        assert took < 30, f"the wait for answers sat out {took:.3f} s after the press's answer"
         assert session.given_up == {}
         lets_go = [said for said in channel.sent if said["params"] == NOTHING]
         assert len(lets_go) == 2, channel.sent  # (as its wait ended, and in turn after its answer)
@@ -690,10 +691,11 @@ def test_25_a_status_read_cut_off_by_the_tile_being_closed_is_no_answer(monkeypa
 
 
 @pytest.mark.parametrize("by", ["a question's own wait running out", "an answer in the same turn as its own wait ending", "the channel closing"])
-def test_26_the_wait_after_a_hand_over_ends_as_soon_as_nothing_more_is_owed(by: str) -> None:
+def test_26_the_wait_after_a_hand_over_ends_as_soon_as_nothing_more_is_owed(monkeypatch: pytest.MonkeyPatch, by: str) -> None:
     # (The fourth review's second look: each change that can end the wait wakes it; and an answer that came in the same
     # turn of the loop as its call's own wait ran out is heard, not taken for a press given up on, which nothing would
     # answer again: the wait sat out its whole grace.)
+    monkeypatch.setattr(jetkvm, "HAND_OVER_GRACE", 60.0)  # (so that no computer that stands still is taken for a wait sat out)
 
     async def main() -> None:
         loop = asyncio.get_running_loop()
@@ -727,7 +729,7 @@ def test_26_the_wait_after_a_hand_over_ends_as_soon_as_nothing_more_is_owed(by: 
         calling.cancel()  # (whatever is left of it)
         with contextlib.suppress(kvm.KvmError, asyncio.CancelledError):
             await calling
-        assert 0.2 <= took < 1.0, f"the wait ended after {took:.3f} s"
+        assert 0.2 <= took < 30, f"the wait ended after {took:.3f} s"
         assert session.given_up == {}, session.given_up
 
     asyncio.run(main())

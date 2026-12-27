@@ -175,6 +175,59 @@ def test_another_walls_backups_in_the_folder_are_left_alone_and_said(tmp_path: P
         assert admin.post("/api/v1/backups/verify").json()["name"] == mine[0].name  # (its own latest, not another key's)
 
 
+def test_files_that_are_no_backups_are_said_in_the_log_once(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    folder = tmp_path / "backups"
+
+    def said() -> list[str]:
+        return [record.getMessage() for record in caplog.records if "neither counted nor removed" in record.getMessage()]
+
+    with wall(tmp_path / "data") as admin, caplog.at_level("INFO", logger="qkvm"):
+        made_key(admin)
+        set_up(admin, folder, keep=1)
+        mark = admin.core.store.backups.key_id
+        assert admin.post("/api/v1/backups/run").json()["ok"] is True and said() == []
+        planted = [folder / f"qkvm-backup-{mark}-20260101-03000{number}{backup.SUFFIX}" for number in range(3)]
+        for path in planted[:2]:
+            path.write_bytes(b"")
+        for _ in range(3):
+            assert admin.post("/api/v1/backups/run").json()["ok"] is True
+        assert len(said()) == 1 and said()[0].startswith(f"2 file(s) in {folder} "), said()  # (not at every run)
+        assert "delete" in said()[0] and all(path.name in said()[0] for path in planted[:2])  # (which, and what to do about it)
+        planted[2].write_bytes(b"")
+        for _ in range(2):
+            assert admin.post("/api/v1/backups/run").json()["ok"] is True
+        assert len(said()) == 2 and said()[1].startswith("3 file(s) "), said()  # (and again where there are more)
+        planted[0].unlink()
+        (folder / planted[0].name.replace("030000", "040000")).write_bytes(b"")
+        assert admin.post("/api/v1/backups/run").json()["ok"] is True
+        assert len(said()) == 3 and "040000" in said()[2]  # (or others)
+        planted = [path for path in folder.iterdir() if path.name not in [admin.core.store.backups.last_name]]
+        assert all(path.exists() for path in planted)
+
+
+def test_nothing_that_was_not_looked_into_is_said_to_be_deleted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """More files than a run looks into, all with names later than the wall's own backup, which is then beyond them."""
+    monkeypatch.setattr(backup, "MOST_LOOKED_INTO", 2)
+    folder = tmp_path / "backups"
+    with wall(tmp_path / "data") as admin, caplog.at_level("INFO", logger="qkvm"):
+        made_key(admin)
+        set_up(admin, folder, keep=1)
+        assert admin.post("/api/v1/backups/run").json()["ok"] is True
+        own = folder / admin.core.store.backups.last_name
+        planted = [own.with_name(own.name.replace(backup.SUFFIX, f"-{number}{backup.SUFFIX}")) for number in (7, 8, 9)]
+        for path in planted:
+            path.write_bytes(b"")
+        time.sleep(1.05)  # (a name a second)
+        caplog.clear()
+        assert admin.post("/api/v1/backups/run").json()["ok"] is True
+    said = [record.getMessage() for record in caplog.records if record.levelname == "WARNING"]
+    assert own.exists() and all(path.exists() for path in planted)
+    assert len(said) == 2 and all(line.startswith(f"2 file(s) in {folder} ") for line in said), said
+    assert "delete" in said[0] and planted[1].name in said[0] and planted[2].name in said[0], said
+    assert "delete" not in said[1] and "not looked into" in said[1], said
+    assert not [line for line in said if own.name in line or planted[0].name in line], said
+
+
 def test_a_run_by_the_clock_at_its_hour(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(server, "BACKUP_LOOK", 0.05)
     folder = tmp_path / "backups"
@@ -388,6 +441,30 @@ def test_only_one_run_at_a_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch)
         assert admin.get("/api/v1/backups").json()["running"] is True
         wait_until(lambda: not admin.get("/api/v1/backups").json()["running"], "the run ended")
         assert len(backup.listed(tmp_path / "backups")) == 1
+
+
+@pytest.mark.parametrize("first", ["made", "failed"])
+def test_back_up_now_works_right_after_a_backup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, first: str) -> None:
+    # (Beside a busy computer, 0.6.0.) "Back up now" sent as soon as the run before was said to have ended was refused, "A backup
+    # is being made just now": the end was said a moment before the folder was given back.
+    from tests.test_backup_file import slow_after_saying_an_end
+
+    real = backup.make
+
+    def failing(*given: Any, **said: Any) -> Any:
+        raise OSError(28, "No space left on device")
+
+    with wall(tmp_path / "data") as admin:
+        made_key(admin)
+        set_up(admin, tmp_path / "backups")
+        slow_after_saying_an_end(monkeypatch, 3.0)  # (longer than the wall takes to keep and say how a run ended)
+        if first == "failed":
+            monkeypatch.setattr(backup, "make", failing)
+        before = admin.post("/api/v1/backups/run")
+        assert (before.status_code, before.json().get("ok")) == (200, first == "made"), before.text
+        monkeypatch.setattr(backup, "make", real)
+        again = admin.post("/api/v1/backups/run")  # (at once: no wait before it)
+        assert (again.status_code, again.json().get("ok")) == (200, True), again.text
 
 
 def test_a_run_cut_off_by_its_bound_has_none_beside_it_and_its_late_end_is_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

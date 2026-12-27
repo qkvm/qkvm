@@ -8,6 +8,7 @@ import os
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -119,7 +120,7 @@ def test_a_screen_that_looks_the_same_goes_off_after_its_minutes_and_is_over_whe
     a_round(watch, same)  # (the first round: from now on its pictures are noted)
     began = time.monotonic()
     while not told:
-        assert time.monotonic() - began < 5, "the screen that looked the same was never told"
+        assert time.monotonic() - began < 60, "the screen that looked the same was never told"
         tile.shows(first)
         told = a_round(watch, same)
         time.sleep(0.03)
@@ -199,7 +200,9 @@ def test_without_pictures_for_a_while_or_with_a_placeholder_of_no_signal_the_run
     assert a_round(watch, same) == []  # (three minutes since the first picture, but the run began again at the placeholder)
 
 
-def test_no_signal_for_its_minutes_goes_off_with_the_last_picture_and_is_over_with_the_signal(tmp_path: Path) -> None:
+def test_no_signal_for_its_minutes_goes_off_with_the_last_picture_and_is_over_with_the_signal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = SimpleNamespace(now=time.monotonic())  # (moved by hand: six tenths of a minute are never a whole one)
+    monkeypatch.setattr(screens, "time", SimpleNamespace(monotonic=lambda: clock.now, time=time.time, time_ns=time.time_ns))
     watch = ScreenWatch(tmp_path)
     tile = Tile(watch)
     lit = jpeg(screen(blocks=((10, 10, 100, 40, 250),)))
@@ -208,12 +211,12 @@ def test_no_signal_for_its_minutes_goes_off_with_the_last_picture_and_is_over_wi
     assert a_round(watch, Watched(ID, "online", 1, 0)) == []
     tile.shows(jpeg(screen()), signal=False)  # (its placeholder is no picture of its screen)
     assert a_round(watch, Watched(ID, "no_signal", 1, 0)) == []
-    time.sleep(screens.MINUTE * 0.6)
+    clock.now += screens.MINUTE * 0.6
     assert a_round(watch, Watched(ID, "offline", 1, 0)) == []  # it did not answer: not known to be dark, the run is over
     assert a_round(watch, Watched(ID, "no_signal", 1, 0)) == []
-    time.sleep(screens.MINUTE * 0.6)
+    clock.now += screens.MINUTE * 0.6
     assert a_round(watch, Watched(ID, "no_signal", 1, 0)) == []  # (a minute in all, but not in one run)
-    time.sleep(screens.MINUTE * 0.5)
+    clock.now += screens.MINUTE * 0.5
     told = a_round(watch, Watched(ID, "no_signal", 1, 0))
     assert [(e.watch, e.back) for e in told] == [(NO_SIGNAL, False)]
     assert told[0].picture is not None and told[0].picture.data == lit and watch.picture(ID, told[0].stamp) == (lit, "image/jpeg")

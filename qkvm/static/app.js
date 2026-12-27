@@ -165,6 +165,7 @@ const SETUP_PATIENCE = 240000;  // ms
 // An addition is waited for as long as a slow server controller takes to be told apart and signed in to (more than
 // the usual 30 s on a real one: the wall added it while the page said it took too long, and it was added again).
 const ADD_PATIENCE = 180000;  // ms
+const CODE_PATIENCE = 60000;  // ms: a KVM's two-factor code (it is asked whether it is there first, and may take its time to say no)
 // Find KVMs asks every address of a network, 64 at once, and most of them answer nothing: each 64 take four seconds, and a
 // tailnet's machines come on top (a real one took 40 s: the wall found 15 KVMs, and the page had said it took too long).
 const FIND_PATIENCE = 180000;  // ms
@@ -173,7 +174,7 @@ const FIND_PATIENCE = 180000;  // ms
 // (`can`), and every code the wall answers with: read from one file, static/words.json, which the other
 // programs that talk to a wall are built from, so that none of them says a thing another way. Filled once,
 // before anything is drawn (boot); until then each part is empty.
-const WORDS = { states: {}, server_states: {}, codes: {}, refusals: {}, kinds: {}, can: {} };
+const WORDS = { states: {}, server_states: {}, code_states: {}, codes: {}, refusals: {}, kinds: {}, can: {} };
 
 async function loadWords() {
   let reply;
@@ -1114,6 +1115,9 @@ async function applyNetwork(values) {
 
 // --- adding and editing devices ---------------------------------------------------------------
 
+const ASKS_FOR_CODE = 'This KVM asks for a two-factor code';
+const ASKS_FOR_CODE_HINT = 'For a KVM with two-factor login switched on. qKVM then never sends the password alone: somebody types the code from the authenticator app when one is needed.';
+
 function addDevicesForm(onAdded) {
   const addresses = h('textarea', { rows: 4, required: true, spellcheck: false, placeholder: '192.168.1.20\n192.168.1.21' });
   const username = h('input', { type: 'text', value: 'admin', autocomplete: 'off', required: true });
@@ -1121,6 +1125,16 @@ function addDevicesForm(onAdded) {
   const { el: passwordBox, input: password } = passwordField('Password', { autocomplete: 'new-password' },
     'Leave empty only for a JetKVM or a VNC server that has no password.');
   const groupName = groupInput('');
+  // A KVM with two-factor login on: its password never goes out alone, and the code typed here goes with it. For one address:
+  // of several, nothing says whose code it is, and each is asked for in its line under the form.
+  const asksForCode = h('input', { type: 'checkbox' });
+  const code = kvmCodeInput();
+  code.disabled = true;
+  asksForCode.addEventListener('change', () => {
+    code.disabled = !asksForCode.checked;
+    code.value = '';
+    if (asksForCode.checked) code.focus();
+  });
   // What the addresses name. A KVM or a server is asked what it is; a VNC server speaks no HTTP and is not asked.
   const what = h('select', { 'aria-label': 'What to add' },
     h('option', { value: 'auto' }, 'KVMs, servers and Intel AMT PCs (told apart automatically)'),
@@ -1139,6 +1153,9 @@ function addDevicesForm(onAdded) {
     username.placeholder = what.value === 'proxmox' ? 'user@pve!wall' : '';
     if (what.value === 'proxmox' && username.value === 'admin') username.value = '';
     if (what.value !== 'proxmox' && !username.value) username.value = 'admin';
+    // (Neither a VNC server nor a Proxmox has such a login.)
+    if (what.value !== 'auto' && asksForCode.checked) asksForCode.click();  // (while it can still be pressed)
+    asksForCode.disabled = what.value !== 'auto';
   });
   const results = h('ul', { class: 'results' });
   const submit = h('button', { type: 'submit', class: 'primary' }, 'Check and add');
@@ -1200,9 +1217,17 @@ function addDevicesForm(onAdded) {
     found.hidden = false;
   }));
 
+  // A KVM that needs a two-factor code for what was just tried: asked for, and tried `again` with it, once.
+  function askForCode(ex, row, name, again, ...others) {
+    if (!WANTS_A_CODE.includes(ex.code)) return false;
+    row.className = 'ask';
+    row.append(h('button', { type: 'button', onclick: () => codeDialog(name, given => { again(given); }) }, 'Type the code'), ...others);
+    return true;
+  }
+
   // A KVM the search found somewhere else than the wall has it: its tile is given the new address, and
   // nothing else about it changes. The password saved for it is used; none is typed.
-  async function relocate(entry, row) {
+  async function relocate(entry, row, given) {
     const text = $('span', row);
     for (const button of row.querySelectorAll('button')) button.remove();
     text.textContent = `${entry.known_as}: checking ${entry.address}...`;
@@ -1211,7 +1236,7 @@ function addDevicesForm(onAdded) {
       if (!there) throw new ApiError(`${entry.known_as} is no longer on the wall`, 'not_found', 404);
       await api('PUT', `api/v1/devices/${there.id}`, {
         name: there.name, url: entry.url, username: there.username || 'admin', password: '',
-        open_url: there.custom_open_url || '', tls: there.tls, group: there.group || '',
+        open_url: there.custom_open_url || '', tls: there.tls, group: there.group || '', code: given,
       });
       row.className = 'ok';
       text.textContent = `${entry.known_as} now uses ${entry.address}`;
@@ -1219,16 +1244,20 @@ function addDevicesForm(onAdded) {
     } catch (ex) {
       row.className = 'bad';
       text.textContent = `${entry.known_as}: ${ex.message}`;
+      if (askForCode(ex, row, entry.known_as, another => relocate(entry, row, another))) return;
       row.append(h('button', { type: 'button', onclick: () => relocate(entry, row) }, 'Try again'));
     }
   }
 
   // What is typed in the form now. Each line of the results keeps what it was first sent with, and its buttons send that: by
   // the time one is pressed, the form may hold the password of the next KVM, which is none of this one's.
-  const typedNow = () => ({ username: username.value, password: password.value, group: groupName.value, kind: what.value });
+  // (A two-factor code is not one of these: it is good for the one press it was typed for.)
+  const typedNow = () => ({
+    username: username.value, password: password.value, group: groupName.value, kind: what.value, two_factor: asksForCode.checked || undefined,
+  });
 
   // "Use this address instead": the tile that is there already is given the address just typed.
-  async function moveTo(twin, url, row, typed) {
+  async function moveTo(twin, url, row, typed, given) {
     const text = $('span', row);
     for (const button of row.querySelectorAll('button')) button.remove();
     text.textContent = `${url}: checking...`;
@@ -1238,8 +1267,8 @@ function addDevicesForm(onAdded) {
       const there = tiles.get(twin.id)?.device || (await api('GET', 'api/v1/wall')).devices.find(device => device.id === twin.id);
       if (!there) throw new ApiError(`${twin.name} is no longer on the wall`, 'not_found', 404);
       await api('PUT', `api/v1/devices/${twin.id}`, {
-        url, username: typed.username, password: typed.password,
-        group: there.group || '', open_url: there.custom_open_url || '',
+        url, username: typed.username, password: typed.password, two_factor: typed.two_factor,
+        group: there.group || '', open_url: there.custom_open_url || '', code: given,
       });
       row.className = 'ok';
       text.textContent = `${twin.name} now uses ${url}`;
@@ -1247,17 +1276,18 @@ function addDevicesForm(onAdded) {
     } catch (ex) {
       row.className = 'bad';
       text.textContent = `${url}: ${ex.message}`;
+      askForCode(ex, row, twin.name, another => moveTo(twin, url, row, typed, another));
     }
   }
 
-  async function add(url, row, typed, force, keepBoth = false) {
+  async function add(url, row, typed, force, keepBoth = false, given = undefined) {
     const text = $('span', row);
     row.className = '';
     text.textContent = `${url}: checking...`;
     for (const button of row.querySelectorAll('button')) button.remove();
     try {
-      const { device, about } = await api('POST', 'api/v1/devices', {
-        url, ...typed, force, keep_both: keepBoth,
+      const { device, about, note } = await api('POST', 'api/v1/devices', {
+        url, ...typed, force, keep_both: keepBoth, code: given,
       }, ADD_PATIENCE);
       const model = [about.model, about.version].filter(Boolean).join(' ');
       row.className = 'ok';
@@ -1265,7 +1295,8 @@ function addDevicesForm(onAdded) {
       // brackets with what it is, as the Desktop App says it: "name added (model, over plain HTTP)".
       const plain = String(device.url || '').startsWith('http://') ? 'over plain HTTP' : '';
       const more = [model, plain].filter(Boolean).join(', ');
-      text.textContent = `${device.name} added${more ? ` (${more})` : ''}`;
+      // (`note`: it was added, and a two-factor code typed with it did not sign qKVM in.)
+      text.textContent = `${device.name} added${more ? ` (${more})` : ''}${note ? `. ${note}` : ''}`;
       onAdded();
       return true;
     } catch (ex) {
@@ -1286,11 +1317,15 @@ function addDevicesForm(onAdded) {
         // names is offered. Never taken by itself: where a redirect points is not for qKVM to send a password to unasked.
         row.className = 'ask';
         text.textContent = `${url}: ${ex.message}.`;
+        // (Without a code typed for this press: one is good for the press it was typed for, and for no other.)
         row.append(h('button', { type: 'button', onclick: () => add(instead, row, typed, force, keepBoth) }, `Use ${instead}`));
         return true;
       }
       row.className = 'bad';
       text.textContent = `${url}: ${ex.message}`;
+      // (Whoever has not its phone at hand puts it on the wall as it is: it is asked for there, of anybody who may act on it.)
+      if (askForCode(ex, row, url, another => add(url, row, typed, force, keepBoth, another),
+        h('button', { type: 'button', onclick: () => add(url, row, typed, true, keepBoth) }, 'Add anyway'))) return true;
       // Worth saving anyway only when the device simply couldn't be reached right now. (Not where it answers
       // and signs nobody in: an address that is no KVM at all does that, and would be sent the password from then on.)
       if (CANNOT_BE_REACHED.includes(ex.code)) {
@@ -1353,6 +1388,8 @@ function addDevicesForm(onAdded) {
       event.preventDefault();
       const list = [...new Set(addresses.value.split(/[\s,;]+/).filter(Boolean))];
       const typed = typedNow();
+      const given = list.length === 1 && code.value ? code.value : undefined;
+      code.value = '';
       busy(submit, async () => {
         const failed = [];
         for (const url of list) {
@@ -1361,7 +1398,7 @@ function addDevicesForm(onAdded) {
           const row = h('li', {}, h('span', {}));
           row.dataset.url = url;
           results.append(row);
-          if (!(await (typed.kind === 'proxmox' ? fromProxmox(url, row, typed) : add(url, row, typed, false)))) failed.push(url);
+          if (!(await (typed.kind === 'proxmox' ? fromProxmox(url, row, typed) : add(url, row, typed, false, false, given)))) failed.push(url);
         }
         addresses.value = failed.join('\n');
         addresses.required = failed.length > 0;
@@ -1376,6 +1413,8 @@ function addDevicesForm(onAdded) {
     h('div', { class: 'row' },
       field('User name', username, 'A JetKVM and a VNC server have none; it is ignored there. For Proxmox: the API token\'s ID, and its secret as the password.'),
       passwordBox),
+    check(asksForCode, ASKS_FOR_CODE, ASKS_FOR_CODE_HINT),
+    field('Two-factor code', code, 'Six digits from the authenticator app. Used once, and not kept.'),
     field('Group', groupName, 'Optional: a rack, a room, a customer. The wall can show one group at a time.'),
     h('p', { class: 'muted' },
       'Each one is contacted to check the login. Its certificate is remembered, so qKVM will refuse to send the password to anything else at that address.'),
@@ -1435,6 +1474,15 @@ function editDeviceDialog(device, onDone) {
     const dark = minutesBox(device.no_signal_minutes);
     const same = minutesBox(device.unchanged_minutes);
     const minutesOf = box => (box.value.trim() === '' ? 0 : Number(box.value));
+    // Whether its own login asks for a two-factor code: a KVM's with the kvmd interface.
+    const isKvm = device.kind === 'kvmd';
+    const asksForCode = h('input', { type: 'checkbox', checked: device.two_factor === true });
+    const code = kvmCodeInput();
+    code.disabled = !asksForCode.checked;
+    asksForCode.addEventListener('change', () => {
+      code.disabled = !asksForCode.checked;
+      code.value = '';
+    });
     const error = h('p', { class: 'error', hidden: true });
     const save = h('button', { type: 'submit', class: 'primary' }, 'Save');
     const saveAnyway = h('button', { type: 'button', hidden: true }, 'Save without checking');
@@ -1446,13 +1494,17 @@ function editDeviceDialog(device, onDone) {
       error.hidden = true;
       saveAnyway.hidden = true;  // offered again only for what is refused now
       useInstead.hidden = true;
+      const typed = isKvm && code.value ? code.value : undefined;
+      code.value = '';  // (good for one try)
+      let saved;
       try {
-        await api('PUT', `api/v1/devices/${device.id}`, {
+        saved = await api('PUT', `api/v1/devices/${device.id}`, {
           name: name.value, url: url.value, username: username.value, password: password.value,
           open_url: openUrl.value, tls: tls.value, group: groupName.value, alerts: tell.checked, force,
           fingerbot_strength: hasBot ? strength.value : undefined,
           no_signal_minutes: watchable ? minutesOf(dark) : undefined,
           unchanged_minutes: watchable ? minutesOf(same) : undefined,
+          two_factor: isKvm ? asksForCode.checked : undefined, code: typed,
         });
       } catch (ex) {
         error.textContent = ex.message;
@@ -1461,7 +1513,10 @@ function editDeviceDialog(device, onDone) {
         // there), as long as nothing about how it is signed in to was changed: a tile in that state can still be given another
         // name or group. (The wall saves such a KVM unchecked only so: the independent review of 0.3.2, L1.)
         const asItWas = url.value.trim() === device.url && username.value === device.username && !password.value;
-        saveAnyway.hidden = !(CANNOT_BE_REACHED.includes(ex.code) || (['no_sign_in', 'https_only'].includes(ex.code) && asItWas));
+        // One that needs a two-factor code can be saved without (a password typed is then tried with the next code).
+        const later = WANTS_A_CODE.includes(ex.code) && (asItWas || password.value !== '');
+        saveAnyway.hidden = !(CANNOT_BE_REACHED.includes(ex.code) || (['no_sign_in', 'https_only'].includes(ex.code) && asItWas) || later);
+        if (WANTS_A_CODE.includes(ex.code) && !code.disabled) code.focus();
         const instead = ex.code === 'https_only' && ex.data?.use;
         if (instead) {
           useInstead.textContent = `Use ${instead}`;
@@ -1471,7 +1526,8 @@ function editDeviceDialog(device, onDone) {
         return;
       }
       close();
-      toast(`${name.value} saved`, 'ok');
+      // (`note`: what the wall has to say of it, for one that a code typed with it did not sign qKVM in.)
+      toast(saved.note ? `${name.value} saved. ${saved.note}` : `${name.value} saved`, saved.note ? 'info' : 'ok');
       onDone();
     };
     saveAnyway.addEventListener('click', () => busy(saveAnyway, () => send(true)));
@@ -1483,7 +1539,7 @@ function editDeviceDialog(device, onDone) {
     });
     // It is offered for what was refused, as it was sent. Left on show, it saved unchecked whatever was
     // typed after: another address and a password for it, which then went there every five minutes.
-    for (const box of [url, username, password, tls]) box.addEventListener('input', () => { saveAnyway.hidden = true; });
+    for (const box of [url, username, password, tls, asksForCode]) box.addEventListener('input', () => { saveAnyway.hidden = true; });
     url.addEventListener('input', () => { useInstead.hidden = true; });  // (offered for the address it was refused at)
 
     body.append(h('form', { onsubmit: event => { event.preventDefault(); busy(save, () => send(false)); } },
@@ -1492,6 +1548,9 @@ function editDeviceDialog(device, onDone) {
       h('div', { class: 'row' },
         !NO_USER_NAME.includes(device.kind) && field(token ? 'API token ID' : 'User name', username),
         passwordBox),
+      isKvm && check(asksForCode, ASKS_FOR_CODE, ASKS_FOR_CODE_HINT),
+      isKvm && field('Two-factor code', code,
+        'Six digits from the authenticator app, needed only where qKVM has to sign in again. Used once, and not kept.'),
       field('Group', groupName, 'Optional: a rack, a room, a customer. The wall can show one group at a time.'),
       field('Console link', openUrl,
         'Where "Open console" goes. Set it if you view the wall from somewhere the address above is not reachable.'),
@@ -1585,9 +1644,9 @@ function removeSelected(ids) {
     const summary = h('p', { role: 'status' }, many ? `These ${targets.length} KVMs are taken off the wall:` : 'This KVM is taken off the wall:');
     const asked = [
       h('ul', { class: 'targets' }, targets.map(tile =>
-        h('li', { dataset: { state: tile.state } },
+        markState(h('li', {},
           h('span', { class: 'dot' }), tile.device.name, h('span', { class: 'muted' }, tile.device.host),
-          h('span', { class: 'muted' }, stateLabel(tile.state, tile.status) || tile.state)))),
+          h('span', { class: 'muted' }, stateLabel(tile.state, tile.status, tile.view) || tile.state)), tile.state, tile.status, tile.view))),
       h('div', { class: 'note warn' }, many
         ? 'Their saved passwords and their history go with them, for good: this cannot be undone. The machines themselves are not touched.'
         : 'Its saved password and its history go with it, for good: this cannot be undone. The machine itself is not touched.'),
@@ -1809,11 +1868,11 @@ function confirmRun(targets, spec) {
         spec.warning && h('div', { class: 'note warn' }, spec.warning),
         many && h('ul', { class: 'targets' }, targets.map(pick => {
           const tile = tiles.get(pick.id) || pick.tile;  // (how it is now; what it is, as it was picked)
-          return h('li', { dataset: { state: tile.state } },
+          return markState(h('li', {},
             h('span', { class: 'dot' }), pick.name, h('span', { class: 'muted' }, pick.host),
             sendsKeys(spec) && pick.port && h('span', { class: 'muted' }, pick.port),
             unnamed(pick, spec) && h('span', { class: 'muted' }, 'computer on screen not known: not sent'),
-            h('span', { class: 'muted' }, stateLabel(tile.state, tile.status) || tile.state));
+            h('span', { class: 'muted' }, stateLabel(tile.state, tile.status, tile.view) || tile.state)), tile.state, tile.status, tile.view);
         })),
         needsTick && check(agree, `Yes, do this on all ${targets.length} machines`),
         many && h('label', { class: 'field' }, h('span', {}, 'In the order shown'), pace),
@@ -2328,6 +2387,24 @@ async function openSignedIn(event, tile) {
 
 // The action menu for one KVM (an id) or for several (an array of ids).
 const menusWaiting = new Set();  // the selections whose menu waits for the page's first word of their machines
+// Firmware with publicly known holes (`firmware` in a machine's status, which only an admin is sent): what to do, in the machine's
+// own box and nowhere else, as a plain note. What is to be done before an update comes before the update. What is known opens in
+// a box of its own, so that the buttons under the note stay where they are.
+function firmwareNote(told) {
+  if (!told) return null;
+  const source = hole => h('a', { href: hole.source, target: '_blank', rel: 'noopener noreferrer' }, `Read more at ${new URL(hole.source).host}`);
+  return h('div', { class: 'note firmware' },
+    h('p', {}, 'This firmware has publicly known holes.'),
+    told.holes.filter(hole => hole.first).map(hole => h('p', {}, hole.first, ' ', source(hole))),
+    h('p', {}, told.update_to ? `Update it to ${told.update_to} or later. ${told.how}` : 'qKVM knows of no version without them yet: ask its maker.'),
+    h('button', {
+      type: 'button',
+      onclick: () => openDialog('What is known of this firmware', body => body.append(h('ul', { class: 'holes' }, told.holes.map(hole => h('li', {},
+        h('p', {}, hole.says),
+        h('p', { class: 'muted' }, hole.known_as.join(', '), ' ', source(hole))))))),
+    }, 'What is known'));
+}
+
 async function actionsDialog(target) {
   let ids = (Array.isArray(target) ? target : [target]).filter(id => tiles.has(id));
   if (!ids.length) return;
@@ -2409,7 +2486,8 @@ async function actionsDialog(target) {
       const certProblem = [view.error?.code, status?.error?.code].some(code => code === 'cert_mismatch' || (code === 'cert_invalid' && device.tls === 'pinned'));
       head.push(
         h('p', { class: 'muted' }, [device.host, status?.about?.model, status?.about?.version].filter(Boolean).join(' · ')),
-        state !== 'online' && h('div', { class: 'note warn' }, message || stateLabel(state, status)),
+        firmwareNote(status?.firmware),
+        state !== 'online' && h('div', { class: 'note warn' }, message || stateLabel(state, status, view)),
         canDo(single, 'fingerbot') && status?.fingerbot?.low && h('div', { class: 'note warn' },
           `The battery of its Fingerbot is low (${status.fingerbot.battery} %). A press may fail: charge it.`),
         device.kind === 'jetkvm' && h('p', { class: 'muted' },
@@ -2677,10 +2755,86 @@ function forgotDialog() {
 
 // --- two-factor sign-in ----------------------------------------------------------------------------
 
-function codeInput() {
+function codeInput(more = {}) {
   return h('input', {
-    type: 'text', inputMode: 'numeric', autocomplete: 'one-time-code', maxLength: 7, spellcheck: false, placeholder: '123 456',
+    type: 'text', inputMode: 'numeric', autocomplete: 'one-time-code', maxLength: 7, spellcheck: false, placeholder: '123 456', ...more,
   });
+}
+
+// For a KVM's own code. Not marked as a code for this page: a password manager or a phone would offer the one of the account that is
+// signed in to qKVM, and it would go to the KVM.
+const kvmCodeInput = (more = {}) => codeInput({ autocomplete: 'off', ...more });
+
+// The box a KVM's two-factor code is typed in: for one that asks for a code with every sign-in, and is on the wall or being put there.
+// `send` is handed what was typed, and throws what was said against it: that stands where the explanation stood, and the box stays as
+// it is, empty, for the next code (a code is good for one try). Without a throw, the box closes.
+const WANTS_A_CODE = ['code_needed', 'code_refused'];  // what a KVM's sign-in is refused with where the next code may help
+
+function codeDialog(name, send) {
+  return openDialog(`Sign in to ${name}`, (body, close) => {
+    const code = kvmCodeInput({ required: true });
+    const said = h('p', { class: 'code-said', role: 'status' },
+      'This KVM asks for a two-factor code. Type the one its authenticator app shows now. It signs in the whole wall, and is not kept.');
+    const go = h('button', { type: 'submit', class: 'primary' }, 'Sign in');
+    body.append(h('form', {
+      onsubmit: event => {
+        event.preventDefault();
+        const typed = code.value;
+        code.value = '';
+        busy(go, async () => {
+          try {
+            await send(typed);
+          } catch (ex) {
+            said.textContent = ex.message;
+            said.classList.add('error');
+            code.focus();
+            return;
+          }
+          close();
+        });
+      },
+    }, said, field('Two-factor code', code),
+      h('div', { class: 'actions' }, h('button', { type: 'button', onclick: close }, 'Cancel'), go)));
+    code.focus();
+  });
+}
+
+// Signs the wall in to a KVM on it. One person's code does it for everybody, so the box of whoever is second goes by itself
+// (settleCodeBoxes): there is nothing to type any more. `needed`: a status said since that a code is needed, which the next one can end.
+const codeBoxes = new Map();  // open box -> { id, name, needed, sending }
+
+function typeCode(device) {
+  const box = { id: device.id, name: device.name, needed: false, sending: false };
+  const dialog = codeDialog(device.name, async code => {
+    box.sending = true;
+    try {
+      await api('POST', `api/v1/devices/${device.id}/code`, { code, target: device.target }, CODE_PATIENCE);
+    } catch (ex) {
+      lookAgainAfter(ex);
+      if (!dialog.open) toast(`${device.name}: ${ex.message}`, 'error');
+      throw ex;
+    } finally {
+      box.sending = false;
+    }
+    box.needed = false;
+    toast(`${device.name} is signed in`, 'ok');
+    shownAnew(device.id);
+    lookAgainSoon();
+  });
+  codeBoxes.set(dialog, box);
+  dialog.addEventListener('close', () => codeBoxes.delete(dialog));
+  watchPicks(dialog, [{ id: device.id, target: device.target, keys: false }]);
+}
+
+function settleCodeBoxes() {
+  for (const [dialog, box] of codeBoxes) {
+    const status = tiles.get(box.id)?.status;
+    if (status?.error?.code === 'code_needed') box.needed = true;
+    else if (box.needed && !box.sending && ['online', 'no_signal'].includes(status?.state)) {
+      dialog.close();
+      toast(`${box.name} is signed in`, 'ok');  // (not by whom: the answer to a code typed right here may have been lost)
+    }
+  }
 }
 
 // Asks for the account's own password, then hands it to `then`, which may throw to show a message.
@@ -3634,14 +3788,22 @@ const PUSH_LIMITS = 'Alerts on a phone: the wall has to be reached over HTTPS, w
 const DESTINATION_HINTS = {
   email: 'Mail through your own mail server, or Gmail with an app password: STARTTLS on port 587, or TLS on 465.',
   resend: 'Mail through Resend, by its API key. The sender has to be of a domain you verified there.',
+  m365: 'Mail from one mailbox of Microsoft 365, sent by an application of yours that may do nothing else. The guide has the steps in Microsoft Entra and Exchange Online.',
   slack: 'A Slack incoming webhook (Apps, Incoming Webhooks), or a service that takes Slack\'s messages.',
   teams: 'A Teams Workflows webhook (Workflows, "Post to a channel when a webhook request is received"). The retired Office 365 connectors take nothing any more.',
+  googlechat: 'A webhook of a Google Chat space (the space\'s menu, Apps & integrations, Webhooks). The account has to be one of Google Workspace.',
   telegram: 'A bot (from BotFather) and the chat it writes to: its number, -100... for a group or a channel, or a channel\'s @name.',
   discord: 'A Discord webhook (Server Settings, Integrations, Webhooks).',
+  matrix: 'A room of a Matrix server: the homeserver, the access token of an account that has joined the room, and the room\'s ID. Sent without end-to-end encryption.',
   pagerduty: 'An integration of the Events API v2 on a PagerDuty service: its routing key. A problem opens an incident, "back to normal" resolves it.',
+  pushover: 'Pushover, on phones and desktops: the API token of an application you make there, and your user key or the key of a group.',
   ntfy: 'An ntfy topic: on ntfy.sh, or on a server of your own, with an access token where it asks for one.',
+  gotify: 'A Gotify server of your own: its address, and the token of an application you make there (Apps, not Clients).',
   webhook: 'Any address that takes a JSON POST. Each alert is signed by the Standard Webhooks scheme, with a secret shown once.',
 };
+// What the box calls a kind's address and its token, where not "Address" and "Access token".
+const DESTINATION_ADDRESS = { matrix: 'Homeserver address', gotify: 'Server address' };
+const DESTINATION_TOKEN = { gotify: 'Application token' };
 const LEVEL_NAMES = { info: 'Everything', warning: 'Warnings and worse', error: 'Errors and worse', critical: 'Critical only' };
 const DAY_NAMES = { mon: 'Mon', tue: 'Tue', wed: 'Wed', thu: 'Thu', fri: 'Fri', sat: 'Sat', sun: 'Sun' };
 const REMIND_NAMES = { 0: 'Never', 30: 'Every 30 minutes', 60: 'Every hour', 120: 'Every 2 hours', 240: 'Every 4 hours', 480: 'Every 8 hours', 1440: 'Once a day' };
@@ -3651,6 +3813,50 @@ const minuteOf = text => {
   const found = /^(\d{1,2}):(\d{2})$/.exec(text || '');
   return found ? Number(found[1]) * 60 + Number(found[2]) : -1;
 };
+
+// Mail through Microsoft 365: whose application it is (its secret is asked for again where that is another), the day its secret
+// ends, and the mailbox. Each is called as Microsoft Entra's pages call it.
+const MICROSOFT_CLOUDS = {
+  global: 'Worldwide, and US government GCC', gcc_high: 'US government GCC High', dod: 'US government DoD', china: 'China (21Vianet)',
+};
+
+function microsoftFields(config, fields, secret, askAgain, saved) {
+  const input = props => h('input', { type: 'text', autocomplete: 'off', spellcheck: false, ...props });
+  const tenant = input({ value: config.tenant || '', maxLength: 253, placeholder: 'example.onmicrosoft.com' });
+  const client = input({ value: config.client_id || '', maxLength: 40, placeholder: '00001111-aaaa-2222-bbbb-3333cccc4444' });
+  const value = secret('Client secret', saved, { maxLength: 200 });
+  const expires = h('input', { type: 'date', value: config.secret_expires || '', required: true });
+  const cloud = h('select', {}, Object.entries(MICROSOFT_CLOUDS).map(([key, label]) => h('option', { value: key }, label)));
+  cloud.value = config.cloud || 'global';
+  const mailbox = input({ value: config.sender || '', maxLength: 320, placeholder: 'alerts@example.com' });
+  const to = input({ value: (config.to || []).join(', '), maxLength: 1000, placeholder: 'ops@example.com, oncall@example.com' });
+  Object.assign(fields, {
+    tenant: () => tenant.value.trim(), client_id: () => client.value.trim(), client_secret: () => value.input.value.trim(), cloud: () => cloud.value,
+    secret_expires: () => expires.value, sender: () => mailbox.value.trim(), to: () => to.value.split(/[,;\s]+/).filter(Boolean),
+  });
+  const same = (typed, kept) => typed.trim().toLowerCase() === (kept || '').toLowerCase();
+  const sync = askAgain(value, () => !same(tenant.value, config.tenant) || !same(client.value, config.client_id) || cloud.value !== (config.cloud || 'global'), saved);
+  for (const each of [tenant, client, cloud]) each.addEventListener('input', sync);
+  return [
+    field('Tenant', tenant, 'The Directory (tenant) ID of the application\'s page in Microsoft Entra, or a domain of the tenant.'),
+    field('Application ID', client, 'The Application (client) ID on the same page.'),
+    h('div', {}, value.el, h('small', { class: 'muted' }, 'Its value, which Microsoft Entra shows once, when it is made: not its ID. Stored encrypted, and never shown again.')),
+    field('The secret ends', expires, 'The day beside the secret (Expires). qKVM says so by mail 30, 14, 7, 3 and 1 days before, while it still can.'),
+    field('Microsoft\'s cloud', cloud),
+    field('Mailbox', mailbox, 'The mailbox the alerts are sent from, by its address alone.'),
+    field('To', to, 'Up to ten addresses.'),
+  ];
+}
+
+// How long a client secret still lasts, from a month before its end on.
+function secretEnds(place) {
+  const days = place.secret_days;
+  if (days === null || days === undefined || days > 30) return null;
+  const on = place.config.secret_expires;
+  const said = days < 0 ? `Its client secret ended on ${on}: enter a new one`
+    : `Its client secret ends ${days === 0 ? 'today' : `in ${days} day${days === 1 ? '' : 's'}`} (${on})`;
+  return h('div', { class: days > 7 ? 'muted' : 'error' }, said);
+}
 
 function destinationDialog(kind, place, catalog, devices, onDone) {
   const editing = Boolean(place);
@@ -3676,24 +3882,35 @@ function destinationDialog(kind, place, catalog, devices, onDone) {
     };
     let url = null;
     let key = null;  // (PagerDuty's: asked for again where its region changes)
-    if (['slack', 'teams', 'discord', 'ntfy', 'webhook'].includes(kind)) {
-      url = secret('Address', savedSecret, { maxLength: 2048, inputMode: 'url' });
+    if (['slack', 'teams', 'googlechat', 'discord', 'matrix', 'ntfy', 'gotify', 'webhook'].includes(kind)) {
+      url = secret(DESTINATION_ADDRESS[kind] || 'Address', savedSecret, { maxLength: 2048, inputMode: 'url' });
       fields.url = () => url.input.value.trim();
       own.push(h('div', {}, url.el, h('small', { class: 'muted' }, editing ? `Goes to ${place.host}. Stored encrypted, and never shown again.` : 'Stored encrypted, and never shown again.')));
     }
-    if (kind === 'ntfy') {
-      const token = secret('Access token', place?.has_token, { maxLength: 200 });
+    if (kind === 'ntfy' || kind === 'gotify' || kind === 'matrix') {
+      const token = secret(DESTINATION_TOKEN[kind] || 'Access token', place?.has_token);
       const forget = h('input', { type: 'checkbox' });
       fields.token = () => token.input.value.trim();
       fields.forget_token = () => forget.checked;
       const elsewhere = () => {
         if (forget.checked || !url.input.value.trim()) return false;
-        try { return new URL(url.input.value.trim()).host.toLowerCase() !== (place?.host || '').toLowerCase(); } catch { return false; }
+        // (By its name alone, which is all the page knows of the saved address: another port the wall refuses by itself.)
+        try { return new URL(url.input.value.trim()).hostname.replace(/^\[|\]$/g, '').toLowerCase() !== (place?.host || '').toLowerCase(); } catch { return false; }
       };
       const sync = askAgain(token, elsewhere, Boolean(place?.has_token));
       url.input.addEventListener('input', sync);
       forget.addEventListener('change', sync);
-      own.push(token.el, place?.has_token && check(forget, 'Forget the saved token'));
+      own.push(token.el, kind === 'ntfy' && place?.has_token && check(forget, 'Forget the saved token'));
+    }
+    if (kind === 'matrix') {
+      const room = input({ value: config.room || '', maxLength: 255, placeholder: '!abcdefgh:example.org' });
+      fields.room = () => room.value.trim();
+      own.push(field('Room ID', room, 'Its internal ID, not its #name. In Element: the room\'s settings, Advanced.'));
+    }
+    if (kind === 'pushover') {
+      const token = secret('API token of the application', savedSecret, { maxLength: 100 });
+      fields.token = () => token.input.value.trim();
+      own.push(token.el);
     }
     if (kind === 'webhook') {
       const unsigned = h('input', { type: 'checkbox', checked: editing && !place.signed });
@@ -3724,8 +3941,8 @@ function destinationDialog(kind, place, catalog, devices, onDone) {
       fields.chat = () => chat.value.trim();
       own.push(token.el, field('Chat', chat));
     }
-    if (kind === 'pagerduty' || kind === 'resend') {
-      key = secret(kind === 'pagerduty' ? 'Routing key' : 'API key', savedSecret, { maxLength: 200 });
+    if (kind === 'pagerduty' || kind === 'resend' || kind === 'pushover') {
+      key = secret({ pagerduty: 'Routing key', resend: 'API key', pushover: 'User or group key' }[kind], savedSecret, { maxLength: 200 });
       fields.key = () => key.input.value.trim();
       own.push(key.el);
     }
@@ -3753,6 +3970,7 @@ function destinationDialog(kind, place, catalog, devices, onDone) {
       own.push(field('Mail server', host), field('Port', port), field('User name', user, 'Empty for a server that takes mail without a login.'), password.el,
         h('small', { class: 'muted' }, 'For Gmail: an app password (Google Account, Security, App passwords), not the password of the account.'));
     }
+    if (kind === 'm365') own.push(...microsoftFields(config, fields, secret, askAgain, savedSecret));
     if (kind === 'email' || kind === 'resend') {
       const sender = input({ value: config.sender || '', maxLength: 320, placeholder: 'qKVM <alerts@example.com>' });
       const to = input({ value: (config.to || []).join(', '), maxLength: 1000, placeholder: 'ops@example.com, oncall@example.com' });
@@ -3791,7 +4009,7 @@ function destinationDialog(kind, place, catalog, devices, onDone) {
         error.hidden = true;
         busy(save, async () => {
           const said = {
-            kind, name: name.value.trim(), enabled: enabled.checked, private: privately.checked, minimal: minimal.checked,
+            kind, name: name.value.trim(), enabled: enabled.checked, private: kind !== 'm365' && privately.checked, minimal: minimal.checked,
             events: events.filter(each => each.box.checked).map(each => each.key), least: least.value, ...machines.read(),
             quiet_from: minuteOf(quietFrom.value), quiet_to: minuteOf(quietTo.value),
             quiet_days: days.filter(each => each.box.checked).map(each => each.key), remind: Number(remind.value),
@@ -3832,7 +4050,8 @@ function destinationDialog(kind, place, catalog, devices, onDone) {
         kind !== 'pagerduty' && check(sealed, 'Daily seal of the activity log',
           'Once a day, a quiet message with the head of the activity log. Kept there, it shows a later rewrite of the log. No secret is in it.'),
         check(minimal, 'Minimal content', 'The machine\'s name, what happened and the link: no address, no detail.'),
-        check(privately, 'May be a private address', 'This computer (localhost), or an address of your own network (10.x, 172.16 to 31.x, 192.168.x, fc00::/7, and 100.64.0.0/10, where Tailscale is). Link-local addresses and qKVM itself never are.'),
+        // (Not for Microsoft 365: its hosts are Microsoft's own, and what is sent there goes to no address of a network's own.)
+        kind !== 'm365' && check(privately, 'May be a private address', 'This computer (localhost), or an address of your own network (10.x, 172.16 to 31.x, 192.168.x, fc00::/7, and 100.64.0.0/10, where Tailscale is). Link-local addresses and qKVM itself never are.'),
         check(enabled, 'On')),
       error,
       h('div', { class: 'actions' }, h('button', { type: 'button', onclick: close }, 'Cancel'), save));
@@ -3932,7 +4151,7 @@ function destinationBlocks(catalog, refresh, devices, does) {
         h('td', { class: 'wrap' }, h('strong', {}, place.name || catalog.kinds[place.kind] || place.kind),
           h('div', { class: 'muted' }, [catalog.kinds[place.kind] || place.kind, place.host, place.private && 'private address'].filter(Boolean).join(' · '))),
         h('td', { class: 'wrap' }, told(place)),
-        h('td', { class: 'wrap' }, state(place)),
+        h('td', { class: 'wrap' }, state(place), secretEnds(place)),
         h('td', { class: 'does' },
           h('button', { type: 'button', disabled: !place.known, onclick: test(place) }, 'Send test'),
           h('button', { type: 'button', onclick: () => deliveriesDialog(place, catalog) }, 'Log'),
@@ -4131,8 +4350,9 @@ const EVENTS = {
   live_control: 'Keyboard and mouse', export_refused: 'Export refused: wrong password',
   kvm_switched: 'Intel AMT KVM switched', kvm_switch_failed: 'Intel AMT KVM not switched', amt_view_changed: 'Intel AMT PC view changed',
   open_in_changed: 'Open in links changed',
+  code_taken: 'Signed in to a KVM with a two-factor code', code_refused: 'Two-factor code not taken by a KVM',
   saved_action_added: 'Action saved', saved_action_changed: 'Saved action changed', saved_action_removed: 'Saved action removed',
-  update_installed: 'Update installed', update_failed: 'Update failed',
+  update_installed: 'Update installed', update_failed: 'Update failed', update_cut_off: 'Update cut off',
   user_added: 'Account added', user_changed: 'Account changed', user_removed: 'Account removed',
   totp_enabled: 'Two-factor switched on', totp_disabled: 'Two-factor switched off', alert: 'Alert',
   password_recovered: 'Password replaced with the recovery key', recovery_failed: 'Wrong recovery key',
@@ -4146,6 +4366,7 @@ const EVENTS = {
   log_gap: 'Entries are missing from this log: it could not be written',
   alerts_paused: 'Alerts paused', alerts_resumed: 'Alerts sent again',
   alert_not_delivered: 'Alerts not delivered to a destination', alert_delivered_again: 'Alerts delivered to a destination again',
+  alert_secret_expires: 'The client secret of an alert destination ends',
   destination_added: 'Alert destination added', destination_changed: 'Alert destination changed', destination_removed: 'Alert destination removed',
   push_subscribed: 'Browser told the alerts', push_removed: 'Browser told the alerts no more', push_key_made: 'Key for alerts by Web Push made',
   totp_codes_created: 'New one-time codes made', security_changed: 'Two-factor rule changed',
@@ -5295,7 +5516,7 @@ function watchText(entry) {
 
 // The alert's line, and where it kept the picture that set it off, a link that shows it.
 function alertWords(entry) {
-  return entry.watch ? watchText(entry) : `${LABELS[entry.was] || entry.was} to ${LABELS[entry.state] || entry.state}`;
+  return entry.watch ? watchText(entry) : `${LABELS[entry.was] || entry.was} to ${WORDS.code_states[entry.code] || LABELS[entry.state] || entry.state}`;
 }
 
 function pictureLink(entry) {
@@ -5346,6 +5567,17 @@ function logCheckDialog(state) {
   }, { size: 'wide' });
 }
 
+// What the activity log is short of where it was read (`missing` of its answer): entries the wall could not write, or only has
+// not yet, which come (its `why` begins so: store.NOT_YET).
+const notYet = lost => lost.why.startsWith('not written yet:');
+
+function logShort(lost) {
+  const [entries, are] = lost.count === 1 ? ['1 entry', 'is'] : [`${lost.count} entries`, 'are'];
+  const since = new Date(lost.since * 1000).toLocaleString();
+  if (notYet(lost)) return `${entries} since ${since} ${are} ${lost.why}. Look again in a moment.`;
+  return `${entries} ${are} missing from this log since ${since}: it could not be written (${lost.why}). What was done in that time was done all the same.`;
+}
+
 async function activityTab(refresh, does) {
   // What can be narrowed to: the machines on the wall, the accounts and the tokens (a token acts under its name and "(token)").
   const [{ devices }, { users }, { tokens }] = await Promise.all([api('GET', 'api/v1/wall'), api('GET', 'api/v1/users'), api('GET', 'api/v1/tokens')]);
@@ -5357,6 +5589,7 @@ async function activityTab(refresh, does) {
     entry.held && 'not sent: alerts were paused', entry.event !== 'live_control' && !entry.watch && entry.minutes && `${entry.minutes} minutes`,
     entry.browser, entry.service && `through ${entry.service}`, entry.event === 'push_removed' && entry.why === 'gone' && 'its push service said it is no longer subscribed',
     entry.destination, entry.event?.startsWith('destination_') && entry.host, entry.event === 'alert_not_delivered' && entry.said,
+    entry.event === 'alert_secret_expires' && (entry.days < 0 ? `it ended on ${entry.expires}: enter a new one` : `on ${entry.expires}`),
     entry.untold && `not sent: ${entry.untold}`,
     entry.event === 'push_key_made' && entry.replaced && 'in place of one that did not open',
     entry.recovery_code && `with a one-time code (${entry.codes_left} left)`,
@@ -5437,7 +5670,7 @@ async function activityTab(refresh, does) {
     const lower = typed.toLowerCase();
     // What is shown here ("Keep awake", "Wrong password") is not what the log is written with (jiggler_on,
     // login_failed). Somebody looks for what they see: it is asked for under both names.
-    const also = typed.length < 3 ? [] : Object.entries({ ...EVENTS, ...ACTION_NAMES, ...LABELS })
+    const also = typed.length < 3 ? [] : Object.entries({ ...EVENTS, ...ACTION_NAMES, ...LABELS, ...WORDS.code_states })
       .filter(([, label]) => label.toLowerCase().includes(lower)).map(([key]) => key).slice(0, 15);
     const since = moment(from, false);
     const until = upTo != null ? upTo : moment(to, true);
@@ -5531,11 +5764,10 @@ async function activityTab(refresh, does) {
     }
     foot.hidden = !found.more;
     none.hidden = rows.childElementCount > 0;
-    const lost = found.missing;
-    hole.hidden = !lost;
-    if (lost) {
-      hole.textContent = `${lost.count} ${lost.count === 1 ? 'entry is' : 'entries are'} missing from this log since `
-        + `${new Date(lost.since * 1000).toLocaleString()}: it could not be written (${lost.why}). What was done in that time was done all the same.`;
+    hole.hidden = !found.missing;
+    if (found.missing) {
+      hole.className = notYet(found.missing) ? 'note warn' : 'note bad';
+      hole.textContent = logShort(found.missing);
     }
   };
   let typing = null;
@@ -5559,7 +5791,9 @@ async function activityTab(refresh, does) {
         throw new Error(said.message || `The log could not be fetched (HTTP ${reply.status})`);
       }
       const url = URL.createObjectURL(await reply.blob());
-      const link = h('a', { href: url, download: `qkvm-activity.${format}` });
+      // (A file that is short of entries and cannot say so itself has it in its name, as the wall named it.)
+      const short = /-incomplete\./.test(reply.headers.get('Content-Disposition') || '') ? '-incomplete' : '';
+      const link = h('a', { href: url, download: `qkvm-activity${short}.${format}` });
       document.body.append(link);
       link.click();
       link.remove();
@@ -5609,9 +5843,22 @@ async function activityTab(refresh, does) {
 
 // Tile state -> what the tile says for it (words.json, read at boot).
 const LABELS = WORDS.states;
-// A server that is switched off is not a computer without a picture: it is called what it is.
-function stateLabel(state, status) {
-  return (status?.picture === false && WORDS.server_states[state]) || LABELS[state];
+// The code of the trouble behind a state, where that is what the state is shown for: the status's, or the last picture's.
+function troubleOf(state, status, view) {
+  const code = status?.state === state ? status.error?.code : view?.error?.code;
+  return FEED_STATES[code] === state ? code : undefined;
+}
+// A server that is switched off is not a computer without a picture: it is called what it is. Nor has a login failed where a KVM
+// needs a two-factor code.
+function stateLabel(state, status, view) {
+  return WORDS.code_states[troubleOf(state, status, view)] || (status?.picture === false && WORDS.server_states[state]) || LABELS[state];
+}
+// Marks what is shown of a machine with its state, which has the colours; `waits`: with one that waits for a person and is no failure.
+function markState(el, state, status, view) {
+  el.dataset.state = state;
+  if (WORDS.code_states[troubleOf(state, status, view)]) el.dataset.waits = 'code';
+  else delete el.dataset.waits;
+  return el;
 }
 
 // A KVM whose power board says the computer behind it is off: its power light is out. That is a computer off, or one
@@ -5951,7 +6198,10 @@ function showsScreen(device, status) {
 // says the rest. Switched off, what its controller says of it is what there is to see, and not "no signal:
 // not plugged into the KVM", which is a KVM's story. Nor where its status says its screen is not to be had any more (a PC
 // set to health only, or whose KVM was switched off): the last picture the tile has is not the screen, and is not shown.
+// Nor a PC's still from before, while its status says why there is no newer one (beside `screen` too: a picture may be asked
+// for again, and until one comes that is what there is to say). A live picture is shown as it comes.
 function pictured(device, view, state, status) {
+  if (view.still && status?.server?.no_screen) return false;
   return Boolean(device.picture === false && view.hasFrame && !view.error && (state === 'online' || state === 'error') && status?.screen !== false);
 }
 
@@ -6688,15 +6938,18 @@ async function showHere(device) {
     lookAgainAfter(ex);
     return;
   }
-  const tile = tiles.get(device.id);
-  if (tile?.status) {
-    // Say "connecting" until the first new picture arrives, rather than "in use" for another few seconds.
-    tile.status = { ...tile.status, state: 'connecting', error: null };
-    tile.view.error = null;
-    if (focus?.id === device.id) focus.view.error = null;
-    render(tile);
-    renderFocus();
-  }
+  shownAnew(device.id);
+}
+
+// Say "connecting" until the first new picture arrives, rather than "in use" (or that a code is needed) for another few seconds.
+function shownAnew(id) {
+  const tile = tiles.get(id);
+  if (!tile?.status) return;
+  tile.status = { ...tile.status, state: 'connecting', error: null };
+  tile.view.error = null;
+  if (focus?.id === id) focus.view.error = null;
+  render(tile);
+  renderFocus();
 }
 
 // --- groups, and display mode ------------------------------------------------------------------------
@@ -6765,6 +7018,7 @@ function wakeDisplayBar() {
 function veilContent(device, status, view, state, message) {
   const code = view.error?.code || status?.error?.code;
   const content = { title: LABELS[state], text: message, action: null, owner: device.id };
+  const wantsCode = troubleOf(state, status, view) === 'code_needed';
   // The button stays while what it says stays, which can be longer than the details it was made with: the
   // device is looked up when the button is pressed, so that an edit starts from what is saved now.
   const now = () => tiles.get(device.id)?.device || device;
@@ -6776,6 +7030,9 @@ function veilContent(device, status, view, state, message) {
     content.text = 'The computer is off, asleep or not plugged into the KVM.';
   } else if (state === 'offline' && status?.last_seen_ago != null) {
     content.text = `${message || 'Device is unreachable'} · last seen ${ago(status.last_seen_ago)}`;
+  } else if (wantsCode) {
+    content.title = stateLabel(state, status, view);
+    content.action = ['Type the code', () => typeCode(now())];
   } else if (state === 'auth') {
     content.action = ['Update login', () => editDeviceDialog(now(), reloadWall)];
   } else if (state === 'busy') {
@@ -6785,8 +7042,8 @@ function veilContent(device, status, view, state, message) {
   // (A certificate that is another one than was remembered, or one that was remembered and cannot be read.)
   const certificate = code === 'cert_mismatch' || (code === 'cert_invalid' && device.tls === 'pinned');
   if (certificate) content.action = ['Review certificate', () => certificateDialog(now(), reloadWall)];
-  // Taking the picture back is an action on the machine; the other two change how the KVM is saved.
-  if (content.action && !can(state === 'busy' && !certificate ? 'operator' : 'admin')) content.action = null;
+  // Taking the picture back is an action on the machine, and so is a code typed for it; the other two change how the KVM is saved.
+  if (content.action && !can((state === 'busy' || wantsCode) && !certificate ? 'operator' : 'admin')) content.action = null;
   return content;
 }
 
@@ -6801,6 +7058,14 @@ function fillVeil(veil, state, { title, text, action, owner }) {
     text && h('span', {}, text),
     action && h('button', { type: 'button', onclick: action[1] }, action[0]),
   ].filter(Boolean));
+  if (veil.closest('.tile')) fitVeil(veil);
+}
+
+// Whether a tile has the room for its sentence too, with 8 px over and under it all (see `wordless` in app.css).
+function fitVeil(veil) {
+  const { firstChild: sign, lastChild: last } = veil;  // (a button, or the sentence where there is none)
+  veil.classList.remove('wordless');
+  if (sign && last.offsetTop + last.offsetHeight - sign.offsetTop > veil.clientHeight - 16) veil.classList.add('wordless');
 }
 
 function makeTile(device, index) {
@@ -6855,6 +7120,7 @@ function makeTile(device, index) {
   // scrolled out of sight: that one is drawn when it comes back (see `seen`).
   let settled = 0;
   screen.addEventListener('pixelsize', () => {
+    fitVeil(veil);
     clearTimeout(settled);
     settled = setTimeout(() => {
       if (tile.visible) tile.feed.paint().catch(() => {});
@@ -6900,7 +7166,7 @@ function render(tile) {
       tile.rebootUntil = 0;
     }
   }
-  tile.el.dataset.state = state;
+  markState(tile.el, state, tile.status, tile.view);
   const screen = pictured(tile.device, tile.view, state, tile.status);
   tile.el.classList.toggle('has-frame', Boolean(tile.view.hasFrame));
   tile.el.classList.toggle('has-panel', Boolean(tile.device.picture === false && !screen && state !== 'connecting' && fillPanel(tile.panel, tile.status)));
@@ -8134,9 +8400,7 @@ function renderFocus() {
   open.hidden = !link;
   if (link) open.href = link;
   else open.removeAttribute('href');
-  $('#focus-bar').dataset.state = state;
-  $('#focus .focus-title').dataset.state = state;
-  $('#focus').dataset.state = state;
+  for (const part of ['#focus-bar', '#focus .focus-title', '#focus']) markState($(part), state, tile.status, focus.view);
   const screen = pictured(tile.device, focus.view, state, status);
   $('#focus-screen').classList.toggle('has-frame', Boolean(focus.view.hasFrame));
   // (Boolean: a toggle given undefined flips the class at every render instead of setting it, and the panel blinked.)
@@ -8146,7 +8410,7 @@ function renderFocus() {
   // With the server's screen up, how the server is (health, every temperature, every fan) is a button away.
   $('#focus-health').hidden = !screen;
   $('#focus-health').setAttribute('aria-pressed', String(Boolean(focus.health)));
-  $('#focus-state').textContent = stateLabel(state, tile.status);
+  $('#focus-state').textContent = stateLabel(state, tile.status, focus.view);
   if (state !== 'online') fillVeil($('#focus-veil'), state, veilContent(tile.device, tile.status, focus.view, state, message));
   $('#focus-meta').textContent = [tile.device.host === tile.device.name ? '' : tile.device.host, metaText(tile.status), viewNote(tile, focus.view, screen, true)].filter(Boolean).join(' · ');
   $('#focus-scale-pick').hidden = !showsScreen(tile.device, tile.status);  // (the size of a picture: none in health only, nor on a server's panel)
@@ -8830,6 +9094,7 @@ function askDone(id) {
     return {
       entries: found.entries.filter(entry => entry.event !== 'live_opened' && entry.event !== 'live_closed').slice(0, DONE_SHOWN),
       looked: found.entries.length,
+      missing: found.missing,
     };
   }).catch(() => null);  // includes an unreadable answer, before waiting for the history alongside it
 }
@@ -8860,6 +9125,11 @@ function doneSection(id, done) {
     list.append(h('li', { title: new Date(entry.time * 1000).toLocaleString() },
       h('span', { class: 'done-when', dataset: { time: entry.time } }, ago(Math.max(0, Date.now() / 1000 - entry.time))), ' ', h('b', {}, entry.user || 'qKVM'), ` ${what}`,
       entry.picture && ' ', pictureLink(entry)));
+  }
+  if (done.missing) {  // (of the whole log, so perhaps of this machine: whoever looks here is not to take it for all there is)
+    const { count } = done.missing;
+    const said = notYet(done.missing) ? `${count} ${count === 1 ? 'entry' : 'entries'} of the log not written yet` : `${count} ${count === 1 ? 'entry' : 'entries'} missing from the log`;
+    list.append(h('li', { class: 'muted', 'data-short': true, title: logShort(done.missing) }, said));
   }
   const all = h('button', { type: 'button', class: 'link', onclick: () => { activityFor = id; settingsDialog('activity'); } }, 'All of it');
   return h('section', { class: 'history-done', 'aria-label': 'Done to this machine' }, h('p', { class: 'done-head' }, h('b', {}, 'Done to it'), all), list);
@@ -9302,6 +9572,7 @@ function applyStatuses(all, asked) {
   for (const [dialog, picks] of watched) {
     if (picks.some(learnedSeveral)) dialog.close();
   }
+  settleCodeBoxes();
   if (elsewhere) refetchWall();
 }
 

@@ -35,7 +35,10 @@ def test_typing_stops_between_pieces_once_whoever_asked_may_no_longer(monkeypatc
             sent.append(len(events))
             allowed[0] = False  # (signed out, or no longer an operator, while the first piece went out)
 
-    monkeypatch.setattr(device, "_connected", lambda urgent=False: Client())
+    async def taking_input(within: float) -> Client:
+        return Client()
+
+    monkeypatch.setattr(device, "taking_input", taking_input)
 
     async def run() -> None:
         with pytest.raises(KvmError) as said:

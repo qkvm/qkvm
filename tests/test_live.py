@@ -32,12 +32,13 @@ from qkvm import ami, amt, cli, kvm, live, redfish, update, vault
 from qkvm.core import Core
 from qkvm.kvm import DeviceSpec, KvmDevice
 from qkvm.server import create_app
-from tests import ServerThread, local_socket
+from tests import PREPARING, ServerThread, local_socket
 from tests.aspeed_frames import console_screen
 from tests.fake_amt import AmtState, FakeAmt
 from tests.fake_jetkvm import FakeJetKvm, JetState, no_long_handshake
 from tests.fake_kvm import MADE_UP_PPS, MADE_UP_SPS, FakeKvm, FakeState, made_up_film, pictures_of
 from tests.fake_redfish import BmcState, FakeBmc
+from tests.standstills import Standstills
 from tests.test_hardening import asked_on, let_go
 from tests.test_wall import CSRF, PASSWORD, closed_port, wait_until
 
@@ -236,10 +237,10 @@ class Wall:
         client = httpx.Client(base_url=self.url, headers=CSRF, timeout=10)
         self.clients.append(client)
         if name is None and not self.core.initialized:
-            assert client.post("/api/v1/setup", json={"password": password}).status_code == 200
+            assert client.post("/api/v1/setup", json={"password": password}, timeout=PREPARING).status_code == 200
         else:
             body = {"password": password, **({"name": name} if name else {})}
-            assert client.post("/api/v1/login", json=body).status_code == 200
+            assert client.post("/api/v1/login", json=body, timeout=PREPARING).status_code == 200
         return client
 
     def add(self, client: httpx.Client, url: str, **extra: Any) -> str:
@@ -306,12 +307,20 @@ def test_a_pass_opens_one_line_once_and_the_pictures_come_numbered(tmp_path: Pat
         first = viewer.picture()
         assert first.kind == 1 and first.key, "the line begins with a key frame"
         assert first.data[:6] == b"\x00\x00\x00\x01\x09\xf0", "the access unit as the KVM sent it, delimiter first"
-        last = first
-        for _ in range(20):
-            came = viewer.picture()
-            assert came.counter == last.counter + 1, "one higher for each picture"
-            assert came.at >= last.at
-            last = came
+        last, in_a_row, jumps = first, 0, []
+        with Standstills() as stood:
+            began = time.monotonic()
+            while in_a_row < 20 and time.monotonic() - began < 60:
+                came = viewer.picture()
+                assert came.counter > last.counter and came.at >= last.at
+                in_a_row += 1
+                if came.counter != last.counter + 1:
+                    in_a_row = 0
+                    jumps.append((time.monotonic(), last.counter, came.counter, came.key))
+                last = came
+        assert in_a_row == 20, "one higher for each picture"
+        # (A viewer that fell behind is brought forward to a key frame: only where this computer had stood still before.)
+        assert all(key and stood.between(when - 3.0, when) >= 0.05 for when, _, _, key in jumps), f"one higher for each picture: {jumps}"
         assert pikvm.state.media_clients == 1 and pikvm.state.ws_streams == ["1"], "one line to the KVM, and its streamer held as a browser would"
 
         # The same pass again is no pass; nor is one for another machine, nor a made-up one.
@@ -399,8 +408,10 @@ def test_a_viewer_that_falls_behind_is_brought_forward_to_a_key_frame(tmp_path: 
 
 def test_a_key_frame_asked_for_comes_next(tmp_path: Path) -> None:
     slow_keys = FakeKvm(FakeState(media=True, fps=15.0, film=made_up_film(2000, pictures=90, key_every=90))).start()
+    stood = Standstills()
     try:
-        with Wall(tmp_path) as wall:
+        with Wall(tmp_path) as wall, stood:
+            began_at = time.monotonic()
             admin = wall.browser()
             device = wall.add(admin, slow_keys.url)
             viewer = wall.line(admin, device)
@@ -413,8 +424,14 @@ def test_a_key_frame_asked_for_comes_next(tmp_path: Path) -> None:
             began = time.monotonic()
             while not viewer.picture().key:
                 assert time.monotonic() - began < 2, "no key frame came after one was asked for"
-            assert slow_keys.state.key_requests == 2  # (once when the line began, once now)
+            came = time.monotonic()
+            while time.monotonic() - came < 3 * live.KEY_FRAME_EVERY:
+                viewer.picture()  # (it came: none is asked for any more)
+            requests, seen_at = slow_keys.state.key_requests, time.monotonic()
             viewer.close()
+        # Once when the line began, once now. (And once more where the computer stood still meanwhile: more pictures came at once
+        # than wait for a viewer, and it was brought forward to a key frame.)
+        assert 2 <= requests <= 2 + stood.times(began_at, seen_at), requests
     finally:
         slow_keys.stop()
 
@@ -933,25 +950,33 @@ def test_an_action_that_waited_for_a_letting_go_while_its_tile_was_removed_sends
 
 
 def test_keyboard_and_mouse_are_given_back_after_a_time_without_input_and_the_line_goes_on(tmp_path: Path, comet: FakeKvm, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(live, "IDLE_GIVE_BACK", 1.5)
+    all_lines: list[live.Lines] = []
+    made = live.Lines.__init__
+
+    def kept(self: live.Lines, *args: Any, **named: Any) -> None:
+        made(self, *args, **named)
+        all_lines.append(self)
+
+    monkeypatch.setattr(live.Lines, "__init__", kept)  # (whose clock is moved by hand here: fifteen minutes are the program's own)
     with Wall(tmp_path) as wall:
         admin = wall.browser()
         device = wall.add(admin, comet.url)
         line = wall.line(admin, device)
         line.say(t="control", on=True)
         assert line.word("control")["on"] is True
-        # Moving the pointer keeps them.
-        until = time.monotonic() + 3.0
-        x = 100
-        while time.monotonic() < until:
-            x += 500
+        (machine,) = all_lines[0].machines.values()
+        # Moving the pointer keeps them: the time begins again.
+        for x in (600, 1100):
+            machine.input_at = nearly = time.monotonic() - live.IDLE_GIVE_BACK + 10
             line.say(t="m", x=x, y=100)
-            time.sleep(0.4)
+            wait_until(lambda nearly=nearly: machine.input_at > nearly + live.IDLE_GIVE_BACK / 2, "moving the pointer did not begin the time again")  # type: ignore[misc]
+        time.sleep(1.5)  # (a look at how long it is, and more)
         assert not [word for word in line.words if word["t"] == "control"], line.words
         line.say(t="k", u=0xE0, d=True)  # ControlLeft, and whoever held them went away
         wait_until(lambda: any(e["event"].get("key") == "ControlLeft" for e in comet.state.hid if e["event_type"] == "key"), "the key did not arrive")
-        given_back = line.word("control", timeout=5)
-        assert given_back == {"t": "control", "on": False, "code": "idle", "message": "Given back after 2 seconds without input"}, given_back
+        machine.input_at -= live.IDLE_GIVE_BACK
+        given_back = line.word("control", timeout=30)
+        assert given_back == {"t": "control", "on": False, "code": "idle", "message": "Given back after 15 minutes without input"}, given_back
         wait_until(lambda: comet.state.hid[-1] == {"event_type": "key", "event": {"key": "ControlLeft", "state": False}}, f"Ctrl stayed down: {comet.state.hid}")
         # The line goes on showing the machine, and takes them again with a clock begun anew.
         line.say(t="key_frame")
@@ -1572,7 +1597,7 @@ def test_a_pass_is_for_the_address_it_was_given_to(tmp_path: Path, comet: FakeKv
         device = wall.add(admin, comet.url)
         olga = httpx.Client(base_url=wall.url, headers={**CSRF, "X-Forwarded-For": "192.0.2.5"}, timeout=10)
         wall.clients.append(olga)
-        assert olga.post("/api/v1/login", json={"password": PASSWORD}).status_code == 200
+        assert olga.post("/api/v1/login", json={"password": PASSWORD}, timeout=PREPARING).status_code == 200
         elsewhere = Viewer(wall, device, wall.ticket(olga, device), headers={"X-Forwarded-For": "192.0.2.6"})
         assert elsewhere.word("bye")["code"] == "no_pass"
         elsewhere.closed()

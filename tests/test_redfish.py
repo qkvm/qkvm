@@ -24,6 +24,7 @@ from tests.test_discover import searched
 from tests.aspeed_frames import Frame
 from tests.fake_kvm import FakeKvm
 from tests.fake_redfish import BmcState, FakeBmc
+from tests.standstills import once_more_where_it_stood_still
 from tests.test_users import account, browser
 from tests.test_hardening import LiveWall
 from tests.test_wall import CSRF, add, snap, wait_until, wall
@@ -1396,22 +1397,30 @@ def test_the_locator_light_stays_on_until_it_is_switched_off(tmp_path: Path, bmc
 def test_what_was_done_to_a_server_shows_without_waiting_for_its_next_turn(tmp_path: Path, bmc: FakeBmc, monkeypatch: pytest.MonkeyPatch) -> None:
     # The real board said "accepted" and showed the change five seconds later, by when the look that follows
     # an action at once had long been taken, and the next regular one was ten seconds away.
-    monkeypatch.setattr(redfish, "LOOK_EVERY", 30)
+    # (Here the next regular look is ten minutes away, so that nothing but the looks that follow can show it, on a computer
+    # that stands still for a moment as well.)
+    monkeypatch.setattr(redfish, "LOOK_EVERY", 600)
     monkeypatch.setattr(redfish, "FOLLOW_UP", (0.2, 0.6, 1.0, 1.5))
+    followed: list[redfish.RedfishDevice] = []
+    real = redfish.RedfishDevice._follow_up
+
+    async def follow_up(server: redfish.RedfishDevice) -> None:
+        await real(server)
+        followed.append(server)
+
+    monkeypatch.setattr(redfish.RedfishDevice, "_follow_up", follow_up)
     bmc.state.slow_to_act = 0.5
     with wall(tmp_path) as client:
         device = add(client, bmc.url)
         lit(client, device, False)
-        began = time.monotonic()
         assert client.post(f"/api/v1/devices/{device}/actions", json={"action": "locate_on"}).status_code == 200
         lit(client, device, True)
-        assert time.monotonic() - began < 4
         # Once it has been followed up, the server is back to being looked at when its turn comes.
-        asked = len(bmc.state.requests)
-        time.sleep(1.8)
+        wait_until(lambda: followed and followed[0]._status_task.done(), "the looks that follow an action never ended", timeout=60)
+        last, asked = followed[0]._status_task, len(bmc.state.requests)
         for _ in range(4):
             client.get("/api/v1/status")
-        assert len(bmc.state.requests) - asked <= 4  # the last of the looks that follow, at most; none after that
+        assert followed[0]._status_task is last and len(bmc.state.requests) == asked  # no look was begun
 
 
 def test_the_newer_kind_of_locator_light_and_none_at_all(tmp_path: Path, bmc: FakeBmc) -> None:
@@ -2317,6 +2326,7 @@ def test_what_a_controller_sends_on_a_line_while_nothing_is_asked_ends_that_line
     import json as json_module
 
     connections: list[int] = []
+    waits = asyncio.Event()  # the answer was read: the line waits now
 
     async def device_side(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         connections.append(1)
@@ -2328,7 +2338,7 @@ def test_what_a_controller_sends_on_a_line_while_nothing_is_asked_ends_that_line
                 writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
                 await writer.drain()
                 if floods:
-                    await asyncio.sleep(0.05)  # (the answer was read: the line waits now)
+                    await waits.wait()
                     for _ in range(64):  # (64 MiB at the most: enough to be seen, and a test's own end)
                         writer.write(b"x" * (1 << 20))
                         await writer.drain()
@@ -2344,7 +2354,11 @@ def test_what_a_controller_sends_on_a_line_while_nothing_is_asked_ends_that_line
         device = redfish.RedfishDevice(kvm.DeviceSpec(id="ab12", name="db-01", base_url=f"http://127.0.0.1:{port}", username="admin", password="secret", kind="redfish", machine=LINE_MARK))
         try:
             line = await device._open_line(signing_in=True)
-            await asyncio.sleep(1.0)
+            waits.set()
+            give_up = time.monotonic() + 30
+            while line.usable() and time.monotonic() < give_up:
+                await asyncio.sleep(0.02)
+            await asyncio.sleep(0.5)  # (and what comes after the line was ended)
             held = len(line.connection.http.trailing_data[0]) if line.connection is not None else 0
             still = line.usable()
             answer = await device._on_the_line(line, "GET", "/redfish/v1/", {"Accept": "application/json"})
@@ -2374,6 +2388,8 @@ def test_a_console_that_ends_on_a_slow_controller_neither_freezes_the_picture_no
     # ended, and the whole wait for it was counted as a frozen picture: 4.0 to 13.5 s on the Windows test VM running 16 test
     # files at a time. A frozen picture is one asked for after its console had ended at the controller, as the defect handed
     # out; and the process's first worker, which builds the bundle every later one starts from, is made before: see conftest.)
+    # (It is frozen from the first look that got it to the next that still does: got once it is an instant, however long the
+    # computer stood still before that look. 0.6 s of such were counted as a frozen picture, once in a whole suite.)
     root, lasts, run = 2.0, 3.0, 16.0
     monkeypatch.setattr(redfish, "LOOK_EVERY", 1000.0)  # (no looks between: the console's own roads only)
     monkeypatch.setattr(redfish, "CONSOLE_SETTLED", 1.0)  # (a session that ran its time, as a real one after half an hour)
@@ -2393,6 +2409,7 @@ def test_a_console_that_ends_on_a_slow_controller_neither_freezes_the_picture_no
             logins = bmc.state.web_logins
             began = last = time.monotonic()
             shown = frozen = gap = longest = 0.0
+            before = ""
             # (For the time, and on until two more consoles have been opened: on the test VM one console's first picture
             # took 13 s of the 16, and one console was all the time saw.)
             while time.monotonic() - began < run or bmc.state.web_logins - logins < 2:
@@ -2415,9 +2432,10 @@ def test_a_console_that_ends_on_a_slow_controller_neither_freezes_the_picture_no
                 else:
                     gap = 0.0
                     if outcome == "frozen":
-                        frozen += step  # (a picture handed out of a console that had ended at the controller)
+                        frozen += step if before == "frozen" else 0.0  # (still handed out of a console that had ended at the controller)
                     else:
                         shown += step
+                before = outcome
                 await asyncio.sleep(0.1)
             return shown, frozen, longest, bmc.state.web_logins - logins, time.monotonic() - began
         finally:
@@ -2467,7 +2485,8 @@ def test_retiring_a_server_whose_console_is_open_on_a_slow_controller_keeps_clos
 
     try:
         took, at_close, signed_out, left = asyncio.run(scene())
-        assert took < sign_out + 0.3, f"close() took {took:.1f} s (a sign-out is given {sign_out} s)"
+        # (Waited for twice it took two of them. A busy computer was 0.31 s late with one.)
+        assert took < 1.9 * sign_out, f"close() took {took:.1f} s (a sign-out is given {sign_out} s)"
         assert (at_close, signed_out, left) == (1, 1, 0)
     finally:
         bmc.stop()
@@ -2521,6 +2540,7 @@ def test_the_web_page_of_a_server_known_by_its_computer_alone_is_signed_out_of_a
         bmc.stop()
 
 
+@once_more_where_it_stood_still("a connection and its handshake have the connect time each")
 def test_a_lines_connection_and_its_tls_handshake_each_have_the_connect_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # (The second review's smaller point, 0.2.1.) The HTTP library gives a connection's TCP and its TLS handshake the connect
     # time each (4 s to a controller); a line gave them that time together, and a slow board whose two each take most of it

@@ -46,20 +46,23 @@ def behind_a_closer(reset: bool, test: Any, password: str = "secret", set_up: bo
 
 async def keep_two(device: jetkvm.JetKvmDevice, box: Closer) -> None:
     """Two connections kept: two questions at once, each on one of its own."""
-    await asyncio.gather(device._fresh_from_its_box(), device._fresh_from_its_box())
+    await asyncio.gather(device._said_to_anybody(), device._said_to_anybody())
     assert len(box.flows) >= 2, "two questions at once went out on a connection each, both kept from then on"
 
 
 @CLOSED
-def test_which_jetkvm_it_is_is_answered_after_it_closed_its_kept_connections(reset: bool) -> None:
+def test_every_question_after_the_jetkvm_closed_its_kept_connections_is_answered(reset: bool) -> None:
     async def test(device: jetkvm.JetKvmDevice, box: Closer) -> None:
         token = await device._login()
-        # (Which it is, before every connection for its picture.)
-        await keep_two(device, box)
-        before = box.ended
-        box.close_kept()
-        assert await device._own_number(token)
-        assert box.ended - before == 2, "both kept connections were tried, and then one made for it"
+        for question in (
+            lambda: device._own_number(token),  # which it is, before every connection for its picture
+            lambda: device._said_to_anybody(),  # which kind it is, and whether it was ever set up
+        ):
+            await keep_two(device, box)
+            before = box.ended
+            box.close_kept()
+            assert await question()
+            assert box.ended - before == 2, "both kept connections were tried, and then one made for it"
 
     behind_a_closer(reset, test)
 

@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from qkvm import alerts, destinations, egress
+from qkvm import alerts, destinations, egress, m365
 from qkvm.destinations import Mail, Post
 
 OFFLINE = alerts.describe("Build server", "10.0.0.5", "online", "offline", device_id="ab12cd34")
@@ -323,13 +323,18 @@ def test_many_changes_at_once_are_one_message() -> None:
 READ = {
     "email": ({"host": "smtp.example.org", "port": 587, "user": "", "sender": "a@example.org", "to": ["b@example.org"]}, {}, None),
     "resend": ({"sender": "a@example.org", "to": ["b@example.org"]}, {"key": "re_0123456789"}, None),
+    "m365": ({"cloud": "global", "tenant": "t", "client_id": "c", "sender": "a@example.org", "to": ["b@example.org"]}, {"client_secret": "s" * 40}, None),
     "slack": ({}, {"url": "https://hooks.slack.com/services/T/B/x"}, None),
     "teams": ({}, {"url": "https://teams.example.org/x"}, None),
+    "googlechat": ({}, {"url": "https://chat.googleapis.com/v1/spaces/A/messages?key=k&token=t"}, ("bytes", 4096)),
     "telegram": ({"chat": "-1001"}, {"token": "1:A"}, ("characters", 4096)),
     "discord": ({}, {"url": "https://discord.com/api/webhooks/1/x"}, ("characters", 2000)),
+    "matrix": ({"room": "!r:example.org"}, {"url": "https://matrix.example.org", "token": "t" * 20}, ("characters", 4000)),
+    "pushover": ({}, {"token": "a" * 30, "key": "b" * 30}, ("characters", 1024)),
     "ntfy": ({}, {"url": "https://ntfy.example.org/x"}, ("bytes", 4096)),
+    "gotify": ({}, {"url": "https://push.example.org", "token": "t" * 20}, ("characters", 4000)),
 }
-LINK_APART = ("teams", "ntfy")  # (the wall's address goes in a field of its own there)
+LINK_APART = ("teams", "pushover", "ntfy")  # (the wall's address goes in a field of its own there)
 WALL = "https://wall.example.org:8787/"
 SEAL = "qKVM activity log seal: line 123456 head " + "ab" * 32
 
@@ -343,9 +348,11 @@ def listed_in(kind: str, many: list[alerts.Alert]) -> str:
     if kind == "ntfy":
         return str(sent.body.decode())
     said = json.loads(sent.body)
+    if kind == "m365":
+        return str(said["message"]["body"]["content"])
     if kind == "teams":
         return str(said["attachments"][0]["content"]["body"][1]["text"])
-    return str(said["content" if kind == "discord" else "text"])
+    return str(said[{"discord": "content", "matrix": "body", "pushover": "message", "gotify": "message"}.get(kind, "text")])
 
 
 def offline(name: str, count: int) -> list[alerts.Alert]:
@@ -363,8 +370,8 @@ def test_every_kind_a_person_reads_is_held_to_its_services_bound() -> None:
 @pytest.mark.parametrize("name", ["Rack 12, unit", "Rack 12, the build server of the third floor, beside the window, unit", "\U0001f5a5" * 70, "](<&" * 18])
 @pytest.mark.parametrize("kind", READ)
 def test_a_list_names_whole_machines_up_to_thirty_as_many_as_the_service_takes_and_counts_the_rest(kind: str, name: str) -> None:
-    # Cut at the service's bound, a message to Discord or Telegram ended in the middle of a name, without the count and without the
-    # wall's address. ntfy makes a file of what is over its bound.
+    # (The review of 0.6.0, A5.) Cut at the service's bound, the list ended in the middle, without a count: Pushover's at 23 of 35;
+    # and Discord's and Telegram's, cut as a whole, lost the wall's address with it. ntfy makes a file of what is over its bound.
     bound = READ[kind][2]
     for count in (2, 12, 29, 30, 31, 35, 400):
         text = listed_in(kind, offline(name, count))
@@ -386,8 +393,8 @@ def test_a_list_names_whole_machines_up_to_thirty_as_many_as_the_service_takes_a
 
 @pytest.mark.parametrize("kind", READ)
 def test_the_daily_seal_is_in_the_message_whole_whatever_else_is(kind: str) -> None:
-    # It is kept there as the proof of that day's activity log: behind thirty changes it was counted away for every kind, and
-    # behind fewer cut away at Discord, while the delivery log said delivered.
+    # (The same, A5.) It is kept there as the proof of that day's activity log: behind thirty changes it was counted away for
+    # every kind, and behind fewer cut away at Pushover and Discord, while the delivery log said delivered.
     for before in (1, 25, 29, 30, 60):
         for after in (0, 40):
             many = offline("Rack 12, the build server of the third floor, unit", before + after)
@@ -396,6 +403,19 @@ def test_the_daily_seal_is_in_the_message_whole_whatever_else_is(kind: str) -> N
             assert "Rack 12, the build server of the third floor, unit 00 is offline" in text  # (and what was wrong is told as well)
             if 1 + before + after > 30:
                 assert re.search(r"\nand \d+ more", text)
+
+
+@pytest.mark.parametrize("kind", READ)
+def test_what_the_wall_says_of_itself_is_named_whatever_else_is(kind: str) -> None:
+    # Both count as told once the message has gone: a mail with thirty machines and "and 11 more" was the notice of the client
+    # secret's end, which nobody could read there.
+    end = alerts.Alert("secret_expires", "qKVM", "", "", "", *m365.ending("2027-01-09", 7), event="secret_expires")
+    backup = alerts.Alert("backup", "qKVM", "", "backup_failed", "backup_ok", "Backup failed", "No backup was made: the disk is full", event="backup")
+    many = offline("Rack 12, the build server of the third floor, unit", 40)
+    lines = listed_in(kind, [*many, backup, end, seal()]).split("\n")
+    assert [line for line in lines if line.startswith("- ")][:4] == [
+        f"- {SEAL}", f"- {end.title}", "- Backup failed", "- Rack 12, the build server of the third floor, unit 00 is offline",
+    ]  # fmt: skip
 
 
 @pytest.mark.parametrize("kind", READ)
@@ -701,3 +721,15 @@ def test_the_retype_refusal_says_only_what_fits_the_kind() -> None:
     with pytest.raises(ValueError) as ntfy:
         destinations.check("ntfy", {"url": "https://other.example/t"}, {"url": "https://ntfy.example.org/t", "token": "tk_x"}, "https://ntfy.example.org:443")
     assert "forget" in str(ntfy.value)
+
+
+def test_a_wait_no_number_holds_is_the_longest_and_the_alert_is_tried_again() -> None:
+    # An answer nobody means well with: a whole number too large for a float ended the delivery as an error of qKVM's own,
+    # and the alert was not tried again.
+    for much in ("1" + "0" * 400, "1e999", "99999999999"):
+        for kind, body in (("discord", f'{{"retry_after":{much}}}'), ("telegram", f'{{"parameters":{{"retry_after":{much}}}}}')):
+            said = destinations.outcome(kind, egress.Reply(429, "", {}, body.encode()), {})
+            assert (said.again, said.wait) == (True, destinations.LONGEST_WAIT), (kind, much[:12])
+    for odd in ("-1" + "0" * 400, "-5", "NaN", "true", '"soon"', "[1]", "null"):
+        said = destinations.outcome("discord", egress.Reply(429, "", {}, f'{{"retry_after":{odd}}}'.encode()), {})
+        assert (said.again, said.wait) == (True, 0.0), odd[:12]

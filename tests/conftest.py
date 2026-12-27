@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import queue
 import subprocess
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
+import uvicorn.loops.asyncio
 
-from qkvm import activity, amt, egress, history, jetkvm, kvm, netbind, redfish, tailnet, video
+from qkvm import _loop, activity, amt, devicecode, egress, history, jetkvm, kvm, netbind, redfish, tailnet, video, vncdevice
 from tests import stand_ins
 
 # Where qKVM looks for the tailnets of the computer it runs on, as the program has it: kept for the tests of the lookups
@@ -29,6 +31,24 @@ SCALE = 300.0  # how much shorter every wait is for a test that asks for `scaled
 # The step the clock the program waits by (time.monotonic) moves in, as this Python says: a sixty-fourth of a second on
 # Windows before Python 3.13, next to nothing elsewhere.
 CLOCK_STEP = time.get_clock_info("monotonic").resolution
+
+
+def every_loop_as_the_walls(make: Callable[[], asyncio.AbstractEventLoop]) -> None:
+    """Every event loop of the tests made by `make`: a test client's and asyncio.run's, which Python's policy makes, and a
+    stand-in's web server's, which uvicorn makes."""
+    windows: Any = asyncio
+
+    class Policy(windows.WindowsProactorEventLoopPolicy):  # type: ignore[misc]
+        _loop_factory = staticmethod(make)
+
+    asyncio.set_event_loop_policy(Policy())
+    uvicorn.loops.asyncio.asyncio_loop_factory = lambda use_subprocess=False: make  # type: ignore[assignment]
+
+
+# Where Python's own loop can end the process as it ends (qkvm/_loop.py says when), the tests' loops are the wall's: they
+# end thousands of loops in one process, and a run of them ended so now and then, at any test at all.
+if (own := _loop.factory()) is not None:
+    every_loop_as_the_walls(own)
 
 
 def at_least(seconds: float) -> float:
@@ -118,6 +138,12 @@ def nobody_asked_about_releases(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.setenv("QKVM_UPDATE_API", "http://127.0.0.1:9")
     monkeypatch.setenv("QKVM_UPDATE_FILES", "http://127.0.0.1:9")  # (and where the libraries a release lists are fetched)
+
+
+@pytest.fixture(autouse=True)
+def nothing_left_down() -> None:
+    """What a test's sessions left down on a stand-in is kept by its address, and the next stand-in may be given the same port."""
+    vncdevice._LEFT_DOWN.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -218,6 +244,7 @@ def nothing_rejected_before() -> None:
     program runs. The stand-in device of one test may be given the port another one's had: it is not to
     find that one's rejected password waiting for it. (Nor one an engine with Intel AMT took: amt._SIGN_INS.)"""
     kvm.REJECTED.clear()
+    devicecode.CODES.clear()  # (nor the session a KVM gave for a two-factor code, or how many it did not take)
     amt._SIGN_INS.clear()
     amt._LAST_TRIED.clear()
 

@@ -26,10 +26,14 @@ import pytest
 
 from qkvm import jetkvm, kvm, live, update, vault
 from tests.fake_jetkvm import FakeJetKvm, JetState, no_long_handshake, presses_wait
+from tests.standstills import Standstills
 from tests.test_live import Viewer, Wall
 from tests.test_wall import wait_until
 
 ALPHABET = [0x04 + i for i in range(26)]
+# Seconds whoever asks for a key waits for the answer: on a busy computer making the connection to the JetKVM takes longer than
+# the ten seconds of a test's browser (the wall itself gives it jetkvm.CONNECT_TIMEOUT, 15, and each question after it 8).
+A_CONNECTION_MADE = 60.0
 # (A line is held by a `Viewer` for as long as a test wants it, not in a `with`: as in test_live.py.)
 pytestmark = pytest.mark.filterwarnings(r"ignore:connect\(\) must be used as a context manager:DeprecationWarning")
 
@@ -98,17 +102,19 @@ def test_the_pointer_follows_where_it_is_put_now_and_not_every_place_it_was_on_t
             assert line.picture(timeout=20).kind == 2
             line.say(t="control", on=True)
             assert line.word("control")["on"] is True
-            for step in range(1, 61):
-                line.say(t="m", x=step * 100, y=step * 50)
-                time.sleep(0.01)
-            stopped = time.monotonic()
-            wait_until(lambda: jet.state.mouse[-1:] == [("abs", 6000, 3000, 0)], f"the pointer did not end where it was put: {jet.state.mouse[-5:]}", timeout=60)
+            with Standstills() as stood:
+                for step in range(1, 61):
+                    line.say(t="m", x=step * 100, y=step * 50)
+                    time.sleep(0.01)
+                stopped = time.monotonic()
+                wait_until(lambda: jet.state.mouse[-1:] == [("abs", 6000, 3000, 0)], f"the pointer did not end where it was put: {jet.state.mouse[-5:]}", timeout=60)
             # Soon after the hand stopped, in the JetKVM's own time: a few of its answers (each place goes once the one
             # before was answered), where every place sent on regardless came dozens later. (In seconds, a busy computer
-            # took two for one answer.)
+            # took two for one answer. Less what the whole computer stood still.)
             took = sorted(later - sooner for sooner, later in zip(jet.state.mouse_at, jet.state.mouse_at[1:], strict=False))
             answer = took[len(took) // 2] if took else 0.05
-            assert jet.state.mouse_at[-1] - stopped < 6 * answer + 0.5, f"the pointer came to where it was put {jet.state.mouse_at[-1] - stopped:.2f} s after the hand had stopped, where an answer takes {answer:.2f} s"
+            after = jet.state.mouse_at[-1] - stopped - stood.between(stopped, jet.state.mouse_at[-1])
+            assert after < 6 * answer + 0.5, f"the pointer came to where it was put {after:.2f} s after the hand had stopped, where an answer takes {answer:.2f} s"
             places = [(x, y) for _, x, y, _ in jet.state.mouse]
             assert len(places) < 40, f"{len(places)} places were sent for 60 moves to a JetKVM that answers every 50 ms"
             assert places == sorted(places), f"the pointer went back to where it had been: {places}"
@@ -254,7 +260,6 @@ def test_an_answer_that_comes_too_late_ends_the_connection_and_leaves_no_key_dow
     # (Found by the review: a key whose press was answered late was done late, its release was dropped, and the wall
     # told nobody: the key stayed down, and the computer repeated it. A JetKVM lets go of every key when a connection
     # ends: a real one did at once.)
-    monkeypatch.setattr(jetkvm, "TAKE_WITHIN", 1.0, raising=False)
     jet = FakeJetKvm(JetState(hidrpc=False, width=640, height=360)).start()
     try:
         with Wall(tmp_path) as wall:
@@ -263,11 +268,14 @@ def test_an_answer_that_comes_too_late_ends_the_connection_and_leaves_no_key_dow
             line.say(t="k", u=0x04, d=False)
             wait_until(lambda: len(jet.state.reports) >= 2, "the first key did not arrive")
             sessions = jet.state.sessions
-            jet.state.together = 1.5  # an answer that comes late (a packet lost and sent again, twice): the call is done late
+            its_own = jetkvm.TAKE_WITHIN
+            monkeypatch.setattr(jetkvm, "TAKE_WITHIN", 1.0)  # (for this key alone: any other has the program's own five seconds)
+            jet.state.together = 3.0  # an answer that comes late (a packet lost and sent again, twice): the call is done late
             line.say(t="k", u=0x05, d=True)
             line.say(t="k", u=0x05, d=False)
             wait_until(lambda: 0x05 in [codes[0] for _, codes in jet.state.typed], "the late press was never done", timeout=10)
             jet.state.together = 0.005
+            monkeypatch.setattr(jetkvm, "TAKE_WITHIN", its_own)
             wait_until(lambda: jet.state.down == [], f"a key stays down on the machine: {jet.state.down}", timeout=10)
             line.say(t="k", u=0x06, d=True)  # the holder is told at the next word
             taken = line.word("control", timeout=10)
@@ -462,6 +470,7 @@ def test_an_action_whose_key_press_is_answered_late_lets_go_by_ending_the_connec
     try:
         with Wall(tmp_path) as wall:
             admin = wall.browser()
+            admin.timeout = A_CONNECTION_MADE
             device = wall.add(admin, jet.url)
             assert admin.post(f"/api/v1/devices/{device}/actions", json={"action": "text", "text": "x"}).status_code == 200
             sessions = jet.state.sessions
@@ -529,15 +538,18 @@ def test_nothing_waiting_and_no_typed_key_goes_after_the_jetkvms_own_page_took_i
         assert after == [], f"{len(after)} reports went after the JetKVM's own page took it"
         with Wall(tmp_path) as wall:
             admin = wall.browser()
+            admin.timeout = A_CONNECTION_MADE
             device = wall.add(admin, jet.url)
             answers: list[Any] = []
-            text = "abcdefghijklmnopqrstuvwxyz" * 2
+            # (Long enough to be typed still when the page's connection is made, which takes a busy computer several seconds;
+            # the typing ends there. Two alphabets were typed to their end by then, 1 of 30 on a loaded Windows.)
+            text = "abcdefghijklmnopqrstuvwxyz" * 40
             typing = threading.Thread(target=lambda: answers.append(admin.post(f"/api/v1/devices/{device}/actions", json={"action": "text", "text": text})))
             before = len(jet.state.typed)
             typing.start()
             wait_until(lambda: len(jet.state.typed) >= before + 3, "the typing did not begin", timeout=20)
             asyncio.run(its_own_page())
-            typing.join(30)
+            typing.join(A_CONNECTION_MADE)
             reply = answers[0]
             assert (reply.status_code, reply.json()["code"]) in ((409, "in_use"), (502, "dropped")), reply.text
             assert after == [], f"{len(after)} typed reports went after the JetKVM's own page took it"
@@ -811,6 +823,16 @@ def test_a_connection_made_anew_by_the_wall_is_not_the_jetkvm_going_offline(
     # it watched: each is waited for, and the new connection watched from the key until it is there and two seconds more.
     # Until the first connection was there, the line said "connecting" of the JetKVM, as it does of one nothing is known of
     # yet: what it says from the key on is all "online", and nothing it says is "offline".)
+    # (Its connection is ended while the wall is asking how it is, once every few seconds: only a question cut off so was
+    # taken for the JetKVM's silence.)
+    asked: list[str] = []
+    call = jetkvm.JetKvmDevice._call
+
+    async def noted(self: Any, session: Any, method: str, *args: Any, **kwargs: Any) -> Any:
+        asked.append(method)
+        return await call(self, session, method, *args, **kwargs)
+
+    monkeypatch.setattr(jetkvm.JetKvmDevice, "_call", noted)
     monkeypatch.setattr(jetkvm, "TAKE_WITHIN", 1.0, raising=False)
     caplog.set_level(logging.INFO, logger="qkvm")
     jet = FakeJetKvm(JetState(hidrpc=False, width=640, height=360)).start()
@@ -826,10 +848,18 @@ def test_a_connection_made_anew_by_the_wall_is_not_the_jetkvm_going_offline(
             line.words = [word for word in line.words if word["t"] != "state"]
             assert all(word["state"] in ("connecting", "online") for word in before), before
             sessions = jet.state.sessions
-            jet.state.together = 1.5
+            jet.state.together, jet.state.video_answer_late = 1.5, 20.0
+            states = []
+            asked.clear()
+            began = time.monotonic()
+            while "getVideoState" not in asked:
+                assert time.monotonic() - began < 30, "the JetKVM was not asked how it is"  # (room only)
+                states.append(admin.get("/api/v1/status").json()[device]["state"])
+                time.sleep(0.05)
+            time.sleep(0.3)  # (the question has arrived; those over the new connection are answered at once)
+            jet.state.video_answer_late = 0.0
             line.say(t="k", u=0x05, d=True)
             line.say(t="k", u=0x05, d=False)
-            states = []
             began = time.monotonic()
             anew = None  # (when the new connection was offered)
             while time.monotonic() - began < 6 or anew is None or time.monotonic() - anew < 2:
@@ -850,7 +880,9 @@ def test_a_connection_made_anew_by_the_wall_is_not_the_jetkvm_going_offline(
                 except TimeoutError:
                     break
             assert all(word["state"] == "online" for word in said), said
-            assert not [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+            # (That decoding fell behind is said where this computer stood still for a moment, and is not about the connection.)
+            warned = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+            assert not [said for said in warned if "fell behind decoding" not in said]
             assert "made anew" in caplog.text
             line.close()
     finally:

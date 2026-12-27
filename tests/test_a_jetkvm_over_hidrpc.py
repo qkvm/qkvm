@@ -59,6 +59,7 @@ import pytest
 from qkvm import jetkvm, kvm, live, update, vault, video
 from tests import fake_jetkvm
 from tests.fake_jetkvm import FakeJetKvm, JetState, no_long_handshake
+from tests.standstills import Standstills
 from tests.test_live import Wall
 from tests.test_wall import wait_until
 
@@ -470,7 +471,7 @@ def test_b1_a_key_held_over_the_live_line_is_kept_alive_and_let_go_of_by_one_mes
             wall.say("keyboardReport", dict(PRESS_A), on=held)
             await asyncio.sleep(1.0)
             over.set()
-            if jet.state.down == [0x04] and jet.state.auto_released == [] and jet.state.keep_alives_refused == 0:
+            if jet.state.down == [0x04] and jet.state.auto_released == [] and jet.state.keep_alives_refused == 0 and jet.state.keep_alives >= 10:
                 break
             # (A keep-alive goes every 30 ms, and the JetKVM lets go of a key 100 ms after the last: a computer that stood still
             # for most of the difference had it let go of with nothing wrong, and it is held once more. Else: a fault.)
@@ -556,6 +557,7 @@ def test_d1_a_connection_the_wall_makes_anew_lets_go_at_once_and_ends_at_once(hi
     # only at the next look of the connection's loop, up to a second later: a modifier or a button the live line held stayed
     # down on the computer until then. The letting go goes as the end is decided, and the connection ends at once.
     jet = FakeJetKvm(JetState(hidrpc=hidrpc, width=640, height=360)).start()
+    spans: list[tuple[float, float]] = []
 
     async def test(wall: jetkvm.JetKvmDevice) -> None:
         held = await wall.input_ready()
@@ -570,15 +572,20 @@ def test_d1_a_connection_the_wall_makes_anew_lets_go_at_once_and_ends_at_once(hi
         assert held.abs_sent is not None and held.abs_sent[2] == 0, held.abs_sent
         if hidrpc:
             assert held.kb_sent == jetkvm.NOTHING_DOWN, held.kb_sent  # (over JSON-RPC the JetKVM lets go of the keyboard as it ends)
+        assert held.wake.is_set()  # (and the connection's loop is woken: its next look may happen to be due just now, too)
         while not held.done.is_set() and time.monotonic() - began < 5:
             await asyncio.sleep(0.01)
-        ended = time.monotonic() - began
-        # (Ended once the letting go has left, LET_GO_WAIT at the most, not at the loop's next look a second later.)
-        assert held.done.is_set() and ended < jetkvm.LET_GO_WAIT + 0.4, ended
+        spans.append((began, time.monotonic()))
+        assert held.done.is_set()
         await settled(lambda: nothing_down(jet))
         assert nothing_down(jet), f"down: {jet.state.down} {jet.state.modifier} {jet.state.buttons}"
 
-    run(jet, test)
+    with Standstills() as stood:
+        run(jet, test)
+    # (Ended once the letting go has left, LET_GO_WAIT at the most, not at the loop's next look a second later. Less what the
+    # whole computer stood still.)
+    ended = spans[0][1] - spans[0][0] - stood.between(*spans[0])
+    assert ended < jetkvm.LET_GO_WAIT + 0.4, ended
 
 
 def test_d2_when_the_wall_vanishes_the_jetkvm_lets_go_of_a_held_key_within_a_tenth_of_a_second() -> None:
@@ -698,6 +705,9 @@ def test_d5_after_a_connection_ended_with_a_key_that_may_be_down_the_next_begins
 
 def test_e1_a_key_held_at_the_hand_over_is_let_go_of_once_and_nothing_else_goes(monkeypatch: pytest.MonkeyPatch) -> None:
     slower_clock(monkeypatch)
+    # (The key is held for a second and let go of by the wall alone here: a computer that stood still for longer than the
+    # slower clock's second had the JetKVM let go of it before the hand-over.)
+    monkeypatch.setattr(fake_jetkvm, "RELEASE_AFTER", 60.0)
     jet = FakeJetKvm(JetState(width=640, height=360, hand_over_close=1.0)).start()
 
     async def test(wall: jetkvm.JetKvmDevice) -> None:
@@ -1294,14 +1304,15 @@ def test_r8_where_only_the_hidrpc_channel_closes_a_button_held_is_let_go_of_over
 
 
 def test_r9_the_jetkvm_saying_the_keys_down_in_another_order_is_heard_all_the_same(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(jetkvm, "RPC_TIMEOUT", 1.0)
+    # (A word that is not heard is waited for a minute here, so that a computer that stands still is not taken for one.)
+    monkeypatch.setattr(jetkvm, "RPC_TIMEOUT", 60.0)
     jet = FakeJetKvm(JetState(keys_said_backwards=True, width=640, height=360)).start()
 
     async def test(wall: jetkvm.JetKvmDevice) -> None:
         await wall.input_ready()  # (connected first: only the keys are timed)
         began = time.monotonic()
         await wall.act("keys", keys="KeyA,KeyB")
-        assert time.monotonic() - began < 0.9, "the word that it had the keys was not heard"
+        assert time.monotonic() - began < 30, "the word that it had the keys was not heard"
         assert jet.state.reports == [(0, [0x04, 0x05]), (0, [])], jet.state.reports
 
     run(jet, test)
@@ -1337,31 +1348,25 @@ def test_r11_a_layout_never_chosen_is_us_english_as_the_jetkvms_own_page_takes_i
     run(jet, test)
 
 
-def slow_letting_go_at_the_end(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The connection's own letting go, as the wall ends it, a second late: as when it looks just after the end began
-    (it looks once a second)."""
-    real = jetkvm.JetKvmDevice._let_go_before_closing
+def held_letting_go_at_the_end(monkeypatch: pytest.MonkeyPatch) -> asyncio.Event:
+    """The connection's own letting go, as the wall ends it, held back until the event given is set (half a minute at the most):
+    whatever is let go of before that, something else let go of."""
+    real, looked = jetkvm.JetKvmDevice._let_go_before_closing, asyncio.Event()
 
     async def slow(self: Any, session: Any, wait: bool) -> None:
-        await asyncio.sleep(1.0)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(looked.wait(), 30)
         await real(self, session, wait)
 
     monkeypatch.setattr(jetkvm.JetKvmDevice, "_let_go_before_closing", slow)
-
-
-async def down_for(jet: FakeJetKvm, within: float = 2.0) -> float:
-    """How long until nothing is down at the stand-in (`within` where it stays down)."""
-    began = time.monotonic()
-    while (jet.state.down or jet.state.modifier) and time.monotonic() - began < within:
-        await asyncio.sleep(0.005)
-    return time.monotonic() - began
+    return looked
 
 
 def test_r12_an_actions_key_down_as_its_connection_is_marked_to_end_is_let_go_of_by_the_action(monkeypatch: pytest.MonkeyPatch) -> None:
     # (The action stopped without letting go of the key the JetKVM had: down until the connection was looked at, up to a
     # second later, long enough for the computer to repeat it. A typed key is a whole report: the JetKVM never lets go
     # of it by itself.)
-    slow_letting_go_at_the_end(monkeypatch)
+    looked = held_letting_go_at_the_end(monkeypatch)
     jet = FakeJetKvm(JetState(width=640, height=360)).start()
 
     async def test(wall: jetkvm.JetKvmDevice) -> None:
@@ -1376,10 +1381,11 @@ def test_r12_an_actions_key_down_as_its_connection_is_marked_to_end_is_let_go_of
         assert seen, "no key was typed"
         wall._make_anew(held, "a test")
         with pytest.raises(kvm.KvmError) as stopped:
-            await asyncio.wait_for(typing, 3)
+            await asyncio.wait_for(typing, 10)
         assert stopped.value.code == "action_failed" and "Typing was stopped after" in stopped.value.message, stopped.value.as_dict()
-        took = await down_for(jet)
-        assert took < 0.3, f"a typed key was down {took:.2f} s after the action stopped: {jet.state.down}"
+        await settled(lambda: nothing_down(jet), within=10)
+        assert nothing_down(jet), f"a typed key was down after the action stopped: {jet.state.down}"
+        looked.set()
 
     run(jet, test)
 
@@ -1388,22 +1394,24 @@ def test_r13_a_live_lines_key_is_not_kept_alive_once_its_connection_is_marked_to
     # (The keep-alive went on until the connection was looked at, the line's letting go being refused meanwhile: the key
     # held up to a second. Stopped, the JetKVM lets go of it itself within a tenth of a second. Since the letting go goes as
     # the end is decided (register row 16), it is let go of by that, sooner still: the keep-alive stops all the same.)
-    slow_letting_go_at_the_end(monkeypatch)
+    looked = held_letting_go_at_the_end(monkeypatch)
+    # (The JetKVM lets go of no key by itself here, so that what lets go of it is the wall.)
     slower_clock(monkeypatch)
+    monkeypatch.setattr(fake_jetkvm, "RELEASE_AFTER", 60.0)
     jet = FakeJetKvm(JetState(width=640, height=360)).start()
 
     async def test(wall: jetkvm.JetKvmDevice) -> None:
         held = await wall.input_ready()
         assert isinstance(held, jetkvm._Session) and held.road == "hidrpc"
         wall.say("keyboardReport", dict(PRESS_A), on=held)
-        await asyncio.sleep(1.2)  # (longer than the JetKVM keeps a key nothing keeps alive)
-        assert jet.state.down == [0x04], "the key was not held"
+        await settled(lambda: jet.state.keep_alives >= 10, within=10)
+        assert jet.state.down == [0x04] and jet.state.keep_alives >= 10, f"the key was not held and kept alive: {jet.state.down}, {jet.state.keep_alives}"
         kept_alive = jet.state.keep_alives
         wall._make_anew(held, "a test")
-        took = await down_for(jet)
-        assert took < 0.3, f"the key was kept down {took:.2f} s after the connection was marked to end"
-        await asyncio.sleep(0.2)
+        await settled(lambda: nothing_down(jet), within=10)  # (and four tenths of a second more: a dozen keep-alives' time)
+        assert nothing_down(jet), "the key was kept down after the connection was marked to end"
         assert jet.state.keep_alives <= kept_alive + 1, "kept alive after the connection was marked to end"  # (one on its way)
+        looked.set()
 
     run(jet, test)
 
@@ -1583,7 +1591,9 @@ def test_r16_over_json_rpc_the_letting_go_on_an_end_the_wall_decides_waits_for_t
 def test_p1_a_jetkvm_deaf_to_key_frame_requests_is_not_said_to_have_stopped_sending_video_nor_counted_as_down(monkeypatch: pytest.MonkeyPatch) -> None:
     # The JetKVM/Proxmox review (P1, a LOW; review-jet2\probes\probe_p1_jetkvm_that_never_answers_a_key_frame_request.py):
     # decoding fell behind, what came was let go of up to a key frame and one was asked for, and the JetKVM never answered
-    # the request (a firmware that reads it and throws it away; the stand-in sends one by itself in twenty-five seconds).
+    # the request (a firmware that reads it and throws it away; of a still screen the stand-in sends one by itself in
+    # twenty-five seconds. Of its moving bar it did every seven or eight: on a busy computer one came before the wall had
+    # waited its five, the picture went on, and nothing was left to see here).
     # The connection ended "The JetKVM stopped sending video", counted as the JetKVM being down. Its video came all along:
     # the connection is made anew (a new one begins with a key frame), which is not counted.
     from aiortc import rtcrtpsender
@@ -1594,16 +1604,16 @@ def test_p1_a_jetkvm_deaf_to_key_frame_requests_is_not_said_to_have_stopped_send
     monkeypatch.setattr(rtcrtpsender.RTCRtpSender, "_send_keyframe", lambda self: None)
     # (Held at one rate: aiortc's encoder also starts afresh, with a key frame, where the bitrate estimate moves.)
     monkeypatch.setattr(h264, "clamp_bitrate", lambda bitrate: h264.DEFAULT_BITRATE)
-    slow_until = [0.0]
+    slow = threading.Event()  # (set until decoding has fallen behind)
     real_decode = video.H264Decoder.decode
 
     def decode(self: Any, encoded: Any) -> Any:
-        if time.monotonic() < slow_until[0]:
+        if slow.is_set():
             time.sleep(0.3)
         return real_decode(self, encoded)
 
     monkeypatch.setattr(video.H264Decoder, "decode", decode)
-    jet = FakeJetKvm(JetState(width=640, height=360)).start()
+    jet = FakeJetKvm(JetState(width=640, height=360, still=True)).start()
 
     async def test(wall: jetkvm.JetKvmDevice) -> None:
         held = await wall.input_ready()
@@ -1613,7 +1623,9 @@ def test_p1_a_jetkvm_deaf_to_key_frame_requests_is_not_said_to_have_stopped_send
             assert time.monotonic() < until and not held.done.is_set(), "no first picture"
             await asyncio.sleep(0.05)
         failures = wall._failures
-        slow_until[0] = time.monotonic() + 3.0
+        slow.set()
+        await settled(lambda: getattr(held.decoding, "let_go", 0) > 0 or held.done.is_set(), within=15)
+        slow.clear()
         await settled(lambda: held.done.is_set(), within=15)
         assert held.done.is_set() and getattr(held.decoding, "let_go", 0) > 0, "decoding never fell behind"
         said = " ".join(str(error) for error in (held.error, held.lost) if error is not None)
@@ -1673,15 +1685,28 @@ def test_a_jetkvm_deaf_to_key_frame_requests_is_made_anew_less_and_less_often(mo
     assert stalls[1] >= 1.0 and stalls[2] >= 2.0, stalls  # (half a second, one, two: each twice the one before)
 
 @pytest.mark.parametrize("end", ["an oversized message", "the decoder failed"])
-def test_r16_on_the_other_ends_the_wall_decides_what_is_down_is_let_go_of_at_once(end: str) -> None:
+def test_r16_on_the_other_ends_the_wall_decides_what_is_down_is_let_go_of_at_once(monkeypatch: pytest.MonkeyPatch, end: str) -> None:
     # The JetKVM/Proxmox review (R16, a LOW; review-jet2\probes\probe_r16_other_ends_the_wall_decides.py): `_make_anew` wakes
     # the connection's loop, and the letting go is at once. The other ends the wall decides (a message larger than any a
     # JetKVM sends, a decoder that failed, the status's "stopped answering") woke nothing: a modifier and a button stayed down
     # until the loop looked, up to a second later. They wake it.
+    #
+    # Here the loop does not look by itself: what is let go of is so because the end woke it, however long the computer
+    # takes over it.
     from aiortc.mediastreams import MediaStreamError
 
+    real = jetkvm._heard_or_woken
+
+    async def heard_or_woken(heard: Any, wake: asyncio.Event) -> Any:
+        while True:
+            try:
+                return await real(heard, wake)
+            except TimeoutError:
+                if wake.is_set():
+                    raise
+
+    monkeypatch.setattr(jetkvm, "_heard_or_woken", heard_or_woken)
     jet = FakeJetKvm(JetState(width=640, height=360)).start()
-    took: list[float] = []
 
     class Ended:
         async def recv(self) -> object:
@@ -1693,19 +1718,16 @@ def test_r16_on_the_other_ends_the_wall_decides_what_is_down_is_let_go_of_at_onc
             assert isinstance(held, jetkvm._Session)
             wall.say("keyboardReport", {"modifier": 0x02, "keys": []}, on=held)
             wall.say("absMouseReport", {"x": 300, "y": 400, "buttons": 1}, on=held)
-            await settled(lambda: jet.state.buttons == 1 and jet.state.modifier == 0x02, within=1.0)
-            await asyncio.sleep(0.1)  # (into the loop's second-long wait)
-            began = time.monotonic()
+            await settled(lambda: jet.state.buttons == 1 and (0x02, []) in jet.state.reports, within=30)
+            assert jet.state.buttons == 1 and (0x02, []) in jet.state.reports, "never down at the JetKVM"
             if end == "an oversized message":
                 wall._on_message(held, "x" * (jetkvm.MOST_RPC_MESSAGE + 1))
             else:
                 held.decoding.ended = "failed"  # (as the queue notes a decoder that failed, and its track then ends)
                 await wall._watch(held, Ended())
-            while (jet.state.buttons or jet.state.modifier) and time.monotonic() - began < 3:
-                await asyncio.sleep(0.005)
-            took.append(round(time.monotonic() - began, 3))
-            await asyncio.sleep(0.3)
+            await settled(lambda: not jet.state.buttons and not jet.state.modifier, within=30)
+            assert (jet.state.buttons, jet.state.modifier) == (0, 0), "still down at the JetKVM"
+            jet.state.reports.clear()
             held = await wall.input_ready()
 
     run(jet, test)
-    assert max(took) < 0.3, took

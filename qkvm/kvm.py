@@ -9,6 +9,7 @@ import functools
 import hashlib
 import json
 import logging
+import math
 import re
 import socket
 import ssl
@@ -25,6 +26,10 @@ from websockets.asyncio.client import ClientConnection
 from websockets.asyncio.client import connect as _ws_connect
 from websockets.exceptions import InvalidStatus, WebSocketException
 from websockets.frames import CloseCode, Opcode
+
+from . import devicecode
+from .devicecode import CODES
+from .netbind import sent_at_once
 
 if TYPE_CHECKING:
     from .video import VideoUnavailable
@@ -270,6 +275,7 @@ STATUS_TTL = 4.0
 STATUS_FIRST_WAIT = 1.5  # how long the very first status of a device may hold a caller up
 ABOUT_TTL = 600.0  # model and firmware version rarely change
 ABOUT_RETRY = 60.0  # ...and how soon a kvmd KVM is asked again whose answer said neither whether it is GL.iNet's nor stock (see KvmDevice._glinet)
+GLINET_HELD = 180.0  # a KVM known for GL.iNet's says for this long that it has none of its routes before it is taken for a stock one
 # A power board the KVM said it has, this long ago or less, is not taken away by a look that says otherwise or says
 # nothing. A Comet's board answers one asker at a time and tells whoever asks meanwhile that there is none (two askers
 # at once on a real one, 2026-10-14: one answer in five); the tile's power buttons went with each such answer.
@@ -317,6 +323,8 @@ SWITCH_UNSAID = (
     "pressed; its screen changed, but its switch did not say which computer is on it, so the change was not taken for its "
     "restart: look at it before pressing again"
 )
+# What a restart for a mounted image says of a press whose effect nobody saw (`restart_pressed`).
+NOT_LOOKED_AT = "pressed; qKVM did not see what became of it: look at the machine before pressing again"
 RESET_TIER = "480"
 # A KVM's power board says how it is on the KVM's line for events (kvmd's /api/ws), at once and at every change, as the KVM's
 # own page reads it; asked at /api/atx instead, a Comet's board answers one asker at a time and tells whoever asks meanwhile
@@ -342,6 +350,9 @@ MSD_EVERY = 30.0
 # Set once the KVM has answered a power button's click, for the time the button is held and its change waited for: a
 # request cut off after that (the wall stopped) was pressed, and is said so, not "may have been done" and offered again.
 PRESS_ANSWERED: contextvars.ContextVar[bool] = contextvars.ContextVar("press_answered", default=False)
+# Whether what a power board's press was to do was seen: the computer come on or gone off by the board, a restart by its screen.
+# Where nothing could be looked for, the action ends all the same: `media_restart` says no more than was seen.
+PRESS_SEEN: contextvars.ContextVar[bool] = contextvars.ContextVar("press_seen", default=False)
 # Said by a driver that knows when its press goes out (the Fingerbot's): False until the click is on its way, True from then
 # on; None where the driver does not say. A request cut off by qKVM stopping while it was False pressed nothing: the KVM was
 # only being asked (whether a Fingerbot is paired, say), and the log says so, not "it may have been done".
@@ -598,6 +609,9 @@ KEYS_AFTER_READ = 0.5
 class _TooLate(Exception):
     """Not sent: it would have gone out later than its SENT_BY."""
 CERT_TIMEOUT = 5.0  # seconds a device has to show its certificate
+# A person's two-factor code: the seconds until its answer in all, whatever the KVM does with them (the page and the apps wait
+# longer); of these, the ones in which the KVM is asked whether it can take a code now; and for a free connection, each time.
+CODE_WITHIN, CODE_ASKED_WITHIN, CODE_POOL = 25.0, 10.0, 3.0
 CONNECT_MARGIN = 0.5  # the time for a whole exchange is at least this much more than getting a connection can take
 STOP_TRIES, STOP_WAIT = 4, 0.5  # how often a task is told to stop, and how long each time is waited for it to
 
@@ -607,6 +621,20 @@ _NO_CHECK_TIME = 0x200000  # OpenSSL's X509_V_FLAG_NO_CHECK_TIME; the ssl module
 
 
 NO_SAID = "Login rejected - check the username and password"  # what a tile says whose saved login the device does not take
+# ...and a KVM's that kvmd runs on: it answers a missing two-factor code with the same no, and never says that it wants one.
+KVMD_NO_SAID = f"{NO_SAID}, and whether this KVM asks for a two-factor code"
+# What is said of a two-factor code (devicecode.py) that was typed and got nobody signed in: the Desktop App says the same.
+CODE_REFUSED = (
+    "The KVM did not take it. The code may be wrong or run out, the KVM's clock may be off, or the saved password may not be right "
+    "any more: the KVM does not say which. Type the next code."
+)
+CODE_SPENT = "The code may have been used: type the next one."  # it went out, and what came of it is not known
+CODE_UNANSWERED = {
+    "timeout": f"The KVM did not answer in time. {CODE_SPENT}",
+    "dropped": f"The connection to the KVM broke off before it answered. {CODE_SPENT}",
+}
+# ...and where it was qKVM that ended it: the tile was removed or edited, or the wall locked itself.
+CODE_LET_GO = f"qKVM let go of this KVM while it was signing in. {CODE_SPENT}"
 
 
 class AlreadySo(Exception):
@@ -625,6 +653,15 @@ class SeenOnInput(AlreadySo):
 
     def __init__(self, port: int) -> None:
         super().__init__(f"pressed; the screen of the computer on input {port + 1} changed, as at a restart (the KVM's power board may be wired to another computer)")
+
+
+def restart_pressed(said: object, on: bool | None, whose: str) -> str:
+    """What a restart for a mounted image says where nobody saw the machine restart, or come on: `said`, the press's own word
+    on it (NotSeen's, SeenOnInput's or NOT_LOOKED_AT), and whether the machine was `on` as its power board said it before.
+    None: it was not known; reset was pressed then, which does nothing to a machine that is off, and that is said."""
+    button = "It was off, and its power button" if on is False else "Its reset button"
+    unknown = " (whether it was on was not known: if it was off, it is off still)" if on is None else ""
+    return f"{button} was {said}{unknown}; then pick the {whose}'s drive in its boot menu where it does not start from it by itself."
 
 
 def wait_after_rejections(times: int) -> float:
@@ -834,6 +871,11 @@ def sign_in_waits() -> httpx.Timeout:
     return httpx.Timeout((WAITS.read or 8.0) * SIGN_IN_PATIENCE, connect=WAITS.connect)
 
 
+def _soon_or_not(waits: httpx.Timeout) -> httpx.Timeout:
+    """The same waits, with a short one for a free connection: what is asked for a person's two-factor code (CODE_WITHIN)."""
+    return httpx.Timeout(connect=waits.connect, read=waits.read, write=waits.write, pool=CODE_POOL)
+
+
 class KvmError(Exception):
     def __init__(self, code: str, message: str, status: int = 502, use: str | None = None) -> None:
         super().__init__(message)
@@ -843,9 +885,23 @@ class KvmError(Exception):
         # An address the device itself says to use instead (`https_only`: its plain one sends everybody there): offered to
         # whoever adds or edits it, never followed by qKVM itself.
         self.use = use
+        self.retry_after: int | None = None  # seconds until it is worth asking again, where that is known (a code held back: devicecode.py)
+        self.code_sent = False  # of a sign-in with a two-factor code (KvmDevice.give_code): the code went out, and got nobody signed in
 
     def as_dict(self) -> dict[str, str]:
         return {"code": self.code, "message": self.message}
+
+
+def _in_a_while(error: KvmError, left: float) -> KvmError:
+    """The same refusal, with how long it lasts (a `Retry-After`, to whoever asked)."""
+    error.retry_after = max(1, math.ceil(left))
+    return error
+
+
+def _code_went(error: KvmError) -> KvmError:
+    """The same refusal, of a sign-in whose two-factor code went out: whoever asked writes that down, and says it."""
+    error.code_sent = True
+    return error
 
 
 def no_video(unable: VideoUnavailable) -> KvmError:
@@ -878,6 +934,9 @@ class DeviceSpec:
     # A KVM's: where it has shown several inputs, the mark of the machine it showed them at (several_mark), as its tile's record
     # keeps it (store.DeviceRecord.several_inputs_at); "" none. Taken as so only while that is the machine the spec is at.
     several_at: str = ""
+    # A KVM that kvmd runs on, with two-factor login switched on there (store.DeviceRecord.two_factor): its password is never
+    # sent alone, and where it holds no session a person types the code (KvmDevice.give_code).
+    two_factor: bool = False
 
 
 @dataclass(frozen=True)
@@ -1328,6 +1387,48 @@ class _HowItWent:
         return not self.made and not self.answered
 
 
+GOES_OUT_NOW = "http11.send_request_headers.started"  # the HTTP library's word (its `trace`) right before it writes a request
+
+
+class _GoesOut:
+    """A request on a connection made for it alone (KvmDevice._request, `alone`): whether it may have reached the device, by what
+    the HTTP library says as it goes (its `trace`) and by how it ended. In doubt it may have: a library that names its steps
+    another way, or tells of none, must not have a press that went out said to be none. So it did not only where the library
+    was never given it, was last heard to be connecting, or says itself that no connection was had, and where it was refused
+    here right before it was written: `still` (whether whoever wanted it may still have it) is asked once more there."""
+
+    def __init__(self, request: httpx.Request, still: Callable[[], bool] | None) -> None:
+        self.given = self.over = False  # given to the library; whoever asked has been told how it ended
+        self._connecting = self._beyond = self._refused = False
+        self._still = still
+        request.extensions["trace"] = self._said
+
+    async def _said(self, event: str, info: Any) -> None:
+        if event.startswith("connection."):
+            self._connecting = not event.endswith(".complete")
+            return
+        if not self._beyond and not self._refused:
+            if self.over:  # (they were told that it never went out: it does not go now, whatever the library went on with)
+                self._refused = True
+                raise RETIRED.with_traceback(None)
+            if event == GOES_OUT_NOW and self._still is not None and not self._still():
+                self._refused = True
+                raise no_longer_wanted()
+            self._beyond = True
+
+    def may_be_out(self, ex: BaseException) -> bool:
+        """Whether the request, which ended in `ex`, may have reached the device."""
+        if not self.given or self._refused:
+            return False
+        if self._beyond:
+            return True
+        return went_out(ex) if isinstance(ex, httpx.HTTPError) else not self._connecting
+
+
+def no_longer_wanted() -> KvmError:
+    return KvmError("stopped", "It was not done: whoever asked for it may no longer do that", 403)
+
+
 def _dig(obj: Any, *keys: str) -> Any:
     for key in keys:
         if not isinstance(obj, dict):
@@ -1482,6 +1583,10 @@ class _ToADevice(ClientConnection):
     _second, _pings, _frames = 0.0, 0, 0  # the second being counted in, and the pings and pongs, and the frames of any kind, that came in it
     _hung_up = False  # by this program, for what the device sent
 
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        sent_at_once(transport)  # (each key and each move of the pointer is a small piece of its own)
+        super().connection_made(transport)
+
     def data_received(self, data: bytes) -> None:
         # A ping of no bytes is two bytes on the wire, and one read from the network holds a hundred
         # thousand of them. The library works through all of that at once, on the one thread there is, and
@@ -1608,6 +1713,13 @@ def power_said(atx: Any) -> bool | None:
         word = atx["power"]
         return POWER_WORDS.get(word) if isinstance(word, str) else None
     return flag(_dig(atx, "leds", "power"))
+
+
+def power_known(on: bool | None, status: dict[str, Any] | None) -> bool | None:
+    """Whether the computer is on, for a press of its buttons: what its board says (`on`), but "off" only where the last look
+    (`status`) said that there is no picture. Beside a picture the light is not wired to the board (POWER_LED_UNWIRED), and where
+    it is not known whether there is one, the light may be such a light: not known (None)."""
+    return None if on is False and flag(_dig(status, "video", "signal")) is not False else on
 
 
 def board_heard(event: Any) -> dict[str, Any] | None:
@@ -1875,6 +1987,24 @@ def _token_from(resp: httpx.Response) -> str | None:
     return token if isinstance(token, str) and TOKEN.fullmatch(token) else None
 
 
+def _lockout_said(resp: httpx.Response) -> Any:
+    """For how many seconds a KVM that takes no more sign-ins from here says it does so (GL.iNet's kvmd: `remaining_time`, beside its
+    error's name); None where it does not say."""
+    try:
+        said = read_json(resp)
+    except ValueError:
+        return None
+    left = _dig(said, "result", "remaining_time")
+    return _dig(said, "remaining_time") if left is None else left
+
+
+def _takes_none(left: float, sent: bool) -> KvmError:
+    """A KVM's own lockout, for so many seconds more: for the code it was the answer to (`sent`), and for each one after it."""
+    said = f"The KVM takes no sign-in from qKVM for {devicecode.minutes(left)}: too many did not go through."
+    rest = "The code was sent and not taken. No more are sent until then." if sent else "No code is sent until then."
+    return _in_a_while(KvmError("no_sign_in", f"{said} {rest}", 503), left)
+
+
 # Said for a client that was retired (its KVM was edited or removed, or the last person signed out)
 # while a request was still under way on it. The tile asks again and reaches the client that replaced it.
 RETIRED = KvmError("no_stream", "Reconnecting to the KVM", 503)
@@ -1946,7 +2076,7 @@ class Device:
         self._client: httpx.AsyncClient | None = None
         self._tls: ssl.SSLContext | None = None  # how the device's certificate is checked; None without TLS
         self._connect_lock = asyncio.Lock()
-        self._flights: set[asyncio.Future[httpx.Response]] = set()  # requests to the device that are under way
+        self._flights: set[asyncio.Future[Any]] = set()  # requests to the device that are under way (and a wait for its connection: _http_by)
         self._failures = 0  # attempts in a row that found the device down
         self._down_until = 0.0
         self._down_error: KvmError | None = None
@@ -2221,6 +2351,17 @@ class Device:
             # the error it was, every request for its picture was a page in the log.
             raise KvmError("cert_invalid", "The certificate saved for this device cannot be read. Look at its certificate and trust it again.") from None
 
+    def _new_client(self, verify: ssl.SSLContext, limits: httpx.Limits) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            base_url=self.spec.base_url,
+            verify=verify,
+            timeout=self.WAITS or WAITS,
+            limits=limits,
+            # Straight to the device, whatever proxy this computer is told to use for the web: the
+            # device is on the local network, and its password is not for a proxy to see.
+            trust_env=False,
+        )
+
     async def _http(self) -> httpx.AsyncClient:
         """The connection to this device, made on first use."""
         async with self._connect_lock:
@@ -2234,15 +2375,7 @@ class Device:
                     raise self._failed(ex) from None
                 if not self._closed:  # not retired while its certificate was being looked at
                     try:
-                        self._client = httpx.AsyncClient(
-                            base_url=self.spec.base_url,
-                            verify=verify,
-                            timeout=self.WAITS or WAITS,
-                            limits=self.LIMITS,
-                            # Straight to the device, whatever proxy this computer is told to use for the web: the
-                            # device is on the local network, and its password is not for a proxy to see.
-                            trust_env=False,
-                        )
+                        self._client = self._new_client(verify, self.LIMITS)
                     except (httpx.InvalidURL, UnicodeError):
                         # An address that was saved and is none the HTTP library takes (it came in a file, or
                         # was written into the settings by hand): a device that cannot be reached, said as that.
@@ -2250,6 +2383,25 @@ class Device:
             if self._closed or self._client is None:
                 raise RETIRED.with_traceback(None)
             return self._client
+
+    async def _send_alone(self, request: httpx.Request, goes: _GoesOut, limit: int, within: float | None) -> httpx.Response:
+        """`_send`, on a connection made for this request (see `_request`, `alone`). REQUEST_OUT is False again where it is sure
+        that nothing of it went out: the connection was refused, never came or was not to be trusted, whoever asked was stopped
+        before it was there or may no longer have it, the device was retired."""
+        client: httpx.AsyncClient | None = None
+        try:
+            verify = self._tls if self._tls is not None else await system_context()
+            client = self._new_client(verify, httpx.Limits(max_connections=1, max_keepalive_connections=0))
+            goes.given = True
+            return await self._send(client, request, limit, within)
+        except BaseException as ex:
+            if not goes.may_be_out(ex):
+                REQUEST_OUT.set(False)
+            raise
+        finally:
+            goes.over = True
+            if client is not None:
+                await client.aclose()
 
     async def _send(
         self, client: httpx.AsyncClient, request: httpx.Request, limit: int, within: float | None = None
@@ -2278,7 +2430,7 @@ class Device:
                 raise RETIRED.with_traceback(None) from None
             raise
 
-    def _landed(self, flight: asyncio.Future[httpx.Response]) -> None:
+    def _landed(self, flight: asyncio.Future[Any]) -> None:
         self._flights.discard(flight)
         if not flight.cancelled():
             flight.exception()  # looked at here, for the case that nobody is waiting for it any more
@@ -2412,6 +2564,8 @@ class KvmDevice(Device):
         self._login_lock = asyncio.Lock()
         self._login_error: KvmError | None = None
         self._login_retry_at = 0.0
+        self._holds_at = float("-inf")  # when the KVM last said, asked just that, that it takes the session (see _refused_with)
+        self._sign_ins = 0  # how many two-factor codes got this client signed in (a look under way then is not the last word)
         self._frames: dict[str, Snapshot] = {}
         self._frame_errors: dict[str, tuple[float, KvmError]] = {}
         self._unseen: set[str] = set()  # sizes whose frame nobody has been handed yet
@@ -2424,6 +2578,8 @@ class KvmDevice(Device):
         # Whether it has GL.iNet's own routes: True where it answered the first of them, False where it said there is no
         # such thing (stock kvmd), None while that is not known (not asked yet, or answered with an error of the moment).
         self._glinet: bool | None = None
+        self._glinet_gone_at: float | None = None  # since when one known for GL.iNet's says that it has no such thing (GLINET_HELD)
+        self._about_kept = False  # what it is, is from before: its last answer did not say it, and it is asked again soon
         self._jiggler_off = False  # the KVM said at the last look that keep-awake is switched off in its own settings
         self._jiggler_blocked = False  # ...said so in the way of GLKVM of late, whose jiggler has settings of its own: see JIGGLER_OFF_THERE
         self._single_port_at: float | None = None  # when the device last said it has no port switch
@@ -2689,8 +2845,16 @@ class KvmDevice(Device):
                 raise self._login_error.with_traceback(None)
             if not self.spec.password:
                 raise KvmError("no_password", "No password saved for this device")
+            if self.spec.two_factor:
+                # Never with the password alone. The session a code got is kept beside the connections, for this very sign-in, the
+                # certificate among it: that is looked at first (_http), where none was trusted yet.
+                await self._http()
+                if (kept := CODES.session(self.spec)) is None:
+                    raise self._needs_code()
+                self._token = kept
+                return kept
             offered = REJECTED.what("login", self.spec)
-            self._not_yet(offered, NO_SAID)
+            self._not_yet(offered, KVMD_NO_SAID)
             client = await self._http()
             login = client.build_request(
                 "POST", "/api/auth/login", data={"user": self.spec.username, "passwd": self.spec.password}, timeout=sign_in_waits()
@@ -2699,22 +2863,22 @@ class KvmDevice(Device):
             try:
                 resp = await self._send(client, login, MAX_REPLY)
             except httpx.HTTPError as ex:
-                raise self._came_to_nothing(offered, _transport_error(ex, self.spec.tls), NO_SAID, before, went_out(ex)) from ex
+                raise self._came_to_nothing(offered, _transport_error(ex, self.spec.tls), KVMD_NO_SAID, before, went_out(ex)) from ex
             except KvmError as ex:
-                raise self._came_to_nothing(offered, ex, NO_SAID, before) from None
+                raise self._came_to_nothing(offered, ex, KVMD_NO_SAID, before) from None
             self._answered()
             # We send the token ourselves; don't let the cookie jar send a stale one too.
             client.cookies.clear()
             if (to := https_instead(self.spec.base_url, resp)) is not None:
                 # Its plain address sends everybody on to HTTPS at the same host. Not followed: said, with that address, and held
                 # back as a sign-in that was neither yes nor no, so that the password does not go out the plain way at every look.
-                self._neither_yes_nor_no(offered, KvmError("bad_response", f"Login failed (HTTP {resp.status_code})"), NO_SAID)
+                self._neither_yes_nor_no(offered, KvmError("bad_response", f"Login failed (HTTP {resp.status_code})"), KVMD_NO_SAID)
                 self._login_error = on_https(to)
                 raise self._login_error
             if resp.status_code in (401, 403):
                 # Every tile refresh ends up here, so back off rather than hammer the
                 # device with a password it has already rejected: longer each time.
-                self._login_error = KvmError("auth_failed", NO_SAID)
+                self._login_error = KvmError("auth_failed", KVMD_NO_SAID)
                 self._login_retry_at = time.monotonic() + REJECTED.said_no(offered)
                 log.warning("%s: login rejected", self.label)
                 raise self._login_error
@@ -2725,15 +2889,197 @@ class KvmDevice(Device):
                     "bad_response",
                     f"Login failed (HTTP {resp.status_code})" if resp.status_code != 200 else "Login succeeded but the device returned no session token",
                 )
-                raise self._neither_yes_nor_no(offered, error, NO_SAID)
+                raise self._neither_yes_nor_no(offered, error, KVMD_NO_SAID)
             self._login_error = None
             REJECTED.accepted(offered)
             self._token = token
             return token
 
+    # --- a two-factor code (see devicecode.py) --------------------------------
+
+    def _needs_code(self) -> KvmError:
+        return KvmError("code_needed", CODES.why(self.spec))
+
+    async def give_code(self, typed: str, still: Callable[[], bool] | None = None, before: str | None = None) -> bool:
+        """Sign in with the code a person has just typed: sent once, right behind the password, and forgotten. False: nothing
+        was sent, the KVM being signed in to by now (somebody else's code was first). KvmError where nobody was signed in: its
+        `code_sent` says whether the code went out, and its message says so too where it did.
+
+        `still`: asked right before it goes out, whether whoever typed it may still do that. `before`: the address of the
+        tile that is being changed to this one (devicecode.Codes.wait_left)."""
+        if not self.spec.two_factor:
+            raise KvmError("not_offered", "This KVM is not set to ask for a two-factor code.", 409)
+        digits = devicecode.digits_of(typed)
+        if digits is None:
+            raise KvmError("invalid", "A two-factor code is six digits. Nothing was sent.", 422)
+        if not self.spec.password:
+            raise KvmError("no_password", "No password saved for this device")
+        if not CODES.begin(self.spec):
+            raise KvmError("busy", "Another code is being tried on this KVM at this moment. Wait for it to finish.", 409)
+        try:
+            return await self._sign_in_with(digits, still, before)
+        finally:
+            CODES.over(self.spec)
+
+    def _held_from_sending(self, before: str | None) -> KvmError | None:
+        """What stands against sending any code just now: the KVM's own lockout, or too many that were not taken."""
+        if (left := CODES.locked_out(self.spec)) > 0:
+            return _takes_none(left, sent=False)
+        if (left := CODES.wait_left(self.spec, before)) > 0:
+            wait = devicecode.minutes(left)
+            # (Not "this KVM did not take": they may have gone to the address its tile had before, and to whatever answers there.)
+            said = f"Five codes typed for this KVM were not taken within ten minutes. No more are sent for {wait}, so that it does not lock qKVM out."
+            return _in_a_while(KvmError("rate_limited", said, 429), left)
+        return None
+
+    async def _sign_in_with(self, digits: str, still: Callable[[], bool] | None, before: str | None) -> bool:
+        # (Every request has what is left of CODE_WITHIN and is not stopped from outside: see `bounded`. One is given at least
+        # what getting a connection can take, so the asking ends that much before the sign-in has to begin.)
+        began = time.monotonic()
+        if (held := self._held_from_sending(before)) is not None:
+            raise held
+        # Whether the KVM is there, and takes the session it gave, where one is held: a code is not spent on one that cannot
+        # take it (kvmd restarting behind its web server, an address that sends everybody elsewhere), nor on one signed in to.
+        await self._http_by(began + CODE_ASKED_WITHIN)  # (first: its certificate is part of what a session is kept for)
+        token = self._token or CODES.session(self.spec)
+        status = await self._check(token, began + CODE_ASKED_WITHIN)
+        if token is not None and status == 200:
+            self._signed_in(token)
+            return False
+        if status not in (200, 401, 403):
+            raise KvmError("bad_response", f"The KVM is not ready to sign qKVM in (HTTP {status}). The code was not sent.")
+        if token is not None:
+            self._session_over(token)
+        client = await self._http()
+        if still is not None and not still():
+            raise KvmError("stopped", "It was not done: whoever asked for it may no longer do that", 403)
+        if (held := self._held_from_sending(before)) is not None:
+            raise held  # (again: another code for the same tile may have gone to the address it still has)
+        login = client.build_request(
+            "POST", "/api/auth/login", data={"user": self.spec.username, "passwd": self.spec.password + digits},
+            timeout=_soon_or_not(sign_in_waits()),
+        )  # fmt: skip
+        era, sent = CODES.era, CODES.sent(self.spec)
+        try:
+            resp = await self._send(client, login, MAX_REPLY, began + CODE_WITHIN - time.monotonic())
+        except httpx.HTTPError as ex:
+            error = _transport_error(ex, self.spec.tls)
+            if not went_out(ex):
+                CODES.not_sent(sent)
+                raise self._failed(error, in_passing=True) from None
+            raise self._unanswered_code(error) from None
+        except KvmError as ex:
+            raise self._unanswered_code(ex) from None
+        self._answered()
+        client.cookies.clear()
+        if (to := https_instead(self.spec.base_url, resp)) is not None:
+            error = on_https(to)  # (its sentence ends with the address to type: what became of the code stands before it)
+            raise _code_went(KvmError(error.code, f"{CODE_SPENT} {error.message}", error.status, use=to))
+        if resp.status_code in (401, 403):
+            log.warning("%s: a two-factor sign-in was not taken", self.label)
+            raise _code_went(KvmError("code_refused", CODE_REFUSED, 422))
+        if resp.status_code == 429:
+            left = CODES.lock_out(self.spec, _lockout_said(resp))
+            log.warning("%s: it takes no sign-in from this address for a while", self.label)
+            raise _code_went(_takes_none(left, sent=True))
+        if resp.status_code != 200:
+            raise _code_went(KvmError("bad_response", f"The KVM did not sign qKVM in (HTTP {resp.status_code}). {CODE_SPENT}"))
+        if not (token := _token_from(resp)):
+            # (GL.iNet's "two-step login" answers so, for one: a yes on the KVM's own screen is to come first.)
+            said = "The KVM answered and gave no session. If it asks for a yes on its own screen as well, qKVM cannot sign in to it."
+            raise _code_went(KvmError("bad_response", f"{said} {CODE_SPENT}"))
+        CODES.taken(self.spec, sent)
+        if not CODES.keep(self.spec, token, era):  # (the wall was locked meanwhile: nothing is kept of it)
+            raise self._unanswered_code(RETIRED)
+        log.info("%s: signed in with a two-factor code", self.label)
+        self._signed_in(token)
+        return True
+
+    def _unanswered_code(self, error: KvmError) -> KvmError:
+        """A code went out, and nothing says what became of it. Not taken for a device that is down: the looks go on asking
+        whether it is there, and find out."""
+        if error is RETIRED or self._closed:
+            return _code_went(KvmError("dropped", CODE_LET_GO, 502))
+        said = CODE_UNANSWERED.get(error.code) or f"{error.message.rstrip('.')}. {CODE_SPENT}"
+        return _code_went(KvmError(error.code, said, error.status))
+
+    def _signed_in(self, token: str) -> None:
+        """The KVM takes this session: the tile is looked at anew, and what stood against the pictures is let go of."""
+        self._token, self._holds_at = token, time.monotonic()
+        self._sign_ins += 1
+        self._frame_errors.clear()
+        self._keepalive_fails, self._keepalive_again_at = 0, 0.0
+        self._status = None  # (what it says is over: whoever asks next waits a moment for the look that is begun now)
+        if not self._closed:
+            self._refresh_soon()
+
+    def _session_over(self, token: str) -> None:
+        """The KVM does not know the session any more."""
+        CODES.ended(self.spec, token)
+        if self._token == token:
+            self._token = None
+            log.warning("%s: it ended the session, and asks for a two-factor code", self.label)
+
+    async def _http_by(self, by: float) -> None:
+        """`_http`, waited for until then (time.monotonic()) and no longer: what others began on it (a certificate fetched) goes on."""
+        making = asyncio.ensure_future(self._http())
+        self._flights.add(making)
+        making.add_done_callback(self._landed)
+        await asyncio.wait({making}, timeout=max(0.0, by - time.monotonic()))
+        if not making.done():
+            raise KvmError("timeout", "Device did not respond in time", 504)
+        if making.cancelled():
+            raise RETIRED.with_traceback(None)
+        making.result()
+
+    async def _check(self, token: str | None, by: float | None = None) -> int:
+        """GET /api/auth/check, with this session or none: how it was answered (200: it takes the session). KvmError where the KVM
+        is not there, or its plain address sends everybody on to HTTPS. `by`: when its answer is wanted at the latest
+        (time.monotonic(); at least what getting a connection can take: see `bounded`)."""
+        client = await self._http()
+        waits: dict[str, Any] = {} if by is None else {"timeout": _soon_or_not(self.WAITS or WAITS)}
+        tries = 1 + (self.LIMITS.max_keepalive_connections or 0) + 1  # (as _request repeats a look: a KVM that restarted has closed every one kept)
+        while True:
+            tries -= 1
+            try:
+                headers = {} if token is None else {"Cookie": f"auth_token={token}"}
+                asked = client.build_request("GET", "/api/auth/check", headers=headers, **waits)
+                resp = await self._send(client, asked, MAX_REPLY, None if by is None else by - time.monotonic())
+            except httpx.HTTPError as ex:
+                again = tries and (by is None or time.monotonic() < by)
+                if again and isinstance(ex, (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError)):
+                    continue
+                raise self._failed(_transport_error(ex, self.spec.tls), in_passing=True) from ex
+            except KvmError as ex:
+                raise self._failed(ex, in_passing=True) from None
+            self._answered()
+            if (to := https_instead(self.spec.base_url, resp)) is not None:
+                raise on_https(to)
+            return resp.status_code
+
+    async def _refused_with(self, token: str, asked_at: float) -> bool:
+        """A request with this session, sent at `asked_at`, was answered 401 or 403, by a KVM whose sessions cost a person a code
+        each. Whether the session is over is asked of the KVM, once for all that were refused together: KvmError `code_needed`
+        where it is. False: it holds, or that is not known (its web server alone answers), and that one request was refused.
+        True: there is another session by now, to send it with again."""
+        async with self._login_lock:
+            if self._token != token:
+                if self._token is None:
+                    raise self._needs_code()
+                return True
+            if self._holds_at >= asked_at:
+                return False
+            status = await self._check(token)
+            if status == 200:
+                self._holds_at = time.monotonic()
+            if status not in (401, 403):
+                return False
+            self._session_over(token)
+            raise self._needs_code()
+
     async def _request(
         self, method: str, path: str, *, urgent: bool = False, vital: bool = True, still: Callable[[], bool] | None = None,
-        within: float | None = None, ready: Callable[[], Awaitable[None]] | None = None, **kwargs: Any,
+        within: float | None = None, ready: Callable[[], Awaitable[None]] | None = None, alone: bool = False, **kwargs: Any,
     ) -> httpx.Response:
         """Send an authenticated request.
 
@@ -2751,6 +3097,13 @@ class KvmDevice(Device):
 
         `ready`: awaited before each attempt, after its signing in (which may take a while), right before it goes: it raises
         where the request is not to go after all (keys for a computer no longer on screen: _input_still).
+
+        `alone`: on a connection made for it, and closed after it. One of those kept may be ended by the KVM in the very moment
+        the request goes out on it, and then nobody can say whether it arrived: for what is not to be said "may have been done"
+        where nothing arrived (a power button's press, the board's or the Fingerbot's: 9 of 672 of the Fingerbot's that went out
+        as the KVM's connections had been idle for as long as it keeps them; a question to the KVM right before does not help, as
+        what others ask beside it may take the connection it went on). `still` is then asked once more when the connection is
+        there, right before the request is written.
         """
         REQUEST_OUT.set(False)
         if not urgent:
@@ -2777,11 +3130,15 @@ class KvmDevice(Device):
                     request.extensions[SENT_BY] = read_at + KEYS_AFTER_READ
                 went = _HowItWent(request) if method == "GET" else None
                 if still is not None and not still():
-                    raise KvmError("stopped", "It was not done: whoever asked for it may no longer do that", 403)
+                    raise no_longer_wanted()
                 if self._closed:
                     raise RETIRED.with_traceback(None)  # (as _send says it: not sent)
                 REQUEST_OUT.set(True)
-                resp = await self._send(client, request, limit, within)
+                sent_at = time.monotonic()
+                if alone:
+                    resp = await self._send_alone(request, _GoesOut(request, still), limit, within)
+                else:
+                    resp = await self._send(client, request, limit, within)
             except _TooLate:
                 # (Its connection came, or it began to go out, later than KEYS_AFTER_READ after the read that judged it: nothing
                 # was sent, and what the KVM showed then is no witness of the computer the keys would reach now.)
@@ -2803,7 +3160,7 @@ class KvmDevice(Device):
                     continue
                 raise failed(_transport_error(ex, self.spec.tls)) from ex
             except httpx.HTTPError as ex:
-                if not went_out(ex):
+                if not alone and not went_out(ex):  # (`alone`: said by `_send_alone`)
                     REQUEST_OUT.set(False)
                 raise failed(_transport_error(ex, self.spec.tls)) from ex
             self._answered()
@@ -2813,6 +3170,11 @@ class KvmDevice(Device):
                 raise on_https(to)
             if resp.status_code not in (401, 403):
                 return resp
+            if self.spec.two_factor:
+                if not await self._refused_with(token, sent_at) or relogged:
+                    return resp
+                relogged = True
+                continue
             if relogged:
                 # It signs this program in and refuses the session it has just given. Every look ends up
                 # here: the password is not sent to it again with each of them.
@@ -2881,7 +3243,12 @@ class KvmDevice(Device):
 
     async def identify(self) -> dict[str, Any]:
         """Log in and read what the device says about itself. Raises KvmError if it can't."""
-        await self._get_result("/api/auth/check", urgent=True)
+        try:
+            await self._get_result("/api/auth/check", urgent=True)
+        except KvmError as ex:
+            if ex.code == "code_needed":
+                await self._check(None)  # (an address nobody is at, or that sends everybody on, is said as that, and no code asked for)
+            raise
         version = await self._glinet_version(urgent=True)
         if self._glinet is False:
             # Stock kvmd: what it is, and the name it goes by (the one its own page shows), are in /api/info.
@@ -2899,7 +3266,9 @@ class KvmDevice(Device):
 
         On the way, what the answer says of the KVM is noted (`_glinet`): a 404 is stock kvmd, which has none of
         GL.iNet's routes; an answer of the shape GL.iNet's firmware gives is that firmware. Anything else (an error of
-        the moment, an answer of another kind) says neither, and what was known before stays as it was.
+        the moment, an answer of another kind) says neither, and what was known before stays as it was. So does a 404 of
+        one known for GL.iNet's, until it has said so for GLINET_HELD: its program behind the route may be starting. (Taken
+        for a stock PiKVM at the first, a Comet was told to update as one, and lost its restart, for ten minutes.)
         """
         try:
             resp = await self._request("GET", "/api/upgrade/version", urgent=urgent, vital=vital)
@@ -2908,6 +3277,11 @@ class KvmDevice(Device):
                 raise
             return None
         if resp.status_code == 404:
+            now = time.monotonic()
+            if self._glinet:
+                self._glinet_gone_at = self._glinet_gone_at or now
+                if now - self._glinet_gone_at < GLINET_HELD:
+                    return None
             self._glinet = False
             return None
         if resp.status_code != 200:
@@ -2918,7 +3292,7 @@ class KvmDevice(Device):
             return None
         if not isinstance(result, dict):
             return None
-        self._glinet = True
+        self._glinet, self._glinet_gone_at = True, None
         return result
 
     # --- snapshots ----------------------------------------------------------
@@ -3212,6 +3586,7 @@ class KvmDevice(Device):
         relogged = False
         while True:
             token = self._token or await self._login()
+            asked_at = time.monotonic()
             await self._http()  # (how the certificate is checked is settled there)
             url = "ws" + self.spec.base_url[len("http"):] + path + (f"&auth_token={token}" if token_in_query else "")
             try:
@@ -3227,7 +3602,11 @@ class KvmDevice(Device):
             except InvalidStatus as ex:
                 self._answered()
                 status = ex.response.status_code
-                if status in (401, 403):
+                if status in (401, 403) and self.spec.two_factor:
+                    if await self._refused_with(token, asked_at) and not relogged:
+                        relogged = True
+                        continue
+                elif status in (401, 403):
                     if not relogged:
                         # The session was replaced, or ran out: once more, with a new one.
                         relogged = True
@@ -3309,13 +3688,12 @@ class KvmDevice(Device):
                 before, busy = None, False
             if busy:
                 raise KvmError("busy", "The KVM's power board is pressing a button at this moment (from its own page, or another program). Wait for it to finish.", 409)
-            if before is False and flag(_dig(self._status, "video", "signal")) is not False:
-                before = None  # a light that says "off" beside a picture is not wired up: it is no witness of what a press does
+            before = power_known(before, self._status)  # (a light that is not wired up is no witness of what a press does)
         screen = await self._screen_before() if action == "atx_reset" else None  # (what a reset is judged by: RESET_SHARE)
         asked = INPUT_ASKED.get() if action in KEYBOARD_ACTIONS else None
         ready = None if asked is None else functools.partial(self._input_still, asked)
         try:
-            resp = await self._request("POST", path, urgent=True, params=params, still=still, ready=ready, **extra)
+            resp = await self._request("POST", path, urgent=True, params=params, still=still, ready=ready, alone=action in HELD, **extra)
         except asyncio.CancelledError:
             if action in HELD and REQUEST_OUT.get():
                 PRESS_SENT.set(True)
@@ -3329,9 +3707,9 @@ class KvmDevice(Device):
             # A KVM that is already going down may never answer its own reboot request.
             if action == "reboot" and ex.code in ("dropped", "timeout"):
                 return
-            if action in HELD and (ex is RETIRED or ex.code in ("timeout", "dropped")) and not REQUEST_OUT.get():
-                # (Signing in first, or waiting for a connection to the KVM, or the tile saved anew before the click was sent:
-                # it never went out, nothing was pressed, and nothing is held.)
+            if action in HELD and (ex is RETIRED or ex.code in DOWN_CODES) and not REQUEST_OUT.get():
+                # (Signing in first, no connection to the KVM, or the tile saved anew before the click was sent: it never went
+                # out, nothing was pressed, and nothing is held.)
                 raise KvmError("action_failed", f"Nothing was pressed: the press did not reach the KVM ({ex.message})") from None
             if action in HELD and (ex is RETIRED or ex.code in ("timeout", "dropped")):
                 # (No answer in time, one that broke off, or the connection taken away meanwhile: the click may have gone out.)
@@ -3451,6 +3829,7 @@ class KvmDevice(Device):
                     raise NotSeen(f"{pressed}; not seen: its connection ended") from None
                 looking = None
             if on is wanted:
+                PRESS_SEEN.set(True)
                 self._refresh_soon()
                 return
             said = said or on is not None
@@ -3619,6 +3998,7 @@ class KvmDevice(Device):
                     if isinstance(seen, str):
                         raise NotSeen(seen)
                     if seen:
+                        PRESS_SEEN.set(True)
                         self._refresh_soon()
                         if before.input is not None:
                             raise SeenOnInput(before.input)
@@ -3687,7 +4067,7 @@ class KvmDevice(Device):
             PRESS_SENT.set(True)
             try:
                 resp = await self._request(
-                    "POST", "/api/fingerbot/click", urgent=True, vital=False, still=still,
+                    "POST", "/api/fingerbot/click", urgent=True, vital=False, still=still, alone=True,
                     params={"press_time": str(round(seconds * 1000)), "angle_enum": strength},
                     timeout=httpx.Timeout(FINGERBOT_ANSWER + seconds, connect=WAITS.connect),
                 )  # fmt: skip
@@ -3698,9 +4078,9 @@ class KvmDevice(Device):
                     PRESS_SENT.set(False)  # (cut off while the wall signed in to the KVM: it never went out)
                 raise
             except KvmError as ex:
-                if (ex is RETIRED or ex.code in ("timeout", "dropped")) and not REQUEST_OUT.get():
-                    # (Signing in first, waiting for a connection to the KVM, or the tile saved anew before the press was
-                    # sent: it never went out, nothing was pressed, and the Fingerbot is not held.)
+                if (ex is RETIRED or ex.code in DOWN_CODES) and not REQUEST_OUT.get():
+                    # (Signing in first, no connection to the KVM, or the tile saved anew before the press was sent: it never
+                    # went out, nothing was pressed, and the Fingerbot is not held.)
                     raise KvmError("action_failed", f"Nothing was pressed: the press did not reach the KVM ({ex.message})") from None
                 if ex is RETIRED or ex.code in ("timeout", "dropped"):
                     may_be_pressing()
@@ -4029,16 +4409,18 @@ class KvmDevice(Device):
     async def media_restart(self, *, still: Callable[[], bool] | None = None) -> str | None:
         if "reset" not in self.abilities():
             raise KvmError("invalid", "This KVM has no power board to restart the machine with", 422)
-        on, _ = await self._board_now(ask=True)
+        # (Its power button only where it is known to be off: a running machine would be shut down by it.)
+        on = power_known((await self._board_now(ask=True))[0], self._status)
         action = "atx_power" if on is False else "atx_reset"
         said = "It was off, and was switched on with its power button" if action == "atx_power" else "It was restarted with its reset button"
+        PRESS_SEEN.set(False)
         try:
             await self.act(action, still=still)
         except AlreadySo as so:
-            if action == "atx_reset":
-                # (Its restart not seen in its picture, or seen on a KVM of several inputs, `_restart_seen`: as it is said there.)
-                return f"Its reset button was {so}; then pick the KVM's drive in its boot menu where it does not start from it by itself."
-            said = f"{said} ({so})"
+            # (Not seen to come on, or to restart, or seen on a KVM of several inputs, `_let_go`: as it is said there.)
+            return restart_pressed(so, on, "KVM")
+        if not PRESS_SEEN.get():
+            return restart_pressed(NOT_LOOKED_AT, on, "KVM")
         return f"{said}: pick the KVM's drive in its boot menu where it does not start from it by itself."
 
     async def media_unmount(self, image: str, *, still: Callable[[], bool] | None = None) -> str | None:
@@ -4143,6 +4525,7 @@ class KvmDevice(Device):
             raise KvmError("no_space", f"The KVM's own storage has {free:,} bytes free, and the image is {carried.size:,}: delete an image there first.", 507)
         if still is not None and not still():
             raise KvmError("stopped", "It was not done: whoever asked for it may no longer do that", 403)
+        sent_at = time.monotonic()
         try:
             reply = await self._carry(carried, name)
         except BaseException as ex:
@@ -4162,7 +4545,12 @@ class KvmDevice(Device):
             detail = plain(_dig(said, "result", "error_msg"), 200)
             if reply.status_code == 507:
                 raise KvmError("no_space", f"The KVM's own storage has not got room for it. {left or 'Nothing of it is left on the KVM.'}", 507)
-            if reply.status_code in (401, 403):
+            if reply.status_code in (401, 403) and self.spec.two_factor:
+                try:
+                    await self._refused_with(self._token or "", sent_at)
+                except KvmError as ex:
+                    raise KvmError(ex.code, f"{ex.message} {left or 'Nothing of it is left on the KVM.'}", ex.status) from None
+            elif reply.status_code in (401, 403):
                 self._token = None
                 raise KvmError("action_failed", f"The KVM did not take qKVM's session for the upload: try again. {left or 'Nothing of it is left on the KVM.'}")
             why = detail or (f"it says {written:,} of {carried.size:,} bytes were written" if reply.status_code == 200 else f"HTTP {reply.status_code}")
@@ -4206,10 +4594,13 @@ class KvmDevice(Device):
     # --- status -------------------------------------------------------------
 
     async def _read_about(self) -> dict[str, Any]:
-        # (Asked again sooner while its answer said neither family: one error of the moment is not ten minutes of not knowing.)
-        if not self._about or time.monotonic() - self._about_at > (ABOUT_TTL if self._glinet is not None else ABOUT_RETRY):
+        # (Asked again sooner while its answer said neither family: one error of the moment is not ten minutes of not knowing.
+        # Nor of a GL.iNet KVM that did not say its version: what it said before stands meanwhile.)
+        if not self._about or time.monotonic() - self._about_at > (ABOUT_RETRY if self._glinet is None or self._about_kept else ABOUT_TTL):
             version = await self._glinet_version(vital=False)  # (stock kvmd's is read from /api/info, at every look: see _read_status)
-            self._about = {"model": plain(_dig(version, "model"), 40), "version": plain(_dig(version, "version"), 40)}
+            self._about_kept = version is None and self._glinet is True
+            if not self._about_kept or not self._about:
+                self._about = {"model": plain(_dig(version, "model"), 40), "version": plain(_dig(version, "version"), 40)}
             self._about_at = time.monotonic()
         return self._about
 
@@ -4245,8 +4636,11 @@ class KvmDevice(Device):
         # A word of the board on its line that comes while a look is under way may come after the look read the board,
         # and the look's end would mark the tile fresh with what was said before it: until the next look, four seconds
         # on, or fifteen for the alerts. Looked at again when next asked, then.
-        words = self._board_words, self._fingerbot_words
+        words, sign_ins = (self._board_words, self._fingerbot_words), self._sign_ins
         await super()._refresh_status()
+        if self._sign_ins != sign_ins and self._status is not None and self._status.get("state") == "auth":
+            # (Signed in with a two-factor code while it was under way: what it found was so before that.)
+            self._status, self._status_at = None, 0.0
         if (self._board_words, self._fingerbot_words) != words:
             self._status_at = 0.0
 
@@ -4265,9 +4659,9 @@ class KvmDevice(Device):
         try:
             streamer = await self._get_result("/api/streamer")
         except KvmError as ex:
-            if ex.code in ("auth_failed", "no_password", "no_sign_in"):
+            if ex.code in ("auth_failed", "no_password", "no_sign_in", "code_needed"):
                 ex = await self._gone_meanwhile("/api/auth/check") or ex
-            if ex.code in ("auth_failed", "no_password"):
+            if ex.code in ("auth_failed", "no_password", "code_needed"):
                 state = "auth"
             elif ex.code in ("no_sign_in", "https_only"):
                 state = "error"  # it is there, and something is wrong with it: not "offline", which an alert would report as gone

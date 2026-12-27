@@ -19,6 +19,7 @@ import pytest
 
 from qkvm import jetkvm, kvm, update, vault, video
 from tests.fake_jetkvm import FakeJetKvm, JetState
+from tests.standstills import once_more_where_it_stood_still
 
 
 @pytest.fixture(autouse=True)
@@ -57,7 +58,14 @@ def with_a_wall(jet: FakeJetKvm, test: Callable[[jetkvm.JetKvmDevice, jetkvm._Se
     async def run() -> None:
         wall = jetkvm.JetKvmDevice(kvm.DeviceSpec("w", "the wall", jet.url, "", "secret", kind="jetkvm"))
         try:
-            held = await wall.input_ready()
+            began = time.monotonic()
+            while True:
+                try:
+                    held = await wall.input_ready()
+                    break
+                except kvm.KvmError as not_yet:  # (its video worker can take longer than the wall waits, on a busy computer)
+                    if not_yet.code not in ("timeout", "no_stream") or time.monotonic() - began > 120:
+                        raise
             assert isinstance(held, jetkvm._Session)
             await until(lambda: held.frame is not None or held.done.is_set(), "no first picture", 20)
             assert not held.done.is_set(), held.error
@@ -97,6 +105,7 @@ def test_a_packet_lost_for_good_holds_the_picture_up_to_a_key_frame_and_the_conn
     with_a_wall(jet, test)
 
 
+@once_more_where_it_stood_still("a video that comes is told from one that stopped by how long ago its last packet came")
 def test_a_jetkvm_deaf_to_the_librarys_requests_for_a_key_frame_is_not_taken_for_one_that_stopped(lose: list[int], monkeypatch: pytest.MonkeyPatch) -> None:
     # Its video comes, and all of it is let go of up to a key frame it does not send (the stand-in by itself: one in
     # twenty-five seconds). Said "The JetKVM stopped sending video", it was counted as down: a new connection begins with a
@@ -130,6 +139,67 @@ def test_a_jetkvm_that_stops_after_a_lost_packet_is_said_to_have_stopped(lose: l
         jet.state.frozen = True
         await until(held.done.is_set, "the connection went on without a picture", 20)
         assert held.anew is None and held.error is not None and "stopped sending video" in held.error.message, (held.anew, held.error)
+
+    with_a_wall(jet, test)
+
+
+def fell_behind(held: jetkvm._Session) -> None:
+    """Decoding fell behind the JetKVM's video, as on a busy computer: what comes is let go of up to a key frame."""
+    assert held.decoding is not None
+    held.decoding.awaiting_key_frame = True
+
+
+def test_a_jetkvm_whose_power_goes_while_a_key_frame_is_waited_for_is_said_to_have_stopped() -> None:
+    # (It was taken for a JetKVM deaf to requests for a key frame, and connected to anew: its tile said "offline" after fifteen
+    # seconds in place of seven, and kept its last picture for twelve of them.)
+    jet = FakeJetKvm(JetState(width=640, height=360))
+
+    async def test(wall: jetkvm.JetKvmDevice, held: jetkvm._Session) -> None:
+        jet.state.frozen = True
+        fell_behind(held)
+        await until(held.done.is_set, "the connection went on without a picture", 20)
+        assert held.anew is None and held.error is not None and "stopped sending video" in held.error.message, (held.anew, held.error)
+
+    with_a_wall(jet, test)
+
+
+def test_a_screen_that_goes_to_sleep_while_a_key_frame_is_waited_for_keeps_its_connection(monkeypatch: pytest.MonkeyPatch) -> None:
+    # (Nothing comes of a screen asleep, no key frame either: the connection was made anew for it, the keys held let go of.)
+    monkeypatch.setattr(jetkvm, "FRAME_STALE", 2.0)
+    jet = FakeJetKvm(JetState(width=640, height=360))
+
+    async def test(wall: jetkvm.JetKvmDevice, held: jetkvm._Session) -> None:
+        jet.state.pictures_left = 0  # (no picture more, nor the key frame one could be)
+        fell_behind(held)
+        jet.say_signal(False)
+        await until(lambda: held.ready_said is False, "the screen asleep was not said", 10)
+        await asyncio.sleep(6.0)
+        assert held.decoding is not None and held.decoding.awaiting_key_frame, "a key frame came"
+        assert not held.done.is_set() and held.anew is None and jet.state.sessions == 1, (held.anew, held.error)
+
+    with_a_wall(jet, test)
+
+
+def test_a_slow_stream_that_waits_for_a_key_frame_is_not_taken_for_one_that_stopped(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A picture every three seconds, longer apart than a stream that comes is taken to be silent for (video.STILL_COMES), and
+    # no key frame when asked: a JetKVM that is deaf to that, not one that stopped.
+    from aiortc import rtcrtpsender
+    from aiortc.codecs import h264
+
+    monkeypatch.setattr(rtcrtpsender.RTCRtpSender, "_send_keyframe", lambda self: None)
+    monkeypatch.setattr(h264, "clamp_bitrate", lambda bitrate: h264.DEFAULT_BITRATE)  # (a rate that moves starts the encoder afresh, with a key frame)
+    jet = FakeJetKvm(JetState(width=640, height=360, still=True))
+
+    async def test(wall: jetkvm.JetKvmDevice, held: jetkvm._Session) -> None:
+        jet.state.pictures_left = 0
+        fell_behind(held)
+        began = time.monotonic()
+        while not held.done.is_set() and time.monotonic() - began < 30:
+            jet.state.pictures_left = 1
+            next_one = time.monotonic() + 3.0
+            while time.monotonic() < next_one and not held.done.is_set():
+                await asyncio.sleep(0.05)
+        assert held.anew is not None and "no key frame" in held.anew and held.lost is None, (held.anew, held.error, held.lost)
 
     with_a_wall(jet, test)
 

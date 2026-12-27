@@ -526,8 +526,8 @@ def test_status_never_waits_for_a_dead_device(tmp_path: Path, monkeypatch: pytes
         # (What it can be asked is the driver's list, there being no look at the device yet that could add to it.)
         can = kvm.can_do(*kvm.KvmDevice.can)
         target = client.get("/api/v1/wall").json()["devices"][0]["target"]  # (and the machine it is of, as every status says)
-        nobody_there = {"can": can, "target": target, "state": "offline", "error": {"code": "unreachable", "message": "Device is unreachable"}, "last_seen_ago": None}
-        assert first in ({"can": can, "target": target, "state": "connecting", "error": None, "last_seen_ago": None}, nobody_there)
+        nobody_there = {"can": can, "target": target, "state": "offline", "error": {"code": "unreachable", "message": "Device is unreachable"}, "last_seen_ago": None, "firmware": None}
+        assert first in ({"can": can, "target": target, "state": "connecting", "error": None, "last_seen_ago": None, "firmware": None}, nobody_there)
         wait_until(lambda: client.get("/api/v1/status").json()[device]["state"] == "offline", "never reported offline")
 
 
@@ -539,10 +539,12 @@ def test_dead_device_is_left_alone_between_attempts(tmp_path: Path, fake: FakeKv
         monkeypatch.setattr(kvm, "ERROR_HOLD", 30)
         fake.stop()
         assert client.get(snap(device)).json()["code"] in ("unreachable", "dropped")
-        began = time.monotonic()
-        for _ in range(5):  # answered from memory: no new connection attempts for a while
-            assert client.get(snap(device)).status_code == 502
-        assert time.monotonic() - began < 0.5
+        back = FakeKvm(fake.state, port=fake.port).start()  # (there again at once: whoever asks it hears so)
+        try:
+            for _ in range(5):  # answered from memory: no new connection attempts for a while
+                assert client.get(snap(device)).status_code == 502
+        finally:
+            back.stop()
 
 
 def test_survives_the_kvm_restarting(tmp_path: Path) -> None:
@@ -1013,8 +1015,7 @@ def test_an_address_that_changes_is_followed(tmp_path: Path, monkeypatch: pytest
         core.restart_requested = False
         core.addresses, core.missing = ["127.0.0.1", "192.0.2.77"], []
         now["lan"] = ""
-        time.sleep(0.4)
-        assert core.restart_requested is True  # ...but the one that is gone is let go of, and looked for from then on
+        wait_until(lambda: core.restart_requested, "the address that is gone was not let go of")  # ...and is looked for from then on
 
 
 def test_a_certificate_and_a_key_that_do_not_belong_together_are_made_anew(tmp_path: Path) -> None:

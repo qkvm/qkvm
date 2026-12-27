@@ -218,7 +218,7 @@ def not_whole(package: Path) -> "tuple[Path, str] | None":
     return None
 
 
-def not_own_way(data: Path) -> "tuple[Path, str] | None":
+def not_own_way(data: Path, leads: "list[Path] | None" = None) -> "tuple[Path, str] | None":
     """The first of the data folder and the links on the way to it (this copy's _folders.way) that is not this user's alone,
     with why; None where none is. "cannot be looked at" where the way cannot be followed to its end, or judged at all.
 
@@ -226,7 +226,8 @@ def not_own_way(data: Path) -> "tuple[Path, str] | None":
     run, and whoever may change a link on the way may point it at a folder of theirs: the update's own folders, private,
     were run all the same (the round 4 review, M4). By not_own's rule; a link on POSIX by its owner (its own mode is
     nothing: whoever owns it may not change it either, but it is theirs to remove and make again, which the folder it lies
-    in allows its owner), as a link on Windows is by its own ACL (not_own).
+    in allows its owner), as a link on Windows is by its own ACL (not_own). `leads`: is given all that was judged, the folder
+    itself last.
     """
     try:
         found, whole = own_folders().way(data)
@@ -234,6 +235,8 @@ def not_own_way(data: Path) -> "tuple[Path, str] | None":
         return data, "cannot be looked at"
     if not whole:
         return data, "cannot be looked at"
+    if leads is not None:
+        leads += found
     for place in found:
         try:
             if sys.platform != "win32" and os.path.islink(place):
@@ -368,6 +371,13 @@ def pointer(data: Path) -> dict[str, object] | None:
     return current
 
 
+def passed_over(updates: Path, place: Path, why: str) -> None:
+    """Say why the update in `updates` is not run: to whoever started this, and for the log (main)."""
+    line = f"the update in {updates} is not used: {place} {why}. This runs the version that was installed with the program."
+    print(f"qkvm: {line}", file=sys.stderr, flush=True)
+    TOLD.append(line)
+
+
 def active_update(data: Path, tell: bool = False) -> Path | None:
     """The qkvm folder of the installed update, if there is one, it is newer than this copy, and it is to be run.
 
@@ -401,11 +411,127 @@ def active_update(data: Path, tell: bool = False) -> Path | None:
                 refused = package.parent / LIBRARIES, f"names libraries for {made}, and this Python is {here}"
     if refused is not None:
         if tell:
-            line = f"the update in {updates} is not used: {refused[0]} {refused[1]}. This runs the version that was installed with the program."
-            print(f"qkvm: {line}", file=sys.stderr, flush=True)
-            TOLD.append(line)
+            passed_over(updates, *refused)
         return None
     return package
+
+
+HELD: "list[int]" = []  # the file of the update this process runs that is open until it ends (held_update)
+LOOKS = 3  # times an update is opened and looked at, where the way to it changes meanwhile, before the installed version runs
+
+
+def held_update(data: Path, tell: bool = True) -> Path | None:
+    """active_update, for the process that then runs it: on Windows with the update held where it lies until this process ends.
+
+    The folders above the data folder are not judged: on a drive other than the system's most are open to others, who can put
+    another data folder in its place between the look and the load, or later, while the wall loads what it needs and starts
+    its video workers. But no folder above an open file can be renamed or removed. So the update's _version.py is opened
+    first, then the folder it truly lies in is judged, then it is run from there, and the file stays open.
+
+    It is run only where that folder is the one the way to `data` leads to when it is judged, and the version the one named
+    there (lies_in): whoever may change the way could have had one folder opened and another judged. Where it is not, or the
+    file could not be opened, all of it is done again, LOOKS times in all, and then this copy's own version runs, which is
+    said (where `tell`). So does whatever else goes wrong here. One thing leaves a start as it was before the hold: a Windows
+    that does not say where the file lies (lies_in). Elsewhere an open file holds nothing: there it is active_update alone.
+    """
+    if sys.platform != "win32":
+        return active_update(data, tell)
+    missed: "tuple[Path, str] | None" = None
+    for _ in range(LOOKS):
+        current = pointer(data)
+        if current is None or os.environ.get(CONTAINER) == "1":
+            break
+        version = str(current["version"])
+        inside = Path("updates", version, "qkvm", "_version.py")
+        try:
+            held = os.open(data / inside, os.O_RDONLY | os.O_BINARY)
+        except OSError:
+            missed = data / inside, "cannot be opened"
+            continue
+        update = None
+        try:
+            missed = data, "did not lead to one and the same update while it was looked at"
+            folder, refused = lies_in(held, data, inside)
+            if refused is not None:
+                if tell:
+                    passed_over(data / "updates", *refused)
+                return None
+            if folder is not None:
+                found = active_update(folder, tell)
+                if found is None or found.parent.name == version:
+                    update = found
+                    return update
+        except Exception:
+            missed = data / "updates", "cannot be looked at"
+        finally:
+            if update is None:
+                os.close(held)
+            else:
+                HELD.append(held)
+    if missed is not None and tell:
+        passed_over(data / "updates", *missed)
+    return None
+
+
+def update_run(data: Path) -> "dict[str, object] | None":
+    """What the note says of the update that a start runs, for the starter: judged as its child judges it (held_update), with
+    nothing said and nothing held. None where the installed version runs: by the note alone, an update the child passed over was
+    taken for one that ran, and for proven once the installed version had stayed up, or was gone back from untried."""
+    found = held_update(data, tell=False)
+    while HELD:  # (the starter itself runs none)
+        os.close(HELD.pop())
+    return pointer(data) if found else None
+
+
+def lies_in(held: int, data: Path, inside: Path) -> "tuple[Path | None, tuple[Path, str] | None]":
+    """The data folder to judge and to run the update from whose file, `inside` it, is open (`held`): the one it truly lies in,
+    which stays where it is from then on. Or, as the second, why it is not run; neither, where that is not the folder the way to
+    `data` leads to by now. `data` itself where that is the path it truly has, and where Windows does not say which one it has
+    (some drives made by a program): then as given, as before."""
+    try:
+        whole = own_folders().path_of(held)
+    except Exception:  # (or this copy's _folders.py cannot ask)
+        return data, None
+    plain = own_folders().as_written(whole)
+    if os.path.abspath(data / inside) in (plain, whole):
+        return data, None  # (no link is on the way, and none can be put there while the file is open)
+    leads: "list[Path]" = []
+    refused = not_own_way(data, leads)
+    if refused is not None:
+        return None, refused
+    to, true = str(leads[-1]), Path(whole if plain is None else plain)
+    if os.path.normcase(true) != os.path.normcase(os.path.join(own_folders().as_written(to) or to, inside)):
+        return None, None
+    other = not_by_its_path(data, str(Path(whole).parents[3]), own_folders().longest_path(os.path.dirname(os.path.dirname(whole))))
+    if other is not None:
+        return None, (other[0], f"{other[1]}; {other[2]}")
+    return true.parents[3], None
+
+
+def not_by_its_path(data: Path, whole: str, longest: int) -> "tuple[Path, str, str] | None":
+    """On Windows, the data folder that `data` leads to, why no update is run from it by the path it truly has (`whole`), and what
+    to do; None where one is. `longest`: characters in the longest path of the update's files in `whole`. Asked by a start (lies_in),
+    and by the installer before it downloads one and before it tries it (update.Updater._alone): one judgement, as not_own_place.
+
+    Behind a link an update could be run by the other path, which may be the shorter one, but can be led elsewhere at any
+    moment. Given by the path it truly has, in whatever capitals, the folder is as it always was."""
+    plain = own_folders().as_written(whole)
+    if os.path.normcase(os.path.abspath(data)) in (os.path.normcase(whole), os.path.normcase(plain or whole)):
+        return None
+    folder, root = Path(plain or whole), Path(whole).anchor
+    to = (own_folders().as_written(root) or root) + "qkvm"
+    # (Not "or name it by its own path": where Windows is not set to take long paths, an update cannot even be written there.)
+    to_do = f"with qKVM stopped, move that folder to a shorter path, {to} say, and {folder.name}.keys beside it, which holds its storage key, to {to}.keys; then start qKVM with the new path in --data-dir"
+    if plain is None:
+        return folder, "is reached by another path, and has a name on its own that ends in a dot or a space", to_do
+    most, limit = longest - len(whole) + len(plain), own_folders().LONGEST
+    if most <= limit:
+        return None
+    return (
+        folder,
+        f"is reached by another path, and its own is too long: the update's files there have paths of up to {most} characters, and Windows loads no library by one of more than {limit}",
+        to_do,
+    )
 
 
 def proven(data: Path, version: object) -> None:
@@ -516,7 +642,7 @@ def supervise(argv: list[str]) -> int:
         started = time.monotonic()
         # stdin is a pipe that is never written to: the child watches it to notice if this process dies.
         child = subprocess.Popen([sys.executable, "-P", "-m", "qkvm", *argv], env=environment, stdin=subprocess.PIPE, stdout=stdout, stderr=stderr)
-        on_trial = pointer(data) if active_update(data) else None  # the update this start runs, where it runs one
+        on_trial = update_run(data)  # the update this start runs, where it runs one
 
         # (Its type is written as text: without the "from __future__" line a type is worked out where it
         # stands, here at every start of the wall, and nothing in this part is to depend on that going well.)
@@ -549,7 +675,7 @@ def supervise(argv: list[str]) -> int:
         if status == RESTART:
             continue
         crashed = status not in (0, 2)  # 2 is "could not start": bad option, port taken, already running
-        now = pointer(data) if active_update(data) else None
+        now = update_run(data)
         if crashed and time.monotonic() - started < QUICK and now is not None and now.get("proven") is not True and gone_back(data):
             noted(data, f"the updated version ({now['version']}) did not start; going back to the previous one")
             continue
@@ -618,7 +744,7 @@ def main() -> int:
     # program itself (--help, --version). Nothing that lies in the folder it is asked about is run: whoever
     # asks may be more than whoever owns that folder.
     asking = argv[:1] in ([word] for word in ASKS) or bool({"-h", "--help", "--version"}.intersection(argv))
-    update = None if asking or restoring else active_update(data_dir(argv), tell=True)
+    update = None if asking or restoring else held_update(data_dir(argv))
     if update is not None:
         if sys.platform != "win32":
             # What Python writes beside the update's code (__pycache__) is judged with it at the next start: made as the shell

@@ -82,6 +82,13 @@ def _now() -> float:
     return time.monotonic()  # (the clock that only goes forward: one put right neither ends a code nor keeps it)
 
 
+def _whole(seconds: float) -> int:
+    """What is left, in whole seconds, one that has begun counted. (To the thousandth first: a time put forward by 300 s and
+    taken from itself comes out a hair above 300 at some, and was said as 301 where the clock had not moved on meanwhile. On
+    Windows it moves in steps of 16 ms before Python 3.13.)"""
+    return max(0, math.ceil(round(seconds, 3)))
+
+
 def site_of(counted: str) -> str:
     """The /48 which an IPv6 network is in; an IPv4 address is one by itself. (`counted` as security.Limiter.counted_as gives it.)"""
     return str(ipaddress.ip_network(counted).supernet(new_prefix=48)) if counted.endswith("/64") else counted
@@ -154,7 +161,7 @@ class Handoff:
         return self.at + CODE_FOR if self.yes is None else self.yes_at + HANDED_WITHIN
 
     def left(self) -> int:
-        return max(0, math.ceil(self.runs_out() - _now()))
+        return _whole(self.runs_out() - _now())
 
 
 class Seldom:
@@ -225,7 +232,7 @@ class Handoffs:
         now = _now()
         self._answered = {who: left for who, each in self._answered.items() if (left := [at for at in each if now - at < ANSWERED_WITHIN])}
         said = self._answered.get(user, [])
-        return math.ceil(said[-MOST_ANSWERED] + ANSWERED_WITHIN - now) if len(said) >= MOST_ANSWERED else 0
+        return _whole(said[-MOST_ANSWERED] + ANSWERED_WITHIN - now) if len(said) >= MOST_ANSWERED else 0
 
     def answered(self, user: str) -> None:
         """This account said yes or no to one."""

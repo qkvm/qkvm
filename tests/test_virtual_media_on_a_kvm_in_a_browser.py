@@ -67,7 +67,9 @@ def an_image(tmp_path: Path, name: str, size: int) -> tuple[Path, str]:
 
 
 def test_a_kvms_media_box_mounts_as_chosen_uploads_with_its_progress_in_place_and_deletes(tmp_path: Path, browser: Browser, comet: FakeKvm) -> None:  # noqa: F811
-    comet.state.msd_write_pause = 0.05  # (an upload slow enough for its progress to be seen)
+    # An upload whose progress is there to be seen until this test has seen it: a minute for it, let go of below. (The page says
+    # how far it has come once a second, and one of a few seconds was over between two looks where the computer was busy.)
+    comet.state.msd_write_rate = 100_000
     upload_path, sha = an_image(tmp_path, "rescue-new.iso", 6_000_000)
     with a_wall(tmp_path / "wall", ("comet", comet)) as (live, admin), looking(browser, live, viewport={"width": 1280, "height": 860}) as page:
         sign_in(page, live)
@@ -110,8 +112,9 @@ def test_a_kvms_media_box_mounts_as_chosen_uploads_with_its_progress_in_place_an
         expect(question.locator("h2")).to_have_text("Upload rescue-new.iso")
         expect(question).to_contain_text("rescue-new.iso (6.0 MB) is carried through qKVM to the KVM's own storage of comet")
         question.get_by_role("button", name="Upload", exact=True).click()
-        expect(box.locator(".media-said")).to_contain_text(re.compile(r"Uploading rescue-new\.iso: [0-9.]+ (kB|MB) of 6\.0 MB \([0-9]+ %\)"))
+        expect(box.locator(".media-said")).to_contain_text(re.compile(r"Uploading rescue-new\.iso: [0-9.]+ (kB|MB) of 6\.0 MB \([0-9]+ %\)"), timeout=30_000)
         assert where_everything_stands(page, box) == listed
+        comet.state.msd_write_rate = 0  # (seen: the rest of it as fast as it comes)
         told(page, "comet: Upload rescue-new.iso done")
         expect(box.locator(".media-said")).to_have_text(f"rescue-new.iso is on the KVM, SHA-256 {sha}")
         assert comet.state.msd_images["rescue-new.iso"]["sha256"] == sha

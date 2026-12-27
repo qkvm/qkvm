@@ -65,6 +65,7 @@ from .kvm import (
     MEDIA_NOTES,
     MOST_DEVICE_IMAGES,
     NAME_RULE,
+    NOT_LOOKED_AT,
     PARTIAL,
     REJECTED,
     RETIRED,
@@ -94,6 +95,7 @@ from .kvm import (
     other_way,
     plain,
     read_json,
+    restart_pressed,
     said_cookie,
     share_window,
     sign_in_waits,
@@ -125,6 +127,9 @@ ASK_EVERY = 25  # keys typed before it is asked again whether the account they a
 # A frame older than this is no longer "the screen". A JetKVM sends video all the time, also of a
 # screen on which nothing moves, so when frames stop coming while it claims a signal, it is gone.
 FRAME_STALE = 5.0
+# Seconds in which the wall itself stood still (its computer paused, moved to another host, or without time for it) are none in
+# which it could have seen a picture. It looks this often whether it did, and one look this much too late is one that did.
+OWN_LOOK_EVERY, OWN_STANDSTILL = 0.5, 1.0
 # A JetKVM says at once that its input is back (its computer woke, or its screen did), and sends the first picture of it a
 # moment later: a real one within a second or so, now and then some seconds. That picture is waited for from that moment,
 # this long, in place of FRAME_STALE (the picture from before is not the screen, however young, and no sign of a JetKVM
@@ -144,6 +149,8 @@ RETRY_PAUSE = 3.0  # after a refusal (wrong password, ...), wait this long befor
 JET_NO_SAID = "Login rejected - check the password"  # what its tile says where it does not take the saved one
 LOGIN_WAIT_MOST = 3600.0  # the longest a JetKVM that refuses logins can have the wall wait before it tries again
 PROBE_TIME = 15.0  # the alert watcher's "are you there?" may take this long, all told
+WHICH_TIME = 3.0  # ...and "which JetKVM are you?", which a look at the tile waits for (taken for no Mini where it does not say)
+WHICH_AGAIN = 30.0  # one that did not answer that is asked again by a look this much later (each may be held up by WHICH_TIME)
 WAY_EVERY = 600.0  # a JetKVM talked to over plain HTTP is asked this often whether it offers HTTPS by now
 WAY_WHEN_DOWN = 60.0  # ...and one that stopped answering over HTTPS, whether it answers over plain HTTP
 # ...once it has not answered for this long. A JetKVM that is starting up serves plain HTTP at once, and HTTPS
@@ -455,10 +462,42 @@ class _Leftover:
         self.place: tuple[int, int] | None = None  # where the absolute mouse was last put, over any connection
 
 
+class _OwnStandstills:
+    """When this program stood still while a connection was up: what waits for it by the clock, waits by what is left of that."""
+
+    def __init__(self) -> None:
+        self._looked: float | None = None  # (none is known of before it looks at all)
+        self._spans: deque[tuple[float, float]] = deque(maxlen=64)  # from, until
+
+    def _late(self, now: float) -> tuple[float, float] | None:
+        if self._looked is None:
+            return None
+        due = self._looked + OWN_LOOK_EVERY
+        return (due, now) if now - due >= OWN_STANDSTILL else None
+
+    async def watch(self) -> None:
+        self._looked = time.monotonic()
+        while True:
+            await asyncio.sleep(OWN_LOOK_EVERY)
+            now = time.monotonic()
+            if (late := self._late(now)) is not None:
+                self._spans.append(late)
+            self._looked = now
+
+    def seen_since(self, moment: float) -> float:
+        """How long since `moment` this program ran. (With a standstill that `watch` has not come to see yet: what asks here may
+        be the first to run after it.)"""
+        now = time.monotonic()
+        late = self._late(now)
+        spans = [*self._spans, late] if late is not None else self._spans
+        return now - moment - sum((max(0.0, until - max(since, moment)) for since, until in spans), 0.0)
+
+
 class _Session:
     """One WebRTC connection to the device and what has arrived over it."""
 
     def __init__(self) -> None:
+        self.own = _OwnStandstills()
         self.video_worker: Any = None
         self.decoding: Any = None  # what the video goes through to be decoded (video.BoundedDecoderQueue): it says why it stopped
         self.asking: asyncio.Task[None] | None = None  # the JetKVM asked for a key frame (decoding fell behind: `_ask_key_frame`)
@@ -485,6 +524,8 @@ class _Session:
         self.usb: str | None = None
         self.atx: dict[str, Any] | None = None
         self.version: str | None = None
+        self.model: str | None = None  # which JetKVM it is, as it said when it was asked (once a connection: `_model`)
+        self.model_missed = float("-inf")  # when it was asked that last and did not answer
         self.pending: dict[int, asyncio.Future[Any]] = {}
         self.next_id = 0
         self.encoded: dict[str, tuple[Any, Snapshot]] = {}
@@ -576,12 +617,14 @@ def _from_before(session: _Session, at: float) -> bool:
 def _picture_overdue(session: _Session) -> bool:
     """Whether this connection's picture is overdue (see `_hold`): the first one of the screen PICTURE_AFTER_SIGNAL after the
     JetKVM said it was back, the first one at all PICTURE_AFTER_SIGNAL after the connection opened, the next FRAME_STALE
-    after the last."""
+    after the last, or after what has come since and waits to be decoded. Of time in which the wall could have seen it."""
+    seen_since = session.own.seen_since
     if _from_before(session, session.frame_at):
-        return time.monotonic() - session.signal_at > PICTURE_AFTER_SIGNAL
+        return seen_since(session.signal_at) > PICTURE_AFTER_SIGNAL
     if session.frame is None:
-        return session.ready.is_set() and time.monotonic() - session.ready_at > PICTURE_AFTER_SIGNAL
-    return time.monotonic() - session.frame_at > FRAME_STALE
+        return session.ready.is_set() and seen_since(session.ready_at) > PICTURE_AFTER_SIGNAL
+    waiting = session.decoding.waiting_since() if session.decoding is not None else float("-inf")
+    return seen_since(max(session.frame_at, waiting)) > FRAME_STALE
 
 
 class JetKvmDevice(Device):
@@ -770,14 +813,33 @@ class JetKvmDevice(Device):
                     raise
                 again -= 1
 
+    async def _said_to_anybody(self, within: float | None = None) -> dict[str, Any] | None:
+        """What it says of itself with no sign-in (/device/status): nothing where it has no such answer, and None where it was
+        not heard (no answer came, or the word that it cannot give one just now)."""
+        try:
+            reply = await self._ask("/device/status", MAX_PROBE, within)
+        except (httpx.HTTPError, KvmError):
+            return None
+        if reply.status_code >= 500:
+            return None
+        try:
+            said = read_json(reply) if reply.status_code == 200 else None
+        except ValueError:
+            return {}
+        return said if isinstance(said, dict) else {}
+
     async def _fresh_from_its_box(self) -> bool:
         """Whether nobody has chosen yet, at its own page, how this JetKVM is signed in to. It lets nobody in until then."""
-        try:
-            reply = await self._ask("/device/status", MAX_PROBE)
-            said = read_json(reply) if reply.status_code == 200 else None
-        except (httpx.HTTPError, ValueError, KvmError):
-            return False
-        return isinstance(said, dict) and said.get("isSetup") is False
+        return (await self._said_to_anybody() or {}).get("isSetup") is False
+
+    async def _which(self) -> str | None:
+        """Which JetKVM it is: a Mini says so, and an older JetKVM says nothing of it; None where it did not answer. (They count
+        their versions each by itself, so a version alone does not tell what is in it.)"""
+        said = await self._said_to_anybody(WHICH_TIME)
+        if said is None:
+            return None
+        sku = said.get("sku")
+        return "JetKVM Mini" if isinstance(sku, str) and len(sku) <= 64 and sku.startswith("jetkvm-mini-") else "JetKVM"
 
     async def _rejected(self) -> KvmError:
         if await self._fresh_from_its_box():
@@ -1038,7 +1100,7 @@ class JetKvmDevice(Device):
         finally:
             await ws.close()
         # (Asked as the signalling was opened, and judged against the number remembered for the tile: see `_same_jetkvm`.)
-        return {"model": "JetKVM", "version": version, "hostname": None, "ident": self._seen}
+        return {"model": await self._which() or "JetKVM", "version": version, "hostname": None, "ident": self._seen}
 
     # --- the WebRTC session --------------------------------------------------
 
@@ -1275,7 +1337,7 @@ class JetKvmDevice(Device):
         # and the library warns about every one of them. That is how video starts, not something to report.
         logging.getLogger("aiortc.codecs.h264").setLevel(logging.ERROR)
 
-        from .video import BoundedDecoderQueue, VideoError, VideoUnavailable, Worker, held_back, install_aiortc_boundary
+        from .video import STILL_COMES, BoundedDecoderQueue, VideoError, VideoUnavailable, Worker, held_back, install_aiortc_boundary, newest_packet
 
         try:
             install_aiortc_boundary()
@@ -1297,6 +1359,7 @@ class JetKvmDevice(Device):
         try:
             # No STUN or TURN servers: the wall and the KVM talk directly, and nobody else needs to know.
             pc = session.pc = RTCPeerConnection(RTCConfiguration(iceServers=[]))
+            session.watchers.append(asyncio.create_task(session.own.watch()))
             video = pc.addTransceiver("video", direction="recvonly")
             receiver: Any = video.receiver
             receiver._RTCRtpReceiver__decoder_queue = session.decoding = BoundedDecoderQueue(
@@ -1367,15 +1430,20 @@ class JetKvmDevice(Device):
                 # one waited until nobody had watched for five minutes, its tile saying "Waiting for the first picture".)
                 stalled = _picture_overdue(session)
                 if stalled and session.frame is not None and (getattr(session.decoding, "awaiting_key_frame", False) or held_back(receiver)):
-                    # Its video comes, and is let go of up to a key frame it does not send when asked (by the wall, where decoding
-                    # fell behind; by the WebRTC library, after a packet that was lost for good): not a JetKVM that stopped
-                    # sending video, nor one that is down. Made anew: a new connection begins with one (the review's P1). After
-                    # one made anew for that a moment ago, once it waited longer (DEAF_MOST); meanwhile it is the connection.
-                    if time.monotonic() - session.frame_at > self._deaf_wait():
+                    # What comes is let go of up to a key frame (by the wall, where decoding fell behind; by the WebRTC library,
+                    # after a packet that was lost for good). Where its video goes on coming, and no key frame when asked, it is
+                    # not a JetKVM that stopped sending video, nor one that is down. Made anew: a new connection begins with one
+                    # (the review's P1). After one made anew for that a moment ago, once it waited longer (DEAF_MOST); meanwhile
+                    # it is the connection.
+                    silent = session.own.seen_since(newest_packet(receiver))
+                    if silent < STILL_COMES and session.own.seen_since(session.frame_at) > self._deaf_wait():
                         self._deaf_once_more()
                         self._make_anew(session, "it sent no key frame when asked for one")
                         continue
-                    stalled = False
+                    # Where nothing comes any more, it stopped, FRAME_STALE after the last that came (its power went), or its
+                    # computer's screen went to sleep in that moment, which it says itself. (Both were taken for a JetKVM deaf to
+                    # requests where decoding had fallen behind.) Between the two it may be slow, and is waited for.
+                    stalled = silent > FRAME_STALE
                 if stalled and session.ready_said is not False and session.lost is None:
                     session.lost = KvmError("dropped", "The JetKVM sent no picture" if session.frame is None else "The JetKVM stopped sending video")
                 ended = session.video_ended_at
@@ -2889,11 +2957,18 @@ class JetKvmDevice(Device):
     async def media_restart(self, *, still: Callable[[], bool] | None = None) -> str | None:
         if "reset" not in self.abilities():
             raise KvmError("invalid", "This JetKVM has no ATX power extension switched on to restart the machine with", 422)
-        on = flag(_dig(_dig(self._status, "atx"), "power"))
-        action = "atx_power" if on is False else "atx_reset"
-        await self.act(action, still=still)
-        said = "It was off, and was switched on with its power button" if action == "atx_power" else "It was restarted with its reset button"
-        return f"{said}: pick the JetKVM's drive in its boot menu where it does not start from it by itself."
+        # Asked now, and not as the last look saw it: the mount may have taken half a minute (MOUNT_WITHIN), and a machine
+        # switched on at its front panel meanwhile would be shut down by its power button. A lit disk light is a machine that is
+        # on, whatever its power light says. Where it says neither plainly, or nothing in time, it is not known, and reset is
+        # pressed. (As the Desktop App does it. A picture beside a dark light holds a kvmd KVM's press back, and not a
+        # JetKVM's: the owner's decision of 2026-11-19.)
+        atx: Any = None
+        with contextlib.suppress(KvmError):  # (what stands in the way of the press as well, `act` says)
+            atx = await self._call(await self._connected(urgent=True), "getATXState")
+        on = True if flag(_dig(atx, "hdd")) is True else flag(_dig(atx, "power"))
+        await self.act("atx_power" if on is False else "atx_reset", still=still)
+        # (The JetKVM says that it pressed, and nobody looks at what the machine did: not "restarted", nor "switched on".)
+        return restart_pressed(NOT_LOOKED_AT, on, "JetKVM")
 
     async def media_unmount(self, image: str, *, still: Callable[[], bool] | None = None) -> str | None:
         session = await self._media_session()
@@ -3090,11 +3165,12 @@ class JetKvmDevice(Device):
             self._call(session, "getActiveExtension"),
             self._version(session),
             self._call(session, "getVirtualMediaState"),  # (what is in its drive, and whether it has one: `media`)
+            self._model(session),
             return_exceptions=True,
         )
         if session.taken or any(isinstance(answer, KvmError) and answer.code == "in_use" for answer in answers):
             return {"state": "busy", "error": IN_USE.as_dict(), "kind": self.kind}  # (its own page took it meanwhile)
-        video, usb, extension, version, media = answers  # each is what the JetKVM said, or the error asking it ended in
+        video, usb, extension, version, media, model = answers  # each is what the JetKVM said, or the error asking it ended in
         if video is RETIRED:
             # Cut off as this client was closed (the tile edited or removed, the wall locking itself or stopping): nothing
             # was heard of the JetKVM, and nothing is said of it.
@@ -3157,7 +3233,7 @@ class JetKvmDevice(Device):
                 "hdd": flag(atx.get("hdd")) if isinstance(atx, dict) else None,
             },
             "health": {"temp": None, "cpu": None, "mem": None},
-            "about": {"model": "JetKVM", "version": version if isinstance(version, str) else None},
+            "about": {"model": model if isinstance(model, str) else "JetKVM", "version": version if isinstance(version, str) else None},
             "ports": None,
             "media": self.media_now(),  # what is in its drive (said to everybody who sees the tile)
         }
@@ -3193,6 +3269,14 @@ class JetKvmDevice(Device):
             local = await self._call(session, "getLocalVersion")
             session.version = plain(local.get("appVersion"), 40) if isinstance(local, dict) else None
         return session.version
+
+    async def _model(self, session: _Session) -> str:
+        """Asked until it has answered once. (One question missed, and a Mini was a JetKVM for as long as its connection held: with
+        no word of the holes its version has, for days.)"""
+        if session.model is None and time.monotonic() - session.model_missed >= WHICH_AGAIN:
+            session.model = await self._which()
+            session.model_missed = time.monotonic()
+        return session.model or "JetKVM"
 
 
 def _presses(method: str, params: dict[str, Any]) -> bool:

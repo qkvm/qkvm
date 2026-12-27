@@ -16,7 +16,8 @@ anybody else. `since` names the fields promised later than the request that answ
 entry holds more as its kind writes it (the activity log's). A request's `sends` and `query` are records of what it takes,
 `fields` the ones it must have; `own` what it takes beyond the promise (the page's own). `codes_since` names the codes
 promised later than the oldest wall the list describes, with the version since: of `every_request_may` and `device_may`,
-and those a request that is older answers with since (`machine_changed`).
+and those a request that is older answers with since (`machine_changed`); a file's `holds_since`, the parts of it promised
+later than the file.
 """
 
 from __future__ import annotations

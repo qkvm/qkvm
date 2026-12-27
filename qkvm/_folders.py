@@ -60,6 +60,7 @@ def _windows() -> Any:
         from_text = call(advapi, "ConvertStringSecurityDescriptorToSecurityDescriptorW", [w.LPCWSTR, w.DWORD, ctypes.POINTER(p), p])
         make = call(kernel, "CreateDirectoryW", [w.LPCWSTR, p])
         create = call(kernel, "CreateFileW", [w.LPCWSTR, w.DWORD, w.DWORD, p, w.DWORD, w.DWORD, p], p)
+        final_path = call(kernel, "GetFinalPathNameByHandleW", [p, w.LPWSTR, w.DWORD, w.DWORD], w.DWORD)
         volume_path = call(kernel, "GetVolumePathNameW", [w.LPCWSTR, w.LPWSTR, w.DWORD])
         volume_info = call(kernel, "GetVolumeInformationW", [w.LPCWSTR, w.LPWSTR, w.DWORD, p, p, ctypes.POINTER(w.DWORD), w.LPWSTR, w.DWORD])
         sid_of_text = call(advapi, "ConvertStringSidToSidW", [w.LPCWSTR, ctypes.POINTER(p)])
@@ -482,6 +483,131 @@ def not_ours(path: Path) -> str | None:
     except OSError:
         return "cannot be looked at"
     return None if found.st_uid in (os.getuid(), 0) else "belongs to another account"
+
+
+def path_of(descriptor: int) -> str:
+    """Windows: where what `descriptor` has open lies, whole (\\\\?\\D:\\...), with no link on it. No folder on that path can be
+    renamed or removed while it is open. OSError where Windows does not say (a drive without a letter)."""
+    if sys.platform != "win32":
+        raise OSError("asked on Windows only")
+    import msvcrt
+
+    win = _windows()
+    text = win.c.create_unicode_buffer(32768)
+    if not 0 < win.final_path(msvcrt.get_osfhandle(descriptor), text, 32768, 0) < 32768:
+        raise win.c.WinError(win.c.get_last_error())
+    return str(text.value)
+
+
+def as_written(whole: str) -> str | None:
+    """What path_of says, as paths are written (D:\\..., \\\\server\\share\\...); None where that would name another place than the
+    whole one does (Windows drops a dot or a space at the end of a name)."""
+    plain = "\\\\" + whole[8:] if whole.startswith("\\\\?\\UNC\\") else whole.removeprefix("\\\\?\\")
+    return plain if os.path.abspath(plain) == plain else None
+
+
+# Characters in the longest path by which Windows loads a library, however it is set: measured (2026-12-24, Windows 11) for names
+# of 10 to 64 characters, in folders of 185 to 239. (Other files it opens by 259, and by more where it is set to.)
+LONGEST = 250
+COMPILED = len("__pycache__/.cpython-314c")  # characters by which the path of a compiled file is longer than its source's
+
+
+def longest_path(folder: str) -> int:
+    """Characters in the longest path of a file in `folder`, no link in it followed; each .py counted by its compiled file's,
+    which Python writes beside it as it loads it."""
+    most, pending = 0, [folder]
+    while pending:
+        with os.scandir(pending.pop()) as listing:
+            for entry in listing:
+                most = max(most, len(entry.path) + (COMPILED if entry.name.endswith(".py") else 0))
+                if entry.is_dir(follow_symlinks=False) and not _a_link(Path(entry.path)):
+                    pending.append(entry.path)
+    return most
+
+
+UNMAPPED = 65534  # whose a thing is said to be where a container or a share has no number for its owner: nobody can tell
+
+
+def open_above(folder: Path) -> tuple[list[Path], list[Path]]:
+    """Linux and macOS: the folders above `folder`, and above each link on the way to it, in which somebody else could put
+    another in its place: (those others may write, those that are another account's). The outermost first, and after them, with
+    those that are another account's, such a link itself where it lies in a folder like /tmp: others may write there, and the
+    sticky bit leaves each what is their own, so its owner can lead it elsewhere. (In any other folder only whoever may write
+    that one can, and it is named for that itself.) ([], []) on Windows.
+
+    Whoever may write a folder may rename what is in it, but not where it has the sticky bit (/tmp); whoever owns it may in any
+    case. Root counts as nobody else. One its group may write is open only where the group has somebody else in it: a home of
+    0775 with a group of its own is not. Nor is one below a folder that lets nobody else through (a home of 0700). Not seen:
+    what an ACL grants to one account by its name, and the members of a directory's group that this computer does not list. A
+    folder that cannot be looked at is passed over."""
+    if sys.platform == "win32":
+        return [], []
+    above = set(Path(os.path.realpath(folder)).parents)
+    links = {place: Path(os.path.realpath(place.parent)) for place in _walk(folder)[0] if _a_link(place)}
+    for lies_in in links.values():
+        above |= {lies_in, *lies_in.parents}
+    written, owned = [], []
+    closed: set[Path] = set()  # (with no way through for its group either: then none by an ACL, whose mask those bits are)
+    sticky: set[Path] = set()  # (that others may write, and get to)
+    for each in sorted(above, key=lambda path: (len(path.parts), path)):
+        if not closed.isdisjoint(each.parents):
+            continue
+        try:
+            found = os.stat(each)
+        except OSError:
+            continue
+        if found.st_uid in (0, os.getuid()) and not found.st_mode & 0o011:
+            closed.add(each)
+        elif found.st_mode & 0o1000 and found.st_mode & 0o022:
+            sticky.add(each)
+        if found.st_uid not in (0, os.getuid(), UNMAPPED):
+            owned.append(each)
+        elif not found.st_mode & 0o1000 and (found.st_mode & 0o002 or (found.st_mode & 0o020 and _others_in(found.st_gid))):
+            written.append(each)
+    for link, lies_in in links.items():
+        try:
+            theirs = os.lstat(link).st_uid not in (0, os.getuid(), UNMAPPED)
+        except OSError:
+            continue
+        if theirs and lies_in in sticky:
+            owned.append(link)
+    return written, owned
+
+
+def _others_in(gid: int) -> bool:
+    """Whether a group has a member besides this account and root, as far as this computer lists them."""
+    if sys.platform == "win32":
+        return False
+    import grp
+    import pwd
+
+    # (Group 0 is root's own: Fedora has accounts for sync and shutdown in it by their number, which nobody is.)
+    members = set() if gid == 0 else {name for name, first in _accounts() if first == gid}
+    try:
+        members |= set(grp.getgrgid(gid).gr_mem)
+    except (KeyError, OSError):
+        pass
+    try:
+        members.discard(pwd.getpwuid(os.getuid()).pw_name)
+    except (KeyError, OSError):
+        pass
+    return bool(members - {"root"})
+
+
+def _accounts() -> list[tuple[str, int]]:
+    """The accounts of this computer, each with the number of its first group. On Linux those of its own file: asking the
+    system for all of them can have a directory list a whole company, at every start."""
+    if sys.platform == "win32":
+        return []
+    if sys.platform == "darwin":
+        import pwd
+
+        return [(each.pw_name, each.pw_gid) for each in pwd.getpwall()]
+    try:
+        lines = Path("/etc/passwd").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return []
+    return [(each[0], int(each[3])) for each in (line.split(":") for line in lines) if len(each) > 3 and each[3].isascii() and each[3].isdigit()]
 
 
 LINKS = 40  # links followed on the way to a folder; a way through more (or a loop) cannot be looked at

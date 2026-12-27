@@ -26,6 +26,7 @@ from .forward import Syslog
 from .handoff import Handoffs
 from .history import FILE as HISTORY_FILE
 from .history import History
+from .devicecode import CODES
 from .kvm import Device, DeviceSpec, KvmDevice, KvmError, Snapshot, saved_mark, several_mark
 from .netbind import TAILSCALE_NET, lan_ip, tailscale_ip
 from .screens import ScreenWatch
@@ -175,6 +176,10 @@ class Core:
         # away, and never one a run still holds (one its hour cut off, waiting for its folder).
         self.backup_copies: set[str] = set()
         self.backup_copies_lock = threading.Lock()
+        # What the log last said of files that are named as the wall's backups are and do not count (backup.Made): in which folder,
+        # which are none; and in which, how many were left alone. Each said once and not at every run, and again where it changed.
+        self.backup_strange: tuple[str, list[str]] = ("", [])
+        self.backup_left_alone: tuple[str, int] = ("", 0)
         # How runs that nobody waited for any more ended (cut off by their hour, or begun before the listeners were opened anew):
         # what each was made for (backup.Run), what it made or how it failed, and whether its hour had cut it off, handed over
         # from their threads, kept by whichever listeners there are (`backup_poke`, set by them as they open), or at the
@@ -577,6 +582,7 @@ class DeviceManager:
             fingerbot_strength=record.fingerbot_strength if record.fingerbot_strength in FINGERBOT_STRENGTHS else FINGERBOT_STRENGTHS[0],
             amt_view=record.amt_view if record.amt_view in AMT_VIEWS else AMT_VIEWS[0],
             several_at=record.several_inputs_at,
+            two_factor=record.two_factor is True and record.kind == "kvmd",
         )
 
     async def _known(self, device_id: str, url: str, was: str, mark: str, current: Callable[[], bool] | None = None) -> None:
@@ -691,8 +697,9 @@ class DeviceManager:
             if record.id not in self.devices:
                 self._install(self.client(record), record)  # (its record given: not looked up in the list again, per tile)
 
-    async def adopt(self, device: Device) -> None:
-        """Make `device` the live client for its id, retiring the one it replaces."""
+    async def adopt(self, device: Device, record: DeviceRecord | None = None) -> None:
+        """Make `device` the live client for its id, retiring the one it replaces. `record`: its saved record, where the caller
+        has it (else it is looked for among all there are, which came to a tenth of a second for the two thousand of a file)."""
         retired = self.devices.get(device.spec.id)
         if retired is not None and type(retired) is type(device) and retired.spec.base_url == device.spec.base_url:
             device.takes_over(retired)
@@ -700,7 +707,7 @@ class DeviceManager:
             # (Pointed at another machine: what the one before showed of its inputs goes, and a tile added at its address starts
             # afresh. The narrow re-review of HB's third round, L1.)
             retired.forget_several()
-        self._install(device, self.core.store.device(device.spec.id))  # first, so that the KVM is never missing from the wall in between
+        self._install(device, record if record is not None else self.core.store.device(device.spec.id))  # first, so that the KVM is never missing from the wall in between
         if retired is not None:
             await self._retire(retired)
 
@@ -752,6 +759,7 @@ class DeviceManager:
         if device is not None:
             if isinstance(device, KvmDevice):
                 device.forget_several()  # (its tile removed: a tile added at its address starts afresh)
+            self._session_gone(device)
             await self._retire(device)
 
     def take(self, device_ids: Iterable[str]) -> list[Device]:
@@ -760,7 +768,13 @@ class DeviceManager:
         for device in taken:
             if isinstance(device, KvmDevice):
                 device.forget_several()  # (removed: a tile added at its address starts afresh)
+            self._session_gone(device)
         return taken
+
+    def _session_gone(self, device: Device) -> None:
+        """Its tile was removed: so is the session a two-factor code got for it, unless another tile is signed in the same way."""
+        if device.spec.two_factor and all(CODES.sign_in(other.spec) != CODES.sign_in(device.spec) for other in self.devices.values()):
+            CODES.drop(device.spec)
 
     async def retire_all(self, devices: Iterable[Device]) -> None:
         """Close clients that `take` took, side by side, as at the end. (One after the other, each sign-out and each live
@@ -770,6 +784,7 @@ class DeviceManager:
     def tidy(self) -> None:
         for device in self.devices.values():
             device.tidy()
+        CODES.tidy(device.spec for device in self.devices.values())
 
     async def close(self) -> None:
         devices, self.devices = list(self.devices.values()), {}

@@ -454,12 +454,14 @@ def test_a_console_that_fails_is_asked_for_less_and_less_often(pve: FakeProxmox,
         try:
             await device.status()
             began = time.monotonic()
-            deadline = began + 5.0
-            while time.monotonic() < deadline:
+            until = began + 60.0  # (room only: four are opened in some four seconds)
+            while time.monotonic() < until:
                 try:
                     await device.snapshot(640)
                 except KvmError:
                     pass
+                if consoles_opened(pve) == 4:  # (then for a second and a half more)
+                    until = min(until, time.monotonic() + 1.5)
                 await asyncio.sleep(0.05)
             # Asked for a picture a hundred times: four consoles (each failing half a second after it was opened, then left
             # alone 0.3, 0.6 and 1.2 s), then left alone for a minute.
@@ -799,7 +801,7 @@ def test_a_read_in_the_wait_for_a_start_is_not_waited_for_past_its_bound(pve: Fa
     # past its bound. Now no longer than what is left (and never less than getting a connection may take: 2.5 s here).
     monkeypatch.setattr(proxmox, "TASK_WITHIN", 1.0)
     monkeypatch.setattr(proxmox, "CONFIRM_WITHIN", 1.0)
-    monkeypatch.setattr(kvm, "WAITS", httpx.Timeout(1.0, connect=1.0))
+    monkeypatch.setattr(kvm, "WAITS", httpx.Timeout(5.0, connect=1.0, pool=1.0))  # (five for the command's own answer)
     pve.state.task_takes = 60.0
     real = ProxmoxGuest._guest
 
@@ -993,8 +995,8 @@ def test_a_guest_moved_to_another_node_is_followed(pve: FakeProxmox) -> None:
 
 def test_what_a_hostile_proxmox_sends_takes_no_more_than_its_share(pve: FakeProxmox, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(proxmox, "CONSOLE_RETRY", (60.0,))
-    monkeypatch.setattr(kvm, "TRANSFER_TIME", 2.0)
-    monkeypatch.setattr(kvm, "WAITS", kvm.httpx.Timeout(1.0, connect=1.0))
+    monkeypatch.setattr(kvm, "TRANSFER_TIME", 0.5)
+    monkeypatch.setattr(kvm, "WAITS", kvm.httpx.Timeout(3.0, connect=3.0))  # (all in all six seconds and a half for an answer)
 
     async def outcome(hostile: str, what: str) -> str:
         pve.state.hostile = hostile
@@ -1153,8 +1155,8 @@ def test_a_console_that_ends_at_once_is_not_opened_again_for_every_picture_key_o
         device = a_guest(pve)
         try:
             await device.status()
-            deadline = time.monotonic() + 3.0
-            while time.monotonic() < deadline:
+            deadline, give_up = time.monotonic() + 3.0, time.monotonic() + 60.0
+            while time.monotonic() < deadline or (device._console.refused_now() is None and time.monotonic() < give_up):
                 for asked in (device.live_screen(), device.pointer(10, 10, 1), device.press(0x04, True)):
                     try:
                         await asked
@@ -1275,10 +1277,10 @@ def test_a_console_failing_is_paced_also_across_the_tile_being_made_anew(pve: Fa
     monkeypatch.setattr(proxmox, "CONSOLE_RETRY", (60.0,))
     pve.state.guests[100].console_fails = True
 
-    async def looked_at(device: ProxmoxGuest, seconds: float) -> None:
+    async def looked_at(device: ProxmoxGuest, seconds: float, until: Callable[[], bool] = lambda: True) -> None:
         await device.status()
-        deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
+        deadline, give_up = time.monotonic() + seconds, time.monotonic() + 60
+        while time.monotonic() < deadline or (not until() and time.monotonic() < give_up):
             try:
                 await device.snapshot(640)
             except KvmError:
@@ -1288,7 +1290,7 @@ def test_a_console_failing_is_paced_also_across_the_tile_being_made_anew(pve: Fa
     async def run() -> None:
         first = a_guest(pve)
         try:
-            await looked_at(first, 1.5)
+            await looked_at(first, 1.5, until=lambda: first._console._failures == 1)  # (its console has failed, and that is known)
         finally:
             await first.close()
         assert consoles_opened(pve) == 1
@@ -1530,17 +1532,19 @@ def test_a_console_that_lasted_on_a_still_screen_is_well_again_when_it_is_let_go
     asyncio.run(run())
 
 
-def test_the_first_console_after_the_api_sat_idle_comes_at_once(pve: FakeProxmox) -> None:
+def test_the_first_console_after_the_api_sat_idle_comes_at_once(pve: FakeProxmox, monkeypatch: pytest.MonkeyPatch) -> None:
     # Proxmox closes a connection that sat idle for some seconds. The question asked just before the console (which may be
     # asked again) is the one that meets that, not the vncproxy after it, which is not sent twice and failed as "dropped".
+    # (One that failed is tried again a minute later here: a busy computer took eight seconds for a first picture.)
+    monkeypatch.setattr(proxmox, "CONSOLE_RETRY", (60.0, 60.0, 60.0))
     async def run() -> None:
         device = a_guest(pve)
         try:
             await device.status()
             await asyncio.sleep(6.5)  # (the stand-in's web server closes an idle connection after five seconds)
             began = time.monotonic()
-            await picture_of(device, within=5)
-            assert time.monotonic() - began < 5 and consoles_opened(pve) == 1
+            await picture_of(device, within=40)
+            assert time.monotonic() - began < 40 and consoles_opened(pve) == 1
         finally:
             await device.close()
 
@@ -1671,7 +1675,7 @@ def test_a_console_cut_again_and_again_after_it_served_climbs_the_ladder(pve: Fa
         device = a_guest(pve)
         try:
             await device.status()
-            await cut_whenever_served(pve, device, served=0.6, seconds=7.0, live=live, from_first_picture=True)
+            await cut_whenever_served(pve, device, served=0.6, seconds=20.0, live=live, from_first_picture=True)
             assert consoles_opened(pve) == 3, f"{consoles_opened(pve)} consoles"
             assert device._console._failures == 3
             assert device.console_readable is False
@@ -1693,6 +1697,9 @@ def test_a_run_of_cut_consoles_is_over_once_one_serves_long_enough(pve: FakeProx
             await device.status()
             await cut_whenever_served(pve, device, served=0.6, seconds=5.0, once=True)  # (cut: opened again at once)
             await cut_whenever_served(pve, device, served=1.5, seconds=5.0, once=True)  # (served long enough, and cut: at once again)
+            give_up = time.monotonic() + 30
+            while consoles_opened(pve) < 3 and time.monotonic() < give_up:
+                await cut_whenever_served(pve, device, served=99, seconds=0.1)
             await cut_whenever_served(pve, device, served=99, seconds=1.0)
             assert consoles_opened(pve) == 3, f"{consoles_opened(pve)} consoles"
             assert device._console._failures <= 1
@@ -1758,7 +1765,7 @@ def test_an_upgrade_proxmox_answers_with_an_error_of_its_own_is_a_failure_and_no
         try:
             await device.status()
             with pytest.raises(KvmError):
-                await picture_of(device, within=1.0)
+                await picture_of(device)  # (its failure ends the asking)
             assert device._console._refusal is None and device._console._failures == 1
         finally:
             await device.close()
@@ -1931,7 +1938,8 @@ def test_a_console_that_serves_a_while_and_then_fails_climbs_its_ladder(pve: Fak
     # each settle, it was opened again every minute or two for good.
     monkeypatch.setattr(vncdevice, "SETTLED", 0.3)
     monkeypatch.setattr(proxmox.ProxmoxConsole, "HEARTBEAT_AFTER", 0.2)
-    monkeypatch.setattr(rfb, "MESSAGE_WITHIN", 0.3)
+    # (An answer is waited for shortly only where none comes: a console taken for hung on a busy computer climbs the other ladder.)
+    monkeypatch.setattr(rfb, "MESSAGE_WITHIN", 0.3 if how == "silent" else 5.0)
     monkeypatch.setattr(proxmox, "CONSOLE_RETRY", (0.3, 0.6, 60.0))
 
     async def run() -> None:

@@ -41,7 +41,7 @@ from typing import Any, BinaryIO
 
 from . import chain
 from ._folders import open_private
-from .store import LONGEST_LINE, AuditLog, Gate, entry_of, into_wal, open_shared, sqlite_open
+from .store import LONGEST_LINE, NOT_YET, AuditLog, Gate, entry_of, into_wal, open_shared, sqlite_open
 
 log = logging.getLogger("qkvm")
 
@@ -84,10 +84,11 @@ KINDS: dict[str, frozenset[str]] = {
                          "handoff_begun", "handoff_approved", "handoff_denied"}),
     "action": frozenset({
         "action", "action_failed", "console_opened", "console_failed", "live_control", "live_opened", "live_closed", "activity_left_out",
+        "code_taken", "code_refused",
         "media_mounted", "media_mount_failed", "media_booted", "media_boot_failed", "media_restarted", "media_restart_failed",
         "media_unmounted", "media_unmount_failed", "media_uploaded", "media_upload_failed", "media_deleted", "media_delete_failed",
     }),
-    "alert": frozenset({"alert", "alerts_paused", "alerts_resumed", "alert_not_delivered", "alert_delivered_again"}),
+    "alert": frozenset({"alert", "alerts_paused", "alerts_resumed", "alert_not_delivered", "alert_delivered_again", "alert_secret_expires"}),
 }
 KIND_NAMES = ("signin", "action", "change", "alert")
 KINDS_MARK = hashlib.sha256(json.dumps({kind: sorted(events) for kind, events in KINDS.items()}, sort_keys=True).encode()).hexdigest()[:16]
@@ -284,6 +285,7 @@ class Found:
     entries: list[dict[str, Any]]
     more: bool  # there are older ones that are asked for
     by: str  # "index", or "text" where the text files were read
+    missing: dict[str, Any] | None = None  # what the log was short of as this was read (store.AuditLog.short_of)
 
 
 def _mark(file: BinaryIO, newest: bool) -> str | None:
@@ -512,7 +514,7 @@ class Index:
         else from the text files themselves. NotReadable where the index took too long, or was being brought up to date
         from its -wal file for longer than the read waits (CATCH_UP, see _query)."""
         waits_until = time.monotonic() + CATCH_UP
-        self.text.flush()  # what was done a moment ago is in what is read
+        missing = self.text.short_of(self.text.flush())  # what was done a moment ago is in what is read, or said not to be
         generation = self.caught_up()
         if generation is not None:
             try:
@@ -521,9 +523,9 @@ class Index:
                 rows = None  # (being made again, or its disk: the text files say the same)
             if rows is not None and generation == self._generation:
                 entries = [entry for _, line in rows[:limit] if (entry := _loaded(line)) is not None]
-                return Found(entries, len(rows) > limit, "index")
+                return Found(entries, len(rows) > limit, "index", missing)
         found = self._from_text(asked, limit + 1, READ_PATIENCE)
-        return Found(found[:limit], len(found) > limit, "text")
+        return Found(found[:limit], len(found) > limit, "text", missing)
 
     def _from_text(self, asked: Asked, limit: int, patience: float) -> list[dict[str, Any]]:
         """The newest `limit` entries asked for, read from the text files themselves, within `patience` seconds: a word that is
@@ -559,10 +561,17 @@ class Index:
 
         A page after the first takes PAGE_PATIENCE at the gate and READ_PATIENCE for its read at the most, of the index or of
         the text files, 20 s from when it is asked for, under `qkvm stop`'s 25 (a page being read is waited for: Pager); the
-        first, CATCH_UP and READ_PATIENCE, and PAGE_PATIENCE where it goes to the text files."""
+        first, CATCH_UP and READ_PATIENCE, and PAGE_PATIENCE where it goes to the text files.
+
+        Where entries that are asked for are not written yet, there is no first page: NotReadable, in words. (A file is looked
+        at long after it was made, by others than who made it, and has no place for what it is short of; a moment later it has
+        them all.)"""
         asked_at = time.monotonic()
         waits_until = asked_at + CATCH_UP  # (the first page's: with the wait for the index to catch up)
-        self.text.flush()
+        behind = self.text.flush()
+        if behind is not None and (asked.until is None or asked.until >= behind.since):
+            be, them = ("is", "it") if behind.count == 1 else ("are", "them")
+            raise NotReadable(f"{behind.said()} {be} {NOT_YET}. A download would be without {them}: try again in a moment.")
         generation = self.caught_up()
         below: int | None = None
         handed: list[dict[str, Any]] = []  # the last page handed over from the index

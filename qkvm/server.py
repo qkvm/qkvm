@@ -33,14 +33,15 @@ from fastapi import FastAPI, Query, Request, WebSocket
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
 
-from . import about, activity, alerts, amt, backup, chain, destinations, discover, egress, exchange, handoff, history, live, metrics, oidc, open_in, proxmox, qr, screens, tailcert, tailnet, totp, unlock, video, vncdevice, webpush
+from . import about, activity, alerts, amt, backup, chain, destinations, discover, egress, exchange, firmware, handoff, history, live, m365, metrics, oidc, open_in, proxmox, qr, screens, tailcert, tailnet, totp, unlock, video, vncdevice, webpush
 from ._version import __version__
 from .core import RUN_STILL_WAITING, Core, DeviceManager, auth_mark, driver_for, identity, unknown_kind
-from .kvm import FINGERBOT_PRESSES, INPUT_ASKED, KEYBOARD_ACTIONS, KEYS, MAX_PROBE, MAX_TEXT, MOST_UPLOAD, ONE_INPUT, POWER_KEY_REFUSED, PRESS_ANSWERED, PRESS_SENT, REJECTED, RETIRED, AlreadySo, Carried, Device, DeviceSpec, KvmError, MediaOffer, UploadCut, bounded, can_do, fetch_certificate, fingerprint, https_instead, input_refused, listens, names_the_power_key, on_https, one_input_refused, other_way, plain, publicly_trusted, read_json, saved_fingerprint, saved_mark
+from .devicecode import CODES
+from .kvm import FINGERBOT_PRESSES, INPUT_ASKED, KEYBOARD_ACTIONS, KEYS, MAX_PROBE, MAX_TEXT, MOST_UPLOAD, ONE_INPUT, POWER_KEY_REFUSED, PRESS_ANSWERED, PRESS_SENT, REJECTED, RETIRED, AlreadySo, Carried, Device, DeviceSpec, KvmDevice, KvmError, MediaOffer, UploadCut, bounded, can_do, fetch_certificate, fingerprint, https_instead, input_refused, listens, names_the_power_key, on_https, one_input_refused, other_way, plain, publicly_trusted, read_json, saved_fingerprint, saved_mark, system_context
 from .netbind import BindError, lan_ip, normalize, resolve, tailscale_ip
 from .served import SERVED_PATH, MOST_AT_ONCE, Binding, identity_follows, MOST_REFUSED_SAID, Lending, Opening, Slot, address_of, basic_matches, byte_range, hand_to_readers, let_go_and_give_back, read_at, same_address, scrubbed
 from .served import READERS as SERVED_READERS
@@ -61,7 +62,7 @@ from .security import (
     shares_our_name,
     sso_name,
 )
-from .store import AMT_VIEWS, FINGERBOT_STRENGTHS, KINDS, ROLES, ActionRecord, AuditLog, CheckHalted, DestinationRecord, DeviceRecord, NetbirdSettings, OidcSettings, PushRecord, TokenRecord, UserRecord, as_a_line, device_url, position_of, sealed_for
+from .store import AMT_VIEWS, FINGERBOT_STRENGTHS, KINDS, NOT_YET, ROLES, ActionRecord, AuditLog, CheckHalted, DestinationRecord, DeviceRecord, NetbirdSettings, OidcSettings, PushRecord, TokenRecord, UserRecord, as_a_line, device_url, position_of, sealed_for
 from .update import NoLongerAllowed, Unfit, UpdateError
 from .vault import NoMemory, Vault, VaultLocked, new_recovery_key, tidy_recovery_key
 
@@ -113,6 +114,9 @@ MIN_PASSWORD = 10
 DISPLAY_SESSIONS = 10  # browsers one display link keeps signed in at a time; one more, and the oldest gives way
 MAX_PASSWORD_CHECKS = 6  # scrypt runs queued at once; each one holds ~130 MB
 UPDATE_CHECK_EVERY = 24 * 3600.0
+# Seconds a stopping wall waits for the activity log's writer: for its last seal, for all of it (with the seal), and after how
+# many of them it says that it waits.
+STOP_SEAL_WITHIN, STOP_WAITS, STOP_SAID_AFTER = 10.0, 15.0, 3.0
 BACKGROUND_OWED = 5.0  # seconds a stopping wall gives what a request set going to finish (see lifespan)
 HOUSEKEEPING_EVERY = 30.0  # seconds between the rounds that tidy up, lock up, and look whether the addresses are still the same
 HISTORY_LOOK_EVERY = 60.0  # seconds between the looks the history takes at every machine by itself (see history.py)
@@ -141,6 +145,8 @@ CHECK_WAIT = 20.0  # seconds a request to check the activity log waits for the c
 # The activity log's daily seal to the alert destinations that asked for it (chain.py): the first after a start, then each
 # destination again so long after the last it was sent, looked for so often (one in its quiet hours waits for their end).
 LOG_SEAL_FIRST, LOG_SEAL_EVERY, LOG_SEAL_LOOK = 600.0, 86400.0, 900.0
+# A Microsoft 365 destination's client secret that ends soon (m365.py): looked for first so long after a start, then so often.
+SECRETS_FIRST, SECRETS_LOOK = 60.0, 900.0
 MOST_PROBLEMS_SHOWN = 50  # problems of a check of the activity log the page is given; the rest are counted
 # The actions the history keeps as power events, pressed from the wall. The rest (keys, text) is the activity log's.
 POWER_ACTIONS = frozenset({"atx_power", "atx_power_long", "atx_reset", "fingerbot_power", "fingerbot_power_long", "power_on", "power_off", "bios_setup", "wol", "reboot"})
@@ -164,7 +170,7 @@ _VIEWER = re.compile(
 _OWN_ACCOUNT = re.compile(r"POST /api/v1/(password|totp/(begin|enable|disable|codes)|handoff/(look|answer))|(GET|POST|DELETE) /api/v1/push(/[^/]+(/test)?)?")
 # All that an account can do while it has to set up two-factor sign-in and has not: set it up, or leave.
 _ENROLLING = re.compile(r"POST /api/v1/(logout|totp/(begin|enable))")
-_OPERATOR = re.compile(rf"GET (/api/v1/actions|{_DEVICE}/wol)|POST {_DEVICE}/(actions|console)|PUT {_DEVICE}/view")
+_OPERATOR = re.compile(rf"GET (/api/v1/actions|{_DEVICE}/wol)|POST {_DEVICE}/(actions|console|code)|PUT {_DEVICE}/view")
 # Virtual media: an image mounted on a machine, and the machine started from it, is root on that machine (an installer, a
 # rescue system). A right of its own, for this role and above: an admin's (the owner's decision for 0.3.0). A token is never
 # an admin, and the routes refuse one besides.
@@ -248,17 +254,6 @@ class Attributed:
             detail = {"user": acting.get(), **detail}
         self._log.write(event, ip, **detail)
 
-    def tail(self, limit: int, wanted: Callable[[dict[str, Any]], bool] | None = None) -> list[dict[str, Any]]:
-        return self._log.tail(limit, wanted)
-
-    def flush(self, within: float = 5.0) -> None:
-        self._log.flush(within)
-
-    @property
-    def missing(self) -> dict[str, Any] | None:
-        """What is known of entries that could not be written (see store.AuditLog). None: all were."""
-        return self._log.missing
-
 
 class SetupIn(BaseModel):
     name: str = Field("admin", pattern=USER_NAME)
@@ -317,22 +312,12 @@ def _group_names(names: list[str]) -> list[str]:
     return kept
 
 
-def _groups_alone(said: Any) -> Any:
-    """Groups are named and single KVMs are not mentioned: these groups alone are meant. Left out, `devices` says every KVM,
-    which made the groups count for nothing: a token asked for with the groups only was one for every KVM (since 0.2.0).
-    Said as null, every KVM is meant, as the page's own box sends it."""
-    if "devices" not in said.model_fields_set and any(name.strip() for name in said.groups):
-        said.devices = []
-    return said
-
-
 class UserIn(BaseModel):
     _groups = field_validator("groups")(_group_names)
-    _alone = model_validator(mode="after")(_groups_alone)
     name: str = Field(pattern=USER_NAME)
     role: Literal["admin", "operator", "viewer"]
     password: str = Field("", max_length=256)  # empty on an edit means "keep the current one"
-    devices: list[str] | None = Field(None, max_length=500)  # the KVMs they may see; None: all
+    devices: list[str] | None = Field(None, max_length=500)  # the KVMs they may see; None: all; left out: see `limited_to`
     groups: list[str] = Field(default_factory=list, max_length=100)  # and every KVM of these groups, now and later
     suspended: bool | None = None  # cannot sign in until this is lifted; None: as it was
     totp_off: bool = False  # on an edit: switch their two-factor sign-in off (a lost phone)
@@ -354,9 +339,8 @@ class AlertsIn(BaseModel):
 
 class DestinationIn(BaseModel):
     """A place the alerts go (destinations.py), as the page's box for its kind sends it. A secret left empty keeps the one
-    saved (an address with a token in it, a key, a token, a password)."""
+    saved (an address with a token in it, a key, a token, a password); so does a limit left out (`limited_to`, LIMITS_KEPT)."""
 
-    _alone = model_validator(mode="after")(_groups_alone)
     kind: str = Field(max_length=20)
     name: str = Field("", max_length=80)
     enabled: bool = True
@@ -372,11 +356,11 @@ class DestinationIn(BaseModel):
     remind: int = 0
     log_seal: bool = False  # told the activity log's head once a day (chain.py; never to PagerDuty)
     # Its kind's own.
-    url: str = Field("", max_length=2048)  # Slack, Teams, Discord, ntfy, a webhook
-    token: str = Field("", max_length=500)  # a Telegram bot's, an ntfy access token
+    url: str = Field("", max_length=2048)  # Slack, Teams, Google Chat, Discord, ntfy, a webhook; a Gotify's or a Matrix homeserver's own
+    token: str = Field("", max_length=500)  # a Telegram bot's, an ntfy access token, a Matrix account's, a Pushover or Gotify application's
     forget_token: bool = False
     forget_signing: bool = False  # a webhook sent without a signature
-    key: str = Field("", max_length=200)  # PagerDuty's routing key, Resend's API key
+    key: str = Field("", max_length=200)  # PagerDuty's routing key, Resend's API key, a Pushover user's or group's
     password: str = Field("", max_length=500)  # the mail server's
     host: str = Field("", max_length=253)  # the mail server
     port: int | None = None
@@ -384,7 +368,13 @@ class DestinationIn(BaseModel):
     sender: str = Field("", max_length=320)
     to: list[str] | str = Field(default_factory=list, max_length=50)
     chat: str = Field("", max_length=40)  # a Telegram chat
+    room: str = Field("", max_length=255)  # a Matrix room, by its internal ID
     region: str = Field("", max_length=4)  # PagerDuty's service region
+    cloud: str = Field("", max_length=10)  # Microsoft 365 (m365.py): which of Microsoft's clouds, the tenant, the application...
+    tenant: str = Field("", max_length=253)
+    client_id: str = Field("", max_length=40)
+    client_secret: str = Field("", max_length=200)
+    secret_expires: str = Field("", max_length=10)  # ...and the day its secret ends, YYYY-MM-DD
     format: str = Field("", max_length=10)  # a webhook carried over from 0.3.2: "auto" works its service out from its address
 
 
@@ -412,9 +402,31 @@ class RemoveIn(BaseModel):
     ids: list[Annotated[str, Field(pattern=r"^[A-Za-z0-9_-]{1,64}$")]] = Field(min_length=1, max_length=5000)
 
 
+def limited_to(said: UserIn | DestinationIn | TokenIn, was: tuple[list[str] | None, list[str]] | None = None) -> tuple[list[str] | None, list[str]]:
+    """The KVMs (None: every one) and the groups that an account, a token or a destination is limited to, as it was asked for;
+    `was`: the ones it had, on an edit.
+
+    Groups that are named without a word of single KVMs are meant alone. Left out, `devices` said every KVM, which made the groups
+    count for nothing: a token asked for with the groups only was one for every KVM (since 0.2.0). Said as null, every KVM is
+    meant, as the page's own box sends it. And on an edit what is left out stays as it was: one that only changed a name made an
+    account that was limited to two KVMs one for every KVM (since 0.2.0), and told a destination of all of them."""
+    given, had = said.model_fields_set, was[0] if was is not None else None
+    if "devices" in given:
+        devices = said.devices
+    elif had is None and any(name.strip() for name in said.groups):
+        devices = []
+    else:
+        devices = had
+    return devices, was[1] if was is not None and "groups" not in given and devices is not None else said.groups
+
+
+# What else of a destination limits what it is told, and when: left out of an edit, it stays as it was too. (A destination that was
+# switched off was on again, and one told little of few things was told everything, by an edit that had only its name to change.)
+LIMITS_KEPT = ("enabled", "minimal", "events", "least", "quiet_from", "quiet_to", "quiet_days")
+
+
 class TokenIn(BaseModel):
     _groups = field_validator("groups")(_group_names)
-    _alone = model_validator(mode="after")(_groups_alone)
     name: str = Field(min_length=1, max_length=60)
     kind: Literal["api", "display"] = "api"
     role: Literal["viewer", "operator"] = "viewer"  # never an admin: what manages qKVM itself takes a person
@@ -548,6 +560,12 @@ class DeviceIn(BaseModel):
     # same; 0: not watched for that; None: as it was (not watched, for a new one).
     no_signal_minutes: int | None = Field(None, ge=0, le=screens.MOST_MINUTES)
     unchanged_minutes: int | None = Field(None, ge=0, le=screens.MOST_MINUTES)
+    # A KVM whose own login asks for a two-factor code (devicecode.py): its password is then never sent alone. None: as it was
+    # (not so, for a new one). Another kind of device has none: taken as no.
+    two_factor: bool | None = None
+    # ...and the code its authenticator app shows now, for the check that an add and an edit make: used where qKVM holds no
+    # session on the KVM for this very sign-in, once, and kept nowhere.
+    code: str = Field("", max_length=40, repr=False)
     force: bool = False  # save even though the device could not be checked
     keep_both: bool = False  # it is the same device as one already on the wall, and is to have a tile of its own all the same
 
@@ -596,6 +614,11 @@ class ActionIn(BaseModel):
     # Refused the same way, nothing sent, where the wall knows it has several, or its switch, asked right before they go, lists
     # several; a machine with no inputs to choose from takes it as so (kvm.ONE_INPUT). False: not asked, as before.
     one_input: bool = False
+
+
+class CodeIn(BaseModel):
+    code: str = Field(max_length=40, repr=False)  # the six digits the KVM's authenticator app shows now
+    target: str | None = Field(None, min_length=1, max_length=64)  # the tile's `target` as the sender saw it, as an action's
 
 
 class KvmSwitchIn(BaseModel):
@@ -815,6 +838,14 @@ def _let_go_of_what_is_left() -> None:
             done()
         except Exception:
             log.exception("what an answer that was never sent was made from could not be let go of")
+
+
+async def page_gone(request: Request) -> None:
+    """Returns once the connection a request came by is gone (its body has been read). Waited for: Starlette's own question,
+    `is_disconnected`, never says so behind a guard that is a middleware of its "http" kind, as this wall's is: it lets go of
+    the answer before it has come through there (measured with Starlette 1.11.2)."""
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
 
 
 class Handed(StreamingResponse):
@@ -1179,7 +1210,9 @@ async def sent_on_to_https(url: str) -> str | None:
     as before."""
     if not url.startswith("http://"):
         return None
-    async with httpx.AsyncClient(timeout=RECOGNISE, trust_env=False) as client:
+    # (The list is never used at a plain address. Given none, the HTTP library reads one of its own for every client made, on
+    # the event loop: a quarter of a second on Windows, in which every picture and key waited.)
+    async with httpx.AsyncClient(verify=await system_context(), timeout=RECOGNISE, trust_env=False) as client:
         try:
             reply = await bounded(client, client.build_request("GET", f"{url}/api/auth/check"), MAX_PROBE, SENT_ON_WITHIN)
         except (httpx.HTTPError, KvmError):
@@ -1243,6 +1276,7 @@ def view(record: DeviceRecord, editing: bool = True, links: bool = True) -> dict
         "fingerbot_strength": record.fingerbot_strength if record.fingerbot_strength in FINGERBOT_STRENGTHS else FINGERBOT_STRENGTHS[0],
         "no_signal_minutes": screens.minutes(record.no_signal_minutes),
         "unchanged_minutes": screens.minutes(record.unchanged_minutes),
+        "two_factor": record.two_factor is True and record.kind == "kvmd",  # (0.6.0) its own login asks for a code
     }
 
 
@@ -1250,23 +1284,18 @@ def create_app(core: Core) -> FastAPI:
     store, audit = core.store, Attributed(core.audit)
     saving = asyncio.Lock()  # settings reach the disk one write at a time, in the order they were made
 
-    async def save(leaving: frozenset[str] = frozenset(), coming: tuple[Callable[[], None], Callable[[], None]] | None = None) -> None:
+    async def save(leaving: frozenset[str] = frozenset(), coming: Callable[[], dict[str, Any]] | None = None) -> None:
         """Write the settings to disk without making every tile wait for the disk. `leaving`: devices written down as
         gone already, which are taken off the wall once that is done (see remove_devices). `coming`: a change written down
-        before it is in force (see change_destination): what makes it, and what takes it back. It is made for the copy
-        that is written alone, and taken back before anything else runs."""
+        before it is in force (see change_destination): the parts of the settings as it will have them, asked for when its
+        turn has come. Only what is written has them (Store.snapshot): a mail send's thread looks at the settings too
+        (held_back), and what is not in force yet is not seen there."""
         async with saving:
             # Taken on the event loop, where nothing can change it halfway, and when its turn has come: taken
             # before the wait, it would still hold a change whose own write failed meanwhile and which was
             # taken back for that, and would then save it after all.
             try:
-                if coming is not None:
-                    coming[0]()
-                try:
-                    data = store.snapshot()
-                finally:
-                    if coming is not None:
-                        coming[1]()
+                data = store.snapshot(**(coming() if coming is not None else {}))
                 if leaving:
                     data["devices"] = [device for device in data["devices"] if device["id"] not in leaving]
                 await asyncio.to_thread(store.write, data)
@@ -1288,9 +1317,10 @@ def create_app(core: Core) -> FastAPI:
         log.error("%s could not be saved: %s", what, ex)
         return fail(507, "not_saved", f"{what} could not be saved ({ex.strerror or ex}), so nothing was changed.")
 
-    async def saved(what: str, undo: Callable[[], None], coming: Callable[[], None] | None = None) -> JSONResponse | None:
+    async def saved(what: str, undo: Callable[[], None], coming: Callable[[], dict[str, Any]] | None = None) -> JSONResponse | None:
         """Save a change. Where that fails, take it back; the refusal is then the answer, and None means saved.
-        `coming`: what makes the change, where it is not made yet and is to be in force only once it is saved (save).
+        `coming`: the change, where it is not made yet and is to be in force only once it is saved (save); there is then
+        nothing to take back.
 
         If the disk refuses (it is full, or something holds the file), a change left in memory would hold
         until the next restart and be gone then; or, worse, be made permanent by whatever is saved next,
@@ -1298,9 +1328,10 @@ def create_app(core: Core) -> FastAPI:
         where taking it back has to wait for something (a device's connection), in the same manner by hand.
         """
         try:
-            await save(coming=None if coming is None else (coming, undo))
+            await save(coming=coming)
         except OSError as ex:
-            undo()
+            if coming is None:
+                undo()
             return not_saved(what, ex)
         return None
 
@@ -1577,13 +1608,15 @@ def create_app(core: Core) -> FastAPI:
     def started_anew(destination_id: str) -> None:
         """A destination edited to send elsewhere (another address, chat, routing key or recipients), saved so: its new receiver
         knows nothing of what the one before was told. What it knew of the machines, where a screen watch's start went, its
-        reminders, what quiet hours held for it, a backup's failure it was told and what is on its way are forgotten there;
-        what waited for it is dropped (sent_elsewhere). Saved where who is owed a backup's end changed.
+        reminders, what quiet hours held for it, a backup's failure it was told, a mail about its client secret's end, that
+        the one before was failing and what is on its way are forgotten there; what waited for it is dropped
+        (sent_elsewhere). Saved where who is owed a backup's end changed.
         Called with the new receiver put in force, and nothing waited for in between. (It was in force before it was saved, and
         all this forgotten after: a reminder that fell due while the disk wrote went to the new receiver.)"""
         sent_elsewhere[destination_id] = courier.handed
-        for kept in (on_way, reminded, quiet_held, quiet_ends, backup_owed, backup_going):
+        for kept in (on_way, reminded, quiet_held, quiet_ends, backup_owed, backup_going, ends_going):
             kept.pop(destination_id, None)
+        failing.discard(destination_id)  # (the new one's first failure is a line in the activity log, as any other's is)
         # Each machine's trouble as not told there (""): nothing known is no book at all, which tells every end, as 0.3.2 did.
         told_there[destination_id] = dict.fromkeys((record.id for record in store.devices), "")
         for watches in watch_told.values():
@@ -1632,16 +1665,20 @@ def create_app(core: Core) -> FastAPI:
                 backup_end_settled(destination_id)
             elif not alert.device_id and alert.event == "backup":
                 failure_off_way(destination_id, alert, told=True)
+            elif alert.event == "secret_expires":
+                end_off_way(destination_id, alert, told=True)
             elif alert.device_id:
                 off_way(destination_id, alert)
 
     def dropped(destination_id: str, stopped: list[alerts.Alert]) -> None:
-        """(alerts.Courier.) What a switch dropped of what waited for a destination: a backup's alert, by who is owed what; a
-        machine's change, out of what the destination knows of the machine (untold); a screen watch's start, out of where it
-        went (unwatched)."""
+        """(alerts.Courier.) What a switch dropped of what waited for a destination: a backup's alert, by who is owed what; the
+        mail about a client secret's end, which is owed still (end_off_way); a machine's change, out of what the destination
+        knows of the machine (untold); a screen watch's start, out of where it went (unwatched)."""
         for alert in stopped:
             if not alert.device_id and alert.event in ("backup", "recovered"):
                 backup_dropped(destination_id, alert)
+            elif alert.event == "secret_expires":
+                end_off_way(destination_id, alert, told=False)
             elif alert.device_id:
                 untold(destination_id, alert)
                 unwatched(destination_id, alert)
@@ -1880,6 +1917,61 @@ def create_app(core: Core) -> FastAPI:
             courier.put(one.id, alerts.Alert("log_seal", "qKVM", "", "", "", said, text, event="log_seal"))
             sealed_to[one.id] = now
 
+    # The end of a Microsoft 365 destination's client secret, said in time (m365.SAID_BEFORE): in the activity log at once, and by a
+    # mail to the destination itself as soon as one may go there, while the secret still works. What was said is written down
+    # with the destination (DestinationRecord.end_said), so that no start loses a notice or says one again; of several steps
+    # passed while the wall, or the destination, was off, the last alone is said. A mail counts as said once it was delivered
+    # or given up on, and is on its way until then: destination id -> (the mail, the day it speaks of, its step). In memory:
+    # one the wall was stopped over goes after the next start.
+    ends_going: dict[str, tuple[alerts.Alert, str, int]] = {}
+
+    async def secrets_ending() -> None:
+        await asyncio.sleep(SECRETS_FIRST)
+        while True:
+            try:
+                say_secrets_ending()
+            except Exception:  # a failed round must not be the last one
+                log.exception("whether a client secret of Microsoft 365 ends soon could not be looked at")
+            await asyncio.sleep(SECRETS_LOOK)
+
+    def say_secrets_ending() -> None:
+        changed = False
+        for one in store.destinations:
+            expires = str(one.config.get("secret_expires", ""))
+            days = m365.days_left(expires) if one.kind == "m365" and one.enabled else None
+            if days is None:
+                continue  # (switched off: said once it is on again)
+            step, said = m365.step(days), m365.said_of(one.end_said, expires)
+            before = dict(one.end_said)
+            if step != said["logged"]:
+                if m365.later(step, said["logged"]):
+                    called = one.name or destinations.KIND_NAMES[one.kind]
+                    core.audit.write("alert_secret_expires", "", destination=called, kind=one.kind, days=days, expires=expires)
+                said["logged"] = step
+            if step != said["mailed"] and one.id not in ends_going:
+                if step is None or days < 0 or not m365.later(step, said["mailed"]):
+                    said["mailed"] = step  # (nothing to mail: once it is over no mail goes there any more, and the log and the page say so)
+                elif store.alerts.enabled and core.vault.unlocked and not pausing() and not destinations.quiet(one, time.localtime()):
+                    mail = alerts.Alert("secret_expires", "qKVM", "", "", "", *m365.ending(expires, days), event="secret_expires")
+                    ends_going[one.id] = (mail, expires, step)
+                    courier.put(one.id, mail)
+            if said != before:
+                one.end_said, changed = said, True
+        if changed:
+            told_changed("what was said of a client secret's end")
+
+    def end_off_way(destination_id: str, alert: alerts.Alert, told: bool) -> None:
+        """(done, dropped.) A mail about a client secret's end no longer on its way: `told` (delivered, or given up on), which is
+        written down; or not (a switch dropped it), and it goes once one may."""
+        going = ends_going.get(destination_id)
+        if going is None or going[0] is not alert:
+            return
+        del ends_going[destination_id]
+        one = destination(destination_id)
+        if told and one is not None and one.end_said.get("expires") == going[1]:
+            one.end_said["mailed"] = going[2]
+            told_changed("what was said of a client secret's end")
+
     # --- alerts by Web Push (webpush.py): the wall's key, and the browsers each account has them told to ---------------
     push_opened: list[Any] = [None, None]  # the sealed key last opened, and what it opened as
 
@@ -1967,13 +2059,17 @@ def create_app(core: Core) -> FastAPI:
         """
         return 0 < store.alerts.paused_until - time.time() <= LONGEST_PAUSE * 60
 
+    def trouble_of(device: Device) -> str:
+        """The code of the error its tile shows now ("": none)."""
+        return str(((device._status or {}).get("error") or {}).get("code") or "")
+
     def alert_for(device_id: str, device: Device, previous: str, state: str) -> alerts.Alert:
         """What is said of a device that went from `previous` to `state`, by what it shows now; with its link."""
         detail = str(((device._status or {}).get("error") or {}).get("message") or "")
         address = urlsplit(device.spec.base_url).netloc
         atx = (device._status or {}).get("atx")
         off = isinstance(atx, dict) and atx.get("enabled") is True and atx.get("power") is False  # (its power board says so)
-        code = str(((device._status or {}).get("error") or {}).get("code") or "")
+        code = trouble_of(device)
         alert = alerts.describe(device.spec.name, address, previous, state, detail, server=not device.picture, off=off, device_id=device_id, code=code)
         alert.link = alerts.link_for(store.alerts.link, device_id)
         return alert
@@ -1986,12 +2082,14 @@ def create_app(core: Core) -> FastAPI:
             return
         if record is not None and device.picture and screens.minutes(record.no_signal_minutes) and (state == "no_signal" or (previous, state) == ("no_signal", "online")):
             return  # its screen is watched for no signal: that is told by the watch, after its minutes (see `watch_screens`)
+        # (Written down as what it is: "auth" alone is a login that was rejected, and none was where a code is needed.)
+        needs = {"code": "code_needed"} if state == "auth" and trouble_of(device) == "code_needed" else {}
         if paused:
             # Not sent, and not forgotten: when the pause is over, what is not as it was before it is told.
             held.setdefault(device_id, previous)
-            core.audit.write("alert", "", device=alert.device, device_id=device_id, state=alert.state, was=alert.previous, held=True)
+            core.audit.write("alert", "", device=alert.device, device_id=device_id, state=alert.state, was=alert.previous, held=True, **needs)
             return
-        core.audit.write("alert", "", device=alert.device, device_id=device_id, state=alert.state, was=alert.previous)
+        core.audit.write("alert", "", device=alert.device, device_id=device_id, state=alert.state, was=alert.previous, **needs)
         log.info("alert: %s (%s -> %s)", alert.title, alert.previous, alert.state)
         # Delivered from there: the watching does not wait for somebody else's server. Each destination is told as fitted for
         # it (a machine told there as offline that answers again without a picture is no news there: destinations.fitted).
@@ -2130,8 +2228,11 @@ def create_app(core: Core) -> FastAPI:
         if core.vault.unlocked and len(core.sessions) == 0 and not keep_unlocked() and not setting_up.locked():
             # Nobody is signed in any more: forget the key and the KVM sessions.
             core.vault.lock()
+            CODES.lock()
+            courier.forget_tokens()
             await manager.close()
         manager.tidy()
+        courier.tidy()
         updater = core.updater
         stale = updater.checked_at is None or time.time() - updater.checked_at > UPDATE_CHECK_EVERY
         if store.server.update_check and updater.repo and stale and updater.state != "ready" and (release_check is None or release_check.done()):
@@ -2459,14 +2560,15 @@ def create_app(core: Core) -> FastAPI:
             return
         failure_off_way(destination_id, alert, told=False)
 
-    def told_changed() -> None:
-        """Who is owed a backup's end changed outside the turn of changes: saved in its turn."""
+    def told_changed(what: str = "who was told of the backups") -> None:
+        """What was told a destination (`what`; else: who is owed a backup's end) changed outside the turn of changes: saved in
+        its turn."""
 
         async def save_told() -> None:
             try:
                 await save_in_turn()
             except OSError as ex:
-                log.error("who was told of the backups could not be saved with the settings: %s", ex.strerror or ex)
+                log.error("%s could not be saved with the settings: %s", what, ex.strerror or ex)
 
         task = asyncio.create_task(save_told())
         background.add(task)
@@ -2617,6 +2719,23 @@ def create_app(core: Core) -> FastAPI:
                 log.info("a backup was made in %s, which backups do not go to now (or with the key before): %s", run.folder, done.name)
                 return
             log.info("a backup was made: %s (%d bytes)", done.name, done.size)
+            if core.backup_strange != (strange := (run.folder, done.strange)):
+                core.backup_strange = strange
+                if done.strange:
+                    log.warning(
+                        "%d file(s) in %s are named as this wall's backups are and are none (damaged, or put there by somebody else): they are neither counted nor "
+                        "removed. You may delete them: %s%s",
+                        len(done.strange), run.folder, ", ".join(done.strange[:5]), f" and {len(done.strange) - 5} more" if len(done.strange) > 5 else "",
+                    )  # fmt: skip
+            if core.backup_left_alone != (left_alone := (run.folder, done.left_alone)):
+                core.backup_left_alone = left_alone
+                if done.left_alone:
+                    # (No advice, and no names: there may be good backups among them.)
+                    log.warning(
+                        "%d file(s) in %s are named as this wall's backups are and were left alone, neither counted nor removed: not looked into (a run looks into the "
+                        "newest %d), or a later version's, another key's or of another time than their names say. There may be good backups among them",
+                        done.left_alone, run.folder, backup.MOST_LOOKED_INTO,
+                    )  # fmt: skip
         else:
             audit.write("backup_failed", "", why=outcome["error"], told=told, how=run.how, folder=run.folder, **other)
             if current:
@@ -2871,7 +2990,7 @@ def create_app(core: Core) -> FastAPI:
         core.audit.seal("start", version=__version__)
         kept.start()  # (once; the history outlives the listeners, as the rest of core does)
         indexed.start()  # (once, as the history: at the first start after an upgrade it is made from the text files there)
-        tasks = [asyncio.create_task(job()) for job in (housekeeping, watch, history_looks, log_seals, backups_due, tailscale_certificate)]
+        tasks = [asyncio.create_task(job()) for job in (housekeeping, watch, history_looks, log_seals, secrets_ending, backups_due, tailscale_certificate)]
         yield
         if core.backup_poke is poke:
             core.backup_poke = None  # (from here on a run's end waits for the next listeners: their clock keeps it)
@@ -2896,7 +3015,13 @@ def create_app(core: Core) -> FastAPI:
         said_left_out()
         # ...and its seal of the end, the last line of this run: the head the next start goes on from, on the disk and sent on.
         check_halt.set()  # (a check of the log under way ends: it writes nothing)
-        stopped = await asyncio.to_thread(core.audit.sealed, "stop")
+        # (Where the disk is slow, that is said while it is waited for, not only at the end: whoever stops qKVM may not wait that
+        # long, `docker stop` 10 s, and what was not written by then would be gone with nothing said. Of the seal's own time.)
+        waited = time.monotonic()
+        behind = await asyncio.to_thread(core.audit.flush, STOP_SAID_AFTER)
+        if behind is not None:
+            log.warning("%s %s %s. qKVM waits up to %d s for this", behind.said(), "is" if behind.count == 1 else "are", NOT_YET, STOP_WAITS)
+        stopped = await asyncio.to_thread(core.audit.sealed, "stop", STOP_SEAL_WITHIN - (time.monotonic() - waited))
         if stopped is not None:
             # Kept before the program ends: the next start holds the files to it. Saved here, whichever code kept it in memory
             # first: the writer's callback mostly does, and sets a save going that the end of the program does not wait for (one
@@ -2906,7 +3031,7 @@ def create_app(core: Core) -> FastAPI:
                 await save_position()
         # What was done last is on disk before the program ends, and the activity log's writer ends (an entry after this, of
         # the listeners opened anew, starts one again: see AuditLog.close).
-        await asyncio.to_thread(core.audit.close)
+        await asyncio.to_thread(core.audit.close, STOP_WAITS - STOP_SEAL_WITHIN)
         # ...and the activity log's index lets go of its file, all of it brought into the file (what it had not taken in yet,
         # the next start takes in: the text files have it). Started again with the listeners, where they are opened anew.
         await asyncio.to_thread(indexed.stop)
@@ -3655,6 +3780,8 @@ def create_app(core: Core) -> FastAPI:
             response.delete_cookie(COOKIE, path="/")
         if len(core.sessions) == 0 and not keep_unlocked():
             core.vault.lock()
+            CODES.lock()  # (and the sessions KVMs gave for a two-factor code)
+            courier.forget_tokens()  # (and what lets a mail go by Microsoft 365)
             await manager.close()
         return response
 
@@ -3915,13 +4042,14 @@ def create_app(core: Core) -> FastAPI:
         """Make a token for a script, or a link for a wall screen. It is shown this once; qKVM keeps what recognises it."""
         key, kept = metrics.new_token()
         known, now = {d.id for d in store.devices}, time.time()
+        devices, groups = limited_to(body)
         record = TokenRecord(
             id=secrets.token_hex(4),
             name=" ".join(body.name.split()),
             kind=body.kind,
             role="viewer" if body.kind == "display" else body.role,  # a screen looks
-            devices=None if body.devices is None else [i for i in body.devices if i in known],
-            groups=[] if body.devices is None else tidy_groups(body.groups),
+            devices=None if devices is None else [i for i in devices if i in known],
+            groups=[] if devices is None else tidy_groups(groups),
             kept=kept,
             created=now,
             expires=now + body.days * 86400 if body.days else None,
@@ -4022,12 +4150,13 @@ def create_app(core: Core) -> FastAPI:
             return fail(409, "locked", "Sign in again first")
         return None
 
-    def fill_user(user: UserRecord, body: UserIn) -> None:
+    def fill_user(user: UserRecord, body: UserIn, limits: tuple[list[str] | None, list[str]]) -> None:
         user.name, user.role = body.name, body.role
+        devices, groups = limits
         # An admin manages every KVM; a list would only hide some from the person who can lift it anyway.
         known = {d.id for d in store.devices}
-        user.devices = None if body.devices is None or body.role == "admin" else [i for i in body.devices if i in known]
-        user.groups = [] if user.devices is None else tidy_groups(body.groups)
+        user.devices = None if devices is None or body.role == "admin" else [i for i in devices if i in known]
+        user.groups = [] if user.devices is None else tidy_groups(groups)
 
     def admins() -> int:
         """Admins who can sign in here. One that is suspended is not one to fall back on; nor is one only an identity
@@ -4048,7 +4177,7 @@ def create_app(core: Core) -> FastAPI:
         if problem := check_user(body, None):
             return problem
         user = UserRecord(id=secrets.token_hex(4), name=body.name, created=time.time())
-        fill_user(user, body)
+        fill_user(user, body, limited_to(body))
         # Without a password (where an identity proxy signs people in) there is nothing for one to unlock: no
         # copy of the data key is kept for this account, and nobody signs in as it by typing anything.
         user.auth = await asyncio.to_thread(core.vault.rewrap, body.password) if body.password else {}
@@ -4089,7 +4218,7 @@ def create_app(core: Core) -> FastAPI:
         def as_it_was() -> None:
             user.name, user.role, user.devices, user.groups, user.suspended, user.auth, user.totp, user.totp_codes, user.totp_step, user.totp_changes = before
 
-        fill_user(user, body)
+        fill_user(user, body, limited_to(body, (user.devices, user.groups)))
         was_suspended = user.suspended
         if body.suspended is not None:
             user.suspended = body.suspended
@@ -4204,7 +4333,8 @@ def create_app(core: Core) -> FastAPI:
             made = OidcSettings(
                 enabled=on, name=oidc.button_name(body.name), issuer=issuer, client_id=client, scopes=oidc.scopes_of(body.scopes),
                 groups_claim=oidc.groups_claim(body.groups_claim), roles=oidc.roles_of([(each.group, each.role) for each in body.roles]),
-                anyone=body.anyone, domain=oidc.email_domain(body.domain), private=body.private,
+                # (Left out, the email domain stays the one saved: without it whoever the provider signs in is let in.)
+                anyone=body.anyone, domain=oidc.email_domain(body.domain if "domain" in body.model_fields_set else before.domain), private=body.private,
                 redirect_uri=oidc.redirect_uri(body.redirect_uri, request.headers.get("host", "")) if body.redirect_uri.strip() else "",
             )  # fmt: skip
         except ValueError as ex:
@@ -4671,14 +4801,25 @@ def create_app(core: Core) -> FastAPI:
         # (The records by id once: looked up by store.device(), which walks the list, once per tile, a status of 10,000 tiles took
         # 1.6 s on the event loop, every 4 s for every page open: the last look at the hold round, M1.)
         records = {record.id: record for record in store.devices}
-        asked = [(device_id, device, target_of(record)) for device_id, device in manager.devices.items()
+        asked = [(device_id, device, record.kind, target_of(record)) for device_id, device in manager.devices.items()
                  if allowed(request, device_id) and (record := records.get(device_id)) is not None]  # fmt: skip
-        results = await asyncio.gather(*(device.status() for _, device, _ in asked))
+        results = await asyncio.gather(*(device.status() for _, device, _, _ in asked))
         # (How each of them is, as it was found while waiting: of those that whoever asked may still see.)
         if refused := still_allowed(request):
             return refused
+        # An admin is told of firmware with publicly known holes (firmware.py), as somebody who can do something about it: everybody
+        # else is not, and a wall screen's link hands nobody a list of what to try. (Whoever is an admin now, not when they asked.)
+        user, _ = asking(request)
+        tells = user is not None and user.role == "admin"
+
+        def row(kind: str, target: str, result: dict[str, Any]) -> dict[str, Any]:
+            if not tells:
+                return {**result, "target": target}
+            said = result.get("about") or {}
+            return {**result, "target": target, "firmware": firmware.known_holes(kind, said.get("model"), said.get("version"))}
+
         return JSONResponse({
-            device_id: {**result, "target": target} for (device_id, _, target), result in zip(asked, results, strict=True)
+            device_id: row(kind, target, result) for (device_id, _, kind, target), result in zip(asked, results, strict=True)
             if still_shown(request, device_id) is None
         })  # fmt: skip
 
@@ -4775,12 +4916,69 @@ def create_app(core: Core) -> FastAPI:
 
     # --- devices ----------------------------------------------------------------
 
-    async def connect(record: DeviceRecord, password: str | None, force: bool, take: bool = False) -> tuple[Device, dict[str, Any]]:
+    async def with_code(
+        client: Device, code: str, request: Request, later: list[dict[str, str]] | None = None, before: str | None = None, /, **named: str
+    ) -> bool:
+        """Sign in to a KVM with the two-factor code a person typed for it (KvmDevice.give_code). Who did, and whose was not taken,
+        is written down; the code is not, anywhere. `later`: the entry is left there, for whoever writes it (`write_codes`).
+        `before`: the address the tile has yet, where it is being changed."""
+
+        def came_of_it(event: str, **said: str) -> None:
+            entry = {"event": event, **said, **named}
+            if later is None:
+                write_codes([entry], request)
+            else:
+                later.append(entry)
+
+        if not isinstance(client, KvmDevice):
+            raise KvmError("not_offered", "This KVM is not set to ask for a two-factor code.", 409)
+
+        def still_theirs() -> bool:
+            return still_allowed(request) is None and ("device_id" not in named or allowed(request, named["device_id"]))
+
+        try:
+            taken = await client.give_code(code, still=still_theirs, before=before)
+        except KvmError as ex:
+            if ex.code_sent:  # (whatever came of it: at most a few in ten minutes, see devicecode.TRIES)
+                came_of_it("code_refused", error=ex.message)
+            raise
+        if taken:
+            came_of_it("code_taken")
+        return taken
+
+    def write_codes(entries: list[dict[str, str]], request: Request, **tile: str) -> None:
+        """Write down what became of the codes typed with a request, each once: with the name and the number of the `tile`, where it
+        was made with it."""
+        while entries:
+            entry = {**entries.pop(0), **tile}
+            audit.write(entry.pop("event"), client_ip(request), **entry)
+
+    def typed_with(
+        body: DeviceIn, request: Request, notes: list[str], later: list[dict[str, str]] | None = None, before: str | None = None, /, **named: str
+    ) -> Callable[[Device], Awaitable[bool]] | None:
+        """The two-factor code typed with an add or an edit, as `connect` takes it; None: none was. `notes`: gets what is said with
+        the answer where it signed nobody in and the KVM is saved all the same (without checking)."""
+        if not (code := body.code):
+            return None
+
+        async def give(client: Device) -> bool:
+            try:
+                return await with_code(client, code, request, later, before, **named)
+            except KvmError as ex:
+                notes.append(f"The code that was typed did not sign qKVM in. {ex.message}")
+                raise
+
+        return give
+
+    async def connect(
+        record: DeviceRecord, password: str | None, force: bool, take: bool = False, code: Callable[[Device], Awaitable[bool]] | None = None
+    ) -> tuple[Device, dict[str, Any]]:
         """Contact a device with these settings: (its client, what it says about itself).
 
         Raises KvmError when the device can't be reached or logged in to, unless `force`. `take`: whoever typed the password
         says "this is it", and the machine that answers now is the one the tile is for (see DeviceSpec.machine); where nothing
         answered (saved without being checked), the machine it was for stands, and nothing is taken at a later look.
+        `code`: signs in with the two-factor code that was typed, where the KVM needs one and qKVM holds no session on it.
         """
         if password:
             vncdevice.forget_pace(record.url)  # (a console behind a door is asked for at once as well: before its client is made, which reads it)
@@ -4795,7 +4993,13 @@ def create_app(core: Core) -> FastAPI:
         about: dict[str, Any] = {}
         identified = False
         try:
-            about = await client.identify()
+            try:
+                about = await client.identify()
+            except KvmError as ex:
+                if ex.code != "code_needed" or code is None:
+                    raise
+                await code(client)
+                about = await client.identify()
             identified = True
         except KvmError:
             if not force:
@@ -4833,8 +5037,9 @@ def create_app(core: Core) -> FastAPI:
     def not_taken_there(ex: KvmError) -> JSONResponse:
         """A device that could not be added, or saved as edited, at the address typed: as its driver said, and with the address
         the device itself says to use instead where it says one (`use`: a KVM whose plain address sends everybody on to HTTPS
-        at the same host), for whoever typed it to take. Never taken by itself."""
-        return JSONResponse({"code": ex.code, "message": ex.message, **({"use": ex.use} if ex.use else {})}, status_code=422)
+        at the same host), for whoever typed it to take. Never taken by itself. Where a two-factor code is held back, for how long."""
+        wait = {"Retry-After": str(ex.retry_after)} if ex.retry_after else None
+        return JSONResponse({"code": ex.code, "message": ex.message, **({"use": ex.use} if ex.use else {})}, status_code=422, headers=wait)
 
     def not_taken(ex: ValueError) -> JSONResponse:
         """What was typed, refused: said as the check says it (capitalize() wrote the rest small, qKVM as qkvm)."""
@@ -4972,50 +5177,58 @@ def create_app(core: Core) -> FastAPI:
             fingerbot_strength=body.fingerbot_strength or FINGERBOT_STRENGTHS[0],
             no_signal_minutes=body.no_signal_minutes or 0,
             unchanged_minutes=body.unchanged_minutes or 0,
+            two_factor=body.two_factor is True and kind == "kvmd",
         )
         if body.tls is None and url.startswith("https") and await publicly_trusted(url):
             # Reached through somebody's front door, whose certificate changes every few weeks: not one to remember.
             record.tls = "system"
+        notes: list[str] = []
+        codes: list[dict[str, str]] = []  # what came of a two-factor code typed with it: written down once the tile has its name and number
         try:
-            client, about = await connect(record, body.password, body.force)
-        except KvmError as ex:
-            return not_taken_there(ex)
-        if not record.name:
-            hostname = str(about.get("hostname") or "")
-            # (No longer than a name may be: a device named by an address of ninety characters could not be
-            # edited any more, nor read back from the file it was exported to.)
-            record.name = (hostname if hostname.lower() not in GENERIC_NAMES else urlsplit(url).netloc)[:80]
-            client.spec.name = record.name
-        async with one_change:
-            # The KVM was talked to without holding up other changes. What was checked before that is checked again.
-            refusal = still_allowed(request)
-            if refusal is None and any(d.url == url for d in store.devices):
-                refusal = fail(409, "duplicate", "This device is already on the wall")
-            twin = twin_of(record)
-            if refusal is None and twin is not None and not body.keep_both:
-                # Reached by another address, it is still the one device. Whether it is to be on the wall
-                # twice is for the person adding it to say, and they are asked.
-                refusal = same_device(twin, said_so=bool(record.ident))
-            if refusal is not None:
-                await client.close()
-                return refusal
-            if twin is not None:
-                record.ident = client.spec.ident = f"own:{record.id}"  # told to keep both: from here on it is a device of its own
-            if body.password:
-                record.secret = core.vault.encrypt(body.password, record.id)
-            # What is on the wall and what is saved change together, before the disk is waited for, and go
-            # back together should the write fail: the two always agree, and no connection is left without an owner.
-            store.devices.append(record)
-            await manager.adopt(client)
             try:
-                await save()
-            except OSError as ex:
-                store.devices.remove(record)
-                await manager.remove(record.id)
-                kept.forget(record.id)  # (looked at while the settings were being written: what the history noted of it goes too)
-                return not_saved("The new device", ex)
-        audit.write("device_added", client_ip(request), device=record.name, device_id=record.id, url=url)
-        return JSONResponse({"device": view(record), "about": about}, status_code=201)
+                typed_code = typed_with(body, request, notes, codes, device=record.name or urlsplit(url).netloc)
+                client, about = await connect(record, body.password, body.force, code=typed_code)
+            except KvmError as ex:
+                return not_taken_there(ex)
+            if not record.name:
+                hostname = str(about.get("hostname") or "")
+                # (No longer than a name may be: a device named by an address of ninety characters could not be
+                # edited any more, nor read back from the file it was exported to.)
+                record.name = (hostname if hostname.lower() not in GENERIC_NAMES else urlsplit(url).netloc)[:80]
+                client.spec.name = record.name
+            async with one_change:
+                # The KVM was talked to without holding up other changes. What was checked before that is checked again.
+                refusal = still_allowed(request)
+                if refusal is None and any(d.url == url for d in store.devices):
+                    refusal = fail(409, "duplicate", "This device is already on the wall")
+                twin = twin_of(record)
+                if refusal is None and twin is not None and not body.keep_both:
+                    # Reached by another address, it is still the one device. Whether it is to be on the wall
+                    # twice is for the person adding it to say, and they are asked.
+                    refusal = same_device(twin, said_so=bool(record.ident))
+                if refusal is not None:
+                    await client.close()
+                    return refusal
+                if twin is not None:
+                    record.ident = client.spec.ident = f"own:{record.id}"  # told to keep both: from here on it is a device of its own
+                if body.password:
+                    record.secret = core.vault.encrypt(body.password, record.id)
+                # What is on the wall and what is saved change together, before the disk is waited for, and go
+                # back together should the write fail: the two always agree, and no connection is left without an owner.
+                store.devices.append(record)
+                await manager.adopt(client)
+                try:
+                    await save()
+                except OSError as ex:
+                    store.devices.remove(record)
+                    await manager.remove(record.id)
+                    kept.forget(record.id)  # (looked at while the settings were being written: what the history noted of it goes too)
+                    return not_saved("The new device", ex)
+            write_codes(codes, request, device=record.name, device_id=record.id)
+            audit.write("device_added", client_ip(request), device=record.name, device_id=record.id, url=url)
+            return JSONResponse({"device": view(record), "about": about, **({"note": ". ".join(notes)} if notes else {})}, status_code=201)
+        finally:
+            write_codes(codes, request)  # (nothing was added: the code went out all the same)
 
     def left_alone(record: DeviceRecord) -> JSONResponse | None:
         """The answer for a tile of a kind this version does not know (core.UnknownKind), which nothing here contacts."""
@@ -5054,6 +5267,7 @@ def create_app(core: Core) -> FastAPI:
             fingerbot_strength=body.fingerbot_strength or record.fingerbot_strength,
             no_signal_minutes=record.no_signal_minutes if body.no_signal_minutes is None else body.no_signal_minutes,
             unchanged_minutes=record.unchanged_minutes if body.unchanged_minutes is None else body.unchanged_minutes,
+            two_factor=(record.two_factor if body.two_factor is None else body.two_factor) is True and kind == "kvmd",
         )
         moved, typed = url != record.url, bool(body.password)
         # A new address, and no password typed: the saved one is about to be used somewhere it was not saved
@@ -5121,9 +5335,11 @@ def create_app(core: Core) -> FastAPI:
         # reads it; and again once the client before it is gone, which may have written meanwhile.
         for url_ in (record.url, changed.url):
             vncdevice.forget_pace(url_)
+        code_notes: list[str] = []
         if client is None:
             try:
-                client, _ = await connect(changed, body.password or None, body.force and not carried, take=typed)
+                typed_code = typed_with(body, request, code_notes, None, record.url, device=changed.name, device_id=device_id)
+                client, _ = await connect(changed, body.password or None, body.force and not carried, take=typed, code=typed_code)
             except KvmError as ex:
                 if body.force and carried:
                     return fail(422, "password_needed", f"This device could not be checked at its new address ({ex.message}). Type its password to save it there all the same.")
@@ -5166,6 +5382,7 @@ def create_app(core: Core) -> FastAPI:
                 # review's fifth round found "nothing was changed" said of it.)
                 return fail(507, "not_saved", f"The change to this device could not be saved ({ex.strerror or ex}), so nothing was changed, "
                             f"but for {ended.name}, mounted on it from qKVM, which is served no more: mount it again.")
+            CODES.moved(record.url, changed.url)
         # (Where the password typed took a machine that gives another number than the one the tile knew, that is said: a person
         # who typed it for a tile that said "it may be another one" is to find what became of it.)
         notes = [not_followed] if not_followed else []
@@ -5180,7 +5397,7 @@ def create_app(core: Core) -> FastAPI:
             notes.append("It takes the machine that answers now, which gives another number for itself than the one this tile was known by")
         note = ". ".join(notes)
         audit.write("device_changed", client_ip(request), device=changed.name, device_id=changed.id, url=url, **({"note": note} if note else {}))
-        said = ". ".join(word for word in (not_followed, kept) if word)
+        said = ". ".join(word for word in (not_followed, kept, *code_notes) if word)
         return JSONResponse({"device": view(changed), **({"note": said} if said else {})})
 
     @app.delete("/api/v1/devices/{device_id}")
@@ -5631,6 +5848,26 @@ def create_app(core: Core) -> FastAPI:
         where = urlsplit(record.open_url or record.url)
         console_written("console_opened", request, device=record.name, device_id=device_id)
         return JSONResponse({"url": f"{where.scheme}://{where.netloc}{way_in}"})
+
+    @app.post("/api/v1/devices/{device_id}/code")
+    async def type_code(device_id: str, body: CodeIn, request: Request) -> Response:
+        """Sign qKVM in to a KVM that asks for a two-factor code, with the one its authenticator app shows now.
+
+        For whoever may act on the machine, and one answer is enough: the session is the wall's. A person's alone: the code
+        is on somebody's phone, and a script that has it has the authenticator's secret, which makes it no second step."""
+        device, record = manager.devices.get(device_id), store.device(device_id)
+        if device is None or record is None or not allowed(request, device_id):
+            return fail(404, "not_found", "Unknown device")
+        if is_token(request.state.user):
+            return fail(403, "not_allowed", "A two-factor code is for a person to type, not for a token")
+        if refused := not_as_seen(body.target, device_id):  # (typed for the KVM that was there before an edit: not for this one)
+            return refused
+        try:
+            await with_code(device, body.code, request, device=record.name, device_id=device_id)
+        except KvmError as ex:
+            return fail(ex.status, ex.code, ex.message, **({"Retry-After": str(ex.retry_after)} if ex.retry_after else {}))
+        # (The KVM took its time. That it is signed in to is told to nobody who may not see it any more.)
+        return still_shown(request, device_id) or JSONResponse({"ok": True})
 
     @app.post("/api/v1/devices/{device_id}/kvm")
     async def switch_kvm(device_id: str, body: KvmSwitchIn, request: Request) -> Response:
@@ -6359,7 +6596,9 @@ def create_app(core: Core) -> FastAPI:
 
     def fill_action(record: ActionRecord, body: CustomActionIn) -> None:
         was_text = record.kind == "text"
-        record.name, record.kind, record.danger = body.name.strip(), body.kind, body.danger
+        record.name, record.kind = body.name.strip(), body.kind
+        if "danger" in body.model_fields_set:  # (left out of an edit, it is asked for as it was)
+            record.danger = body.danger
         record.keys = body.keys if body.kind == "keys" else ""
         record.enter = body.enter and body.kind == "text"
         if body.kind != "text":
@@ -6696,6 +6935,7 @@ def create_app(core: Core) -> FastAPI:
 
     files_in_hand = 0
     one_file = asyncio.Lock()
+    one_plain = asyncio.Lock()
 
     async def slowly(work: Callable[..., Any], *given: Any) -> Any:
         """Run what puts a passphrase through its paces: off the event loop, one at a time, and in nobody's way who signs in.
@@ -6764,10 +7004,15 @@ def create_app(core: Core) -> FastAPI:
         return Response(text, media_type="application/json", headers=said)
 
     async def opened_file(body: ImportIn) -> exchange.Content | JSONResponse:
+        def plain(text: str) -> exchange.Content | None:
+            return None if exchange.is_sealed(text) else exchange.unpack(text, "")
+
         try:
-            if exchange.is_sealed(body.file):
-                return await slowly(exchange.unpack, body.file, body.passphrase)  # type: ignore[no-any-return]
-            return exchange.unpack(body.file, "")
+            # (A plain one off the event loop as well: two thousand devices are checked for a quarter of a second, and longer on
+            # a busy computer. One after the other, as they come, and none is refused for it.)
+            async with one_plain:
+                content = await asyncio.to_thread(plain, body.file)
+            return content if content is not None else await slowly(exchange.unpack, body.file, body.passphrase)
         except exchange.ExchangeError as ex:
             return fail(422, ex.code, ex.message)
         except KvmError as ex:
@@ -6943,6 +7188,7 @@ def create_app(core: Core) -> FastAPI:
                         cert_pem=device.cert_pem, kind=device.kind, group=device.group, ident=device.ident, alerts=device.alerts,
                         fingerbot_strength=device.fingerbot_strength, no_signal_minutes=device.no_signal_minutes,
                         unchanged_minutes=device.unchanged_minutes, amt_view=device.amt_view, open_in=dict(device.open_in),
+                        two_factor=device.two_factor,
                     )  # fmt: skip
                     # The machine it was added for, which its driver checks before anything is sent to it (DeviceSpec.machine). Where
                     # the file has none, the first look takes it.
@@ -6999,8 +7245,8 @@ def create_app(core: Core) -> FastAPI:
                     store.server.update_check = wall.get("update_check", store.server.update_check)
                 if oidc_made is not None:
                     store.oidc = oidc_made
-                for client in clients:
-                    await manager.adopt(client)
+                for client, record in zip(clients, added, strict=True):
+                    await manager.adopt(client, record)
                 await save()
             except OSError as ex:
                 await as_it_was()
@@ -7014,6 +7260,7 @@ def create_app(core: Core) -> FastAPI:
                 for gone in places_before:
                     courier.forget(gone.id)
                     on_way.pop(gone.id, None)
+                    ends_going.pop(gone.id, None)
                     last_told.pop(gone.id, None)
                     not_opening.pop(gone.id, None)
                     failing.discard(gone.id)
@@ -7120,7 +7367,12 @@ def create_app(core: Core) -> FastAPI:
         try:
             version = await core.updater.install(still=still_theirs)
         except asyncio.CancelledError:
-            audit.write("update_failed", ip, error="qKVM was stopped, or its listeners opened again, before it was done")
+            if core.updater.state == "ready":  # (its last step was made all the same: see Updater.install)
+                audit.write("update_installed", ip, version=core.updater.installed, note="qKVM was stopped, or its listeners opened again, meanwhile", **brought())
+            elif core.updater.state == "failed":
+                audit.write("update_failed", ip, error="qKVM was stopped, or its listeners opened again, before it was done")
+            else:  # (its last step had not ended by then: which of the two it is, is not known)
+                audit.write("update_cut_off", ip, note=core.updater.error)
             raise
         except NoLongerAllowed as ex:
             # (As for an action whose right was lost while it was under way: refused, and written down as not done.)
@@ -7369,7 +7621,7 @@ def create_app(core: Core) -> FastAPI:
         if body.private is not None and first is not None and made is None and not body.forget_webhook:
             made = dataclasses.replace(first)
         if made is not None and body.private is not None:
-            made.private = body.private
+            made.private = body.private and made.kind not in destinations.FIXED
         if body.link is not None:
             try:
                 link = alerts.wall_link(body.link) if body.link.strip() else ""
@@ -7379,15 +7631,22 @@ def create_app(core: Core) -> FastAPI:
         places = list(store.destinations)
         gone = first if made is None and body.forget_webhook else None
 
+        typed_now: dict[str, Any] = {
+            "link": link, "enabled": body.enabled, "offline": body.offline, "no_signal": body.no_signal, "problem": body.problem, "recovered": body.recovered,
+        }  # fmt: skip
+        places_now = places
+        if made is not None:
+            places_now = [made, *(places[1:] if first is not None and made.id == first.id else places)]
+        elif gone is not None:
+            places_now = places[1:]
+
         def as_typed() -> None:
-            if made is not None:
-                store.destinations = [made, *(places[1:] if first is not None and made.id == first.id else places)]
-            elif gone is not None:
-                store.destinations = places[1:]
-            settings.link = link
-            settings.enabled = body.enabled
-            settings.offline, settings.no_signal = body.offline, body.no_signal
-            settings.problem, settings.recovered = body.problem, body.recovered
+            store.destinations = places_now
+            for name, value in typed_now.items():
+                setattr(settings, name, value)
+
+        def coming() -> dict[str, Any]:
+            return {"destinations": places_now, "alerts": dataclasses.replace(settings, **typed_now)}
 
         def as_it_was() -> None:
             for name, value in before.items():
@@ -7398,7 +7657,7 @@ def create_app(core: Core) -> FastAPI:
         if not elsewhere:
             as_typed()
         # (An address that was to be forgotten and was not, for one: it would go on being sent to after a restart.)
-        if refused := await saved("The alert settings", as_it_was, as_typed if elsewhere else None):
+        if refused := await saved("The alert settings", as_it_was, coming if elsewhere else None):
             return refused
         if elsewhere and made is not None:
             as_typed()
@@ -7413,6 +7672,7 @@ def create_app(core: Core) -> FastAPI:
         if gone is not None:
             courier.forget(gone.id)
             on_way.pop(gone.id, None)
+            ends_going.pop(gone.id, None)
         audit.write("settings_changed", client_ip(request), alerts=body.enabled)
         return JSONResponse(alerts_view())
 
@@ -7461,6 +7721,7 @@ def create_app(core: Core) -> FastAPI:
             # What it has saved, by whether it has it: never what it is.
             "has_token": bool(opened and opened.get("token")), "signed": bool(opened and opened.get("signing")),
             "last_sent": sent, "last_error": problem, "failing": record.id in failing, "waiting": courier.waiting(record.id),
+            "secret_days": m365.days_left(record.config.get("secret_expires")),  # (until its client secret ends: Microsoft 365)
         }  # fmt: skip
 
     def destinations_view() -> dict[str, Any]:
@@ -7474,6 +7735,9 @@ def create_app(core: Core) -> FastAPI:
         """What a form says a destination is: (what is kept in clear, its secrets, its host, the rest). ValueError. A secret
         left empty is the one `record` has saved, where it is still reached where that was saved for (destinations.check)."""
         said = body.model_dump()
+        if record is not None:
+            said |= {limit: getattr(record, limit) for limit in LIMITS_KEPT if limit not in body.model_fields_set}
+        said["devices"], said["groups"] = limited_to(body, None if record is None else (record.devices, record.groups))
         where = destinations.reached(record.kind, record.config, kept) if record is not None and kept else None
         config, sealed, host = destinations.check(body.kind, said, kept, where)
         if body.kind == "webhook" and body.forget_signing:
@@ -7500,6 +7764,8 @@ def create_app(core: Core) -> FastAPI:
             sealed["signing"] = signing
         record = DestinationRecord(new_destination_id(), body.kind, host=host, config=config, created=time.time(), **rest)
         record.secret = core.vault.encrypt(json.dumps(sealed), sealed_for(record.id))
+        if record.kind == "m365":
+            record.end_said = m365.said_of(None, config["secret_expires"])
         store.destinations.append(record)
         if refused := await saved("The destination", lambda: store.destinations.remove(record)):
             return refused
@@ -7526,22 +7792,30 @@ def create_app(core: Core) -> FastAPI:
         # where it cannot be written; then the new one is in force, and what waits for it goes to neither (started_anew).
         elsewhere = kept is None or destinations.receiver(record.kind, record.config, kept) != destinations.receiver(changed.kind, config, sealed)
 
-        def as_typed() -> None:
-            store.destinations[store.destinations.index(record)] = changed
+        def as_typed(places: list[DestinationRecord]) -> list[DestinationRecord]:
+            """The destinations, with this one as it was typed."""
+            if changed.kind == "m365":
+                # (Another end typed: it begins anew. Other recipients: none of them was mailed of it yet. A copy: a mail on its
+                # way to the ones before is written down with theirs. What the activity log has of it stands.)
+                said = m365.said_of(record.end_said, config["secret_expires"])
+                changed.end_said = {**said, "mailed": None} if elsewhere else said
+            places[places.index(record)] = changed
+            return places
 
         def as_it_was() -> None:
             if changed in store.destinations:
                 store.destinations[store.destinations.index(changed)] = record
 
         if not elsewhere:
-            as_typed()
-        if refused := await saved("The destination", as_it_was, as_typed if elsewhere else None):
+            as_typed(store.destinations)
+        if refused := await saved("The destination", as_it_was, (lambda: {"destinations": as_typed([*store.destinations])}) if elsewhere else None):
             return refused
         if elsewhere:
-            as_typed()
+            as_typed(store.destinations)
             started_anew(record.id)
         if record.enabled and not changed.enabled:
             switched_off[record.id] = courier.handed  # (what waits for it goes no more, even switched on before its next try)
+        courier.forget_tokens(record.id)
         last_told.pop(record.id, None)  # (one that does not open is said again: it was entered again, or it was not)
         not_opening.pop(record.id, None)
         audit.write("destination_changed", client_ip(request), destination=changed.name or destinations.KIND_NAMES[changed.kind], kind=changed.kind, host=host)
@@ -7557,7 +7831,7 @@ def create_app(core: Core) -> FastAPI:
         if refused := await saved("Removing the destination", lambda: store.destinations.insert(place, record)):
             return refused
         courier.forget(record.id)  # (what waited for it goes with it)
-        for kept in (last_told, not_opening, tested_at, quiet_held, quiet_ends, reminded, told_there, sealed_to, backup_going, on_way):
+        for kept in (last_told, not_opening, tested_at, quiet_held, quiet_ends, reminded, told_there, sealed_to, ends_going, backup_going, on_way):
             kept.pop(record.id, None)
         failing.discard(record.id)
         backup_sending.discard(record.id)
@@ -7578,6 +7852,8 @@ def create_app(core: Core) -> FastAPI:
             return fail(429, "rate_limited", f"A test was sent a moment ago. Try again in {math.ceil(wait)} s.", **{"Retry-After": str(math.ceil(wait))})
         tested_at[record.id] = time.monotonic()
         done = await courier.test(record.id, test_alert())
+        if (now_there := destination(record.id)) is None or not now_there.enabled:
+            courier.forget_tokens(record.id)  # (it sends no more mail: what let this one go is not kept)
         if not done.ok:
             return fail(502, "not_delivered", done.said)
         return JSONResponse({"said": done.said, "destination": destination_view(record)})
@@ -7792,8 +8068,8 @@ def create_app(core: Core) -> FastAPI:
         # The read waited its turn, and for the index or the files: whoever asked may have lost the right to it meanwhile.
         if refused := still_allowed(request):
             return refused
-        # (And whether this is all of it: entries that could not be written are counted, and that is said.)
-        return JSONResponse({"entries": found.entries, "more": found.more, "missing": audit.missing})
+        # (And whether this is all of it: entries that could not be written, or are not yet, are counted, and that is said.)
+        return JSONResponse({"entries": found.entries, "more": found.more, "missing": found.missing})
 
     @app.get("/api/v1/audit/export")
     async def audit_export(
@@ -7850,6 +8126,10 @@ def create_app(core: Core) -> FastAPI:
                 return audit_table(page, heading).encode()
             return "".join(json.dumps(entry, ensure_ascii=False) + "\n" for entry in page).encode()
 
+        def unwaited() -> JSONResponse:
+            """Asked for and not waited for: nothing more is made, and nothing was taken away (no entry)."""
+            return fail(400, "disconnected", "The download was not waited for")
+
         def room_for(more: int) -> bool:
             """Whether the disk the file is made on keeps the record's room (activity.Index._room) with `more` bytes in it. (Asks
             the disk: in a thread.)"""
@@ -7860,14 +8140,17 @@ def create_app(core: Core) -> FastAPI:
             return free - more >= 2 * core.audit.max_bytes + 2 * activity.WAL_MOST
 
         handed = False  # (from there on, the file and the place go with the answer: see Handed)
+        leaving = asyncio.create_task(page_gone(request))
         try:
             page, heading = await activity_reads.run(asker, pager.next), True
+            # (Entries the disk refused, and the log cannot say so itself yet: the file does not either. Its name does, wherever
+            # it is taken. A download that is refused until then would keep the log of a wall with a full disk on that disk.)
+            short = "-incomplete" if core.audit.hole_unsaid else ""
             if page is None and format == "csv":
                 spool.write(said([], True))
             while page is not None:
-                if await request.is_disconnected():
-                    # Asked for and not waited for: nothing more is made, and nothing was taken away (no entry).
-                    return fail(400, "disconnected", "The download was not waited for")
+                if leaving.done():
+                    return unwaited()
                 chunk = await asyncio.to_thread(said, page, heading)
                 if spool.tell() + len(chunk) > SPOOL_IN_MEMORY and not await asyncio.to_thread(room_for, len(chunk)):  # (in memory it takes none of the disk)
                     return fail(507, "not_saved", "There is not room enough on the disk to make this download beside what the activity log is to keep: narrow it down, or make room")
@@ -7876,6 +8159,8 @@ def create_app(core: Core) -> FastAPI:
                 if refused := still_allowed(request):  # (as after any read that waited: before each page, and at the end)
                     return refused
                 page = await activity_reads.run(asker, pager.next, patient=True)
+            if leaving.done():
+                return unwaited()
             if refused := still_allowed(request):
                 return refused
             # Written down before it is sent: who took the log away, and which part of it. (What it holds was read before. The
@@ -7897,7 +8182,7 @@ def create_app(core: Core) -> FastAPI:
                         return
                     yield chunk
 
-            name = f"qkvm-activity-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}.{format}"
+            name = f"qkvm-activity-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}{short}.{format}"
             media = "text/csv; charset=utf-8" if format == "csv" else "application/x-ndjson"
             said_how = {"Content-Disposition": f'attachment; filename="{name}"', "Cache-Control": "no-store", "Content-Length": str(size)}
             reply = Handed(body(), done, sent_while=lambda: still_allowed(request) is None, media_type=media, headers=said_how)
@@ -7908,6 +8193,7 @@ def create_app(core: Core) -> FastAPI:
         except activity.NotReadable as ex:
             return fail(503, "activity_unavailable", str(ex))
         finally:
+            leaving.cancel()  # (from here on it is the answer that sees its reader leave: see StreamingResponse)
             if not handed:
                 done()  # (refused, or cut off: what was made of it goes, and so does its place)
             # Let go of in a thread of its own and not waited for: a download cut off is a task being stopped, and the page

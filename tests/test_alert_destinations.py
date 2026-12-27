@@ -5,21 +5,25 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import dataclasses
+import datetime
 import hashlib
 import hmac
 import json
 import logging
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import pytest
 
 from qkvm import alerts, destinations, egress, kvm, screens, server, store, update, vault
-from tests.fake_alerts import DISCORD, HOOKS, NTFY, PAGERDUTY, RESEND, SLACK, TEAMS, TELEGRAM, Answer, FakeService
+from tests.fake_alerts import DISCORD, GOOGLE_CHAT, GOTIFY, HOOKS, MATRIX, NTFY, PAGERDUTY, PUSHOVER, RESEND, SLACK, TEAMS, TELEGRAM, Answer, FakeService
 from tests.fake_kvm import FakeKvm, FakeState
+from tests.fake_m365 import CLIENT, MAILBOX, SECRET, TENANT, FakeM365
 from tests.fake_smtp import Behaviour, FakeSmtp
 from tests.settings_file import settings_text
 from tests.test_screens_on_a_wall import picture
@@ -170,6 +174,23 @@ SAID_BACK: dict[str, tuple[dict[str, Any], list[str], str, Answer]] = {
     "ntfy": (
         dict(kind="ntfy", url=f"https://{NTFY}/alerts", token="tk_NTFYs3cr3tT0KEN"), ["tk_NTFYs3cr3tT0KEN"], NTFY,
         Answer(401, echo=lambda got: json.dumps({"code": 40101, "http": 401, "error": f"unauthorized: {got.headers['Authorization'][:20]}"}).encode()),
+    ),
+    "googlechat": (
+        dict(kind="googlechat", url=f"https://{GOOGLE_CHAT}/v1/spaces/AAQAqkvmSP4CE/messages?key=K3Yqkvm-n0tR34L&token=T0K3Nqkvm_n0tR34L"),
+        ["K3Yqkvm-n0tR34L", "T0K3Nqkvm_n0tR34L", "AAQAqkvmSP4CE"], GOOGLE_CHAT,
+        Answer(403, echo=lambda got: json.dumps({"error": {"code": 403, "message": f"not allowed: {got.path[-24:]} for {got.path[10:22]}", "status": "PERMISSION_DENIED"}}).encode()),
+    ),
+    "matrix": (
+        dict(kind="matrix", url=f"https://{MATRIX}", token="syt_cWt2bQ_n0tR34Lt0k3n_1aB2cD", room="!qkvm:matrix.example.org"), ["syt_cWt2bQ_n0tR34Lt0k3n_1aB2cD"], MATRIX,
+        Answer(401, echo=lambda got: json.dumps({"errcode": "M_UNKNOWN_TOKEN", "error": f"Unrecognised access token {got.headers['Authorization'][7:25]}..."}).encode()),
+    ),
+    "pushover": (
+        dict(kind="pushover", token="aQKVMt3stAPPt0ken00000000000zz", key="uQKVMt3stUSERk3y00000000000zzz"), ["aQKVMt3stAPPt0ken00000000000zz", "uQKVMt3stUSERk3y00000000000zzz"], PUSHOVER,
+        Answer(400, echo=lambda got: json.dumps({"status": 0, "errors": [f"user {json.loads(got.body)['user'][:12]} of {json.loads(got.body)['token'][3:15]} is invalid"]}).encode()),
+    ),
+    "gotify": (
+        dict(kind="gotify", url=f"https://{GOTIFY}", token="gtfya_n0tR34Lt0k3nQKVM"), ["gtfya_n0tR34Lt0k3nQKVM"], GOTIFY,
+        Answer(401, echo=lambda got: json.dumps({"error": "Unauthorized", "errorCode": 401, "errorDescription": f"no application has {got.headers['X-Gotify-Key'][:14]}"}).encode()),
     ),
     "a webhook with a login in its address": (
         dict(kind="webhook", url=HOOK_LOGIN), ["Hook-Pass-W0rd", HOOK_BASIC], HOOKS,
@@ -513,15 +534,67 @@ def test_a_destination_edited_to_send_elsewhere_starts_with_nothing_known(tmp_pa
         fake.stop()
 
 
-@pytest.mark.parametrize("door", ["the destination's own form", "the address of the alerts' form"])
-@pytest.mark.parametrize("disk", ["slow", "slow, then full"])
+@dataclasses.dataclass(frozen=True)
+class Moves:
+    """A kind of destination that is given another receiver: what it is set up with, what is typed then, what tells the old
+    receiver from the new one in what arrives, and where that stands (and the words) in a message to its service."""
+
+    form: dict[str, Any]
+    typed: dict[str, Any]
+    old: str
+    new: str
+    read: Callable[[FakeService], list[tuple[str, str]]]  # (whom each message is for, its words), in turn
+
+
+def as_json(host: str, whom: Callable[[Any, dict[str, Any]], str], *words: str) -> Callable[[FakeService], list[tuple[str, str]]]:
+    def read(services: FakeService) -> list[tuple[str, str]]:
+        said = [(each, json.loads(each.body)) for each in services.at(host)]
+        return [(whom(each, body), " ".join(str(body.get(name, "")) for name in words)) for each, body in said]
+
+    return read
+
+
+def mails(microsoft: FakeService) -> list[tuple[str, str]]:
+    assert isinstance(microsoft, FakeM365)
+    return [(each["message"]["toRecipients"][0]["emailAddress"]["address"], each["message"]["subject"]) for each in list(microsoft.mails)]
+
+
+M365 = {"tenant": TENANT, "client_id": CLIENT, "secret_expires": (datetime.date.today() + datetime.timedelta(days=200)).isoformat(), "sender": MAILBOX}
+ROOMS = (f"https://{HOOKS}/old-room", f"https://{HOOKS}/new-room")
+SPACES = [f"https://{GOOGLE_CHAT}/v1/spaces/{space}/messages?key=K3Yqkvm-no-real-one&token=T0K3Nqkvm_no-real-one" for space in ("OLDqkvm", "NEWqkvm")]
+MOVES = {
+    "webhook": Moves({"url": ROOMS[0]}, {"url": ROOMS[1]}, "/old-room", "/new-room", as_json(HOOKS, lambda each, _: str(each.path), "title")),
+    "googlechat": Moves({"url": SPACES[0]}, {"url": SPACES[1]}, "OLDqkvm", "NEWqkvm", as_json(GOOGLE_CHAT, lambda each, _: str(each.path).split("/")[3], "text")),
+    "matrix": Moves(
+        {"url": f"https://{MATRIX}", "token": "syt_no-real-token", "room": "!old:example.org"}, {"url": f"https://{MATRIX}", "room": "!new:example.org"},
+        "!old:example.org", "!new:example.org", as_json(MATRIX, lambda each, _: unquote(each.path.split("/rooms/")[1].split("/")[0]), "body"),
+    ),
+    "pushover": Moves({"token": "a" * 30, "key": "u" * 30}, {"key": "g" * 30}, "u" * 30, "g" * 30, as_json(PUSHOVER, lambda _, body: str(body["user"]), "title", "message")),
+    "gotify": Moves(
+        {"url": f"https://{GOTIFY}", "token": "AoldQKVMapp"}, {"url": f"https://{GOTIFY}", "token": "AnewQKVMapp"},
+        "AoldQKVMapp", "AnewQKVMapp", as_json(GOTIFY, lambda each, _: str(each.headers["X-Gotify-Key"]), "title", "message"),
+    ),
+    "m365": Moves({**M365, "client_secret": SECRET, "to": ["old@example.com"]}, {**M365, "to": ["new@example.com"]}, "old@example.com", "new@example.com", mails),
+}  # fmt: skip
+OWN_FORM, ALERTS_FORM = "the destination's own form", "the address of the alerts' form"
+
+
+@pytest.mark.parametrize(("kind", "door", "disk"), [
+    *(("webhook", door, disk) for door in (OWN_FORM, ALERTS_FORM) for disk in ("slow", "slow, then full")),
+    *((kind, OWN_FORM, "slow") for kind in MOVES if kind != "webhook"),
+    ("m365", OWN_FORM, "slow, then full"),
+])  # fmt: skip
 def test_a_reminder_due_while_a_new_address_is_saved_does_not_go_there(
-    tmp_path: Path, services: FakeService, monkeypatch: pytest.MonkeyPatch, door: str, disk: str
+    tmp_path: Path, services: FakeService, monkeypatch: pytest.MonkeyPatch, kind: str, door: str, disk: str
 ) -> None:
     # The new address was in force before it was saved, and what the old one was told was forgotten only after: a reminder that
     # fell due while the disk wrote ("Still: ...", of a trouble told to the old one) went to the new one. It is written down
     # first now, and in force once it is. Where it cannot be written, the old one is there as before, with all it knows.
     monkeypatch.setattr(server, "REMINDER_MINUTE", 0.01)  # (a reminder after 30 minutes: 0.3 s here)
+    monkeypatch.setattr(destinations, "SPACING", dict.fromkeys(destinations.SPACING, 0.0))
+    monkeypatch.setattr(destinations, "SUMMARIZED", frozenset())  # (a message for each change, as a webhook gets them: they are counted here)
+    moves = MOVES[kind]
+    service = FakeM365(tmp_path / "microsoft", monkeypatch) if kind == "m365" else services
     fake = FakeKvm().start()
     write = store.Store.write
 
@@ -531,46 +604,184 @@ def test_a_reminder_due_while_a_new_address_is_saved_does_not_go_there(
             raise OSError(28, "No space left on device")
         write(self, data)
 
-    def at(path: str) -> list[str]:
-        return [json.loads(each.body)["title"] for each in services.at(HOOKS) if each.path == path]
-
     dark, still, back = "Build server has no video signal", "Still: Build server has no video signal", "Build server has a picture again"
+
+    def at(whom: str) -> list[str]:
+        arrived = [(there, next((each for each in (still, dark, back) if each in words), words)) for there, words in moves.read(service)]
+        assert {there for there, _ in arrived} <= {moves.old, moves.new}, arrived
+        return [said for there, said in arrived if there == whom]
+
     try:
         with wall(tmp_path) as admin:
             device = add(admin, fake.url, name="Build server")
-            hook = added(admin, kind="webhook", url=f"https://{HOOKS}/old-room", remind=30)["destination"]["id"]
+            place = added(admin, kind=kind, remind=30, **moves.form)["destination"]["id"]
             assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
             assert admin.get(snap(device)).status_code == 200
             wait_until(lambda: admin.core.watcher.state(device) == "online", "it was never seen", 10)  # type: ignore[attr-defined]
             fake.state.signal = False
-            wait_until(lambda: at("/old-room")[:2] == [dark, still], "the old room was never told, and reminded", 20)
+            wait_until(lambda: at(moves.old)[:2] == [dark, still], "the old one was never told, and reminded", 20)
 
-            new = f"https://{HOOKS}/new-room"
             with monkeypatch.context() as slow:
                 slow.setattr(store.Store, "write", slowly)
-                if door == "the destination's own form":
-                    reply = admin.put(f"/api/v1/alerts/destinations/{hook}", json={"kind": "webhook", "url": new, "remind": 30})
+                if door == OWN_FORM:
+                    reply = admin.put(f"/api/v1/alerts/destinations/{place}", json={"kind": kind, "remind": 30, **moves.typed})
                 else:
-                    reply = admin.put("/api/v1/alerts", json={"enabled": True, "webhook": new})
-            told = len(at("/old-room"))
+                    reply = admin.put("/api/v1/alerts", json={"enabled": True, "webhook": moves.typed["url"]})
+            told = len(at(moves.old))
             assert reply.status_code == (200 if disk == "slow" else 507), reply.text
             time.sleep(0.8)  # (dark still: a reminder is due twice by now)
-            assert at("/new-room") == [], f"the new room was reminded of what the old one was told: {at('/new-room')}"
+            assert at(moves.new) == [], f"the new one was reminded of what the old one was told: {at(moves.new)}"
             if disk == "slow":
-                assert len(at("/old-room")) <= told + 1, "the old room is told on, though the new one is in force"  # (one may have been on its way)
+                assert len(at(moves.old)) <= told + 1, "the old one is told on, though the new one is in force"  # (one may have been on its way)
             else:
-                wait_until(lambda: len(at("/old-room")) > told, "the old room is there again, and not reminded any more", 10)
+                wait_until(lambda: len(at(moves.old)) > told, "the old one is there again, and not reminded any more", 10)
             fake.state.signal = True
             wait_until(lambda: admin.core.watcher.state(device) == "online", "it was never seen back", 10)  # type: ignore[attr-defined]
             if disk == "slow":
                 time.sleep(0.5)
-                assert at("/new-room") == [] and back not in at("/old-room"), (at("/new-room"), at("/old-room"))
-                fake.state.signal = False  # (...and the next trouble is the new room's, reminders and all)
-                wait_until(lambda: at("/new-room")[:2] == [dark, still], "the new room was not told of the next trouble", 20)
+                assert at(moves.new) == [] and back not in at(moves.old), (at(moves.new), at(moves.old))
+                fake.state.signal = False  # (...and the next trouble is the new one's, reminders and all)
+                wait_until(lambda: at(moves.new)[:2] == [dark, still], "the new one was not told of the next trouble", 20)
             else:
-                wait_until(lambda: at("/old-room")[-1] == back, "the old room was never told that it was over", 10)
-                assert at("/new-room") == []
+                wait_until(lambda: at(moves.old)[-1] == back, "the old one was never told that it was over", 10)
+                assert at(moves.new) == []
     finally:
+        fake.stop()
+        if service is not services:
+            service.close()
+
+
+@pytest.mark.parametrize("door", [OWN_FORM, ALERTS_FORM])
+def test_a_change_that_is_only_being_written_down_is_seen_by_nobody_who_sends(
+    tmp_path: Path, services: FakeService, monkeypatch: pytest.MonkeyPatch, door: str
+) -> None:
+    # A new address is written down before it is in force. It was put into the settings for the moment they are copied in, and
+    # taken back: a mail about to go, which asks from a thread of its own whether it still may, could see that moment. Where the
+    # same edit switched the destination off, or alerts, its alert was dropped, though the disk then refused the edit.
+    snapshot, write = store.Store.snapshot, store.Store.write
+    with wall(tmp_path) as admin:
+        place = added(admin, kind="webhook", url=ROOMS[0])["destination"]["id"]
+        assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
+        kept = admin.core.store
+        [old] = kept.destinations
+        seen: list[tuple[bool, bool]] = []
+        written: list[tuple[bool, bool, bool]] = []
+        no_room = [True]
+
+        def looked_at(self: store.Store, *said: Any, **more: Any) -> dict[str, Any]:
+            seen.append((kept.destinations == [old], kept.alerts.enabled))
+            return snapshot(self, *said, **more)
+
+        def on_disk(self: store.Store, data: dict[str, Any]) -> None:
+            [one] = data["destinations"]
+            written.append((one["secret"] != old.secret, one["enabled"], data["alerts"]["enabled"]))
+            if no_room[0]:
+                raise OSError(28, "No space left on device")
+            write(self, data)
+
+        def edited() -> int:
+            if door == OWN_FORM:
+                return int(admin.put(f"/api/v1/alerts/destinations/{place}", json={"kind": "webhook", "url": ROOMS[1], "enabled": False}).status_code)
+            return int(admin.put("/api/v1/alerts", json={"enabled": False, "webhook": ROOMS[1]}).status_code)
+
+        off = (True, False, True) if door == OWN_FORM else (True, True, False)
+        with monkeypatch.context() as looking:
+            looking.setattr(store.Store, "snapshot", looked_at)
+            looking.setattr(store.Store, "write", on_disk)
+            assert edited() == 507
+            assert set(seen) == {(True, True)}, "an edit that is not in force was seen"
+            assert written == [off] and kept.destinations == [old] and old.enabled and kept.alerts.enabled
+            seen.clear()
+            written.clear()
+            no_room[0] = False
+            assert edited() == 200
+            assert set(seen) == {(True, True)} and written == [off]
+        [new] = kept.destinations
+        assert (new.secret != old.secret, new.enabled, kept.alerts.enabled) == off
+
+
+def test_a_new_address_that_fails_from_its_first_alert_is_in_the_activity_log_as_the_old_one_was(tmp_path: Path, services: FakeService) -> None:
+    # That the old address was failing stayed with the destination: nothing was written of the new one's failing, the list showed
+    # it as failing before anything was sent there, and its first alert that arrived was one "delivered again".
+    fake = FakeKvm().start()
+    services.answers[HOOKS] = [Answer(404, b"no such room")]
+    try:
+        with wall(tmp_path) as admin:
+            device = add(admin, fake.url, name="Build server")
+            hook = added(admin, kind="webhook", url=ROOMS[0])["destination"]["id"]
+            assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
+            assert admin.get(snap(device)).status_code == 200
+
+            def lines(event: str) -> int:
+                return sum(each["event"] == event for each in admin.get("/api/v1/audit").json()["entries"])
+
+            def changes(signal: bool) -> None:
+                """The machine's picture goes, or comes back, and the wall has tried to tell it."""
+                wait_until(lambda: admin.core.watcher.state(device) == ("no_signal" if signal else "online"), "the wall never saw it", 10)  # type: ignore[attr-defined]
+                tried = len(services.at(HOOKS))
+                fake.state.signal = signal
+                wait_until(lambda: len(services.at(HOOKS)) > tried and listed(admin)[0]["waiting"] == 0, "it was never told", 20)
+                time.sleep(0.3)
+
+            changes(False)
+            assert lines("alert_not_delivered") == 1 and listed(admin)[0]["failing"]
+            assert admin.put(f"/api/v1/alerts/destinations/{hook}", json={"kind": "webhook", "name": "Ops"}).status_code == 200
+            changes(True)
+            assert lines("alert_not_delivered") == 1 and listed(admin)[0]["failing"]  # (the same address: it fails still)
+            assert admin.put(f"/api/v1/alerts/destinations/{hook}", json={"kind": "webhook", "url": ROOMS[1]}).status_code == 200
+            assert not listed(admin)[0]["failing"], "it is shown as failing before anything was sent there"
+            changes(False)
+            assert services.at(HOOKS)[-1].path == "/new-room"
+            assert lines("alert_not_delivered") == 2, "nothing in the activity log says that the new address fails"
+            changes(True)
+            assert admin.put(f"/api/v1/alerts/destinations/{hook}", json={"kind": "webhook", "url": ROOMS[0]}).status_code == 200
+            services.answers[HOOKS] = [Answer(200, b"ok")]
+            changes(False)
+            assert services.at(HOOKS)[-1].path == "/old-room" and listed(admin)[0]["last_sent"] and not listed(admin)[0]["failing"]
+            assert (lines("alert_not_delivered"), lines("alert_delivered_again")) == (2, 0)  # (it never failed since it is this one)
+    finally:
+        fake.stop()
+
+
+def test_an_old_addresss_answer_that_comes_after_the_change_is_no_failure_of_the_new_one(tmp_path: Path, services: FakeService) -> None:
+    # The old address was asked, and said no only once the new one was in force: that was counted as the new one's failure, so
+    # it was shown as failing with an error of the old one's, and its own first failure was not in the activity log.
+    asked, let_go = threading.Event(), threading.Event()
+
+    def refuses(arrived: Any) -> bytes:
+        asked.set()
+        let_go.wait(20)
+        return b"no such room"
+
+    fake = FakeKvm().start()
+    services.answers[HOOKS] = [Answer(404, echo=refuses)]
+    try:
+        with wall(tmp_path) as admin:
+            device = add(admin, fake.url, name="Build server")
+            hook = added(admin, kind="webhook", url=ROOMS[0])["destination"]["id"]
+            path = f"/api/v1/alerts/destinations/{hook}"
+            assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
+            assert admin.get(snap(device)).status_code == 200
+            wait_until(lambda: admin.core.watcher.state(device) == "online", "it was never seen", 10)  # type: ignore[attr-defined]
+            fake.state.signal = False
+            assert asked.wait(20), "the old address was never asked"
+            assert admin.put(path, json={"kind": "webhook", "url": ROOMS[1]}).status_code == 200
+            let_go.set()
+            wait_until(lambda: admin.get(path + "/log").json()["deliveries"], "what became of it was never said", 20)
+            [said] = admin.get(path + "/log").json()["deliveries"]
+            assert dropped_said(said) and "elsewhere" in said["said"], said
+            [one] = listed(admin)
+            assert (one["failing"], one["last_error"]) == (False, None), "the new one is shown with the old one's failure"
+            assert not any(each["event"] == "alert_not_delivered" for each in admin.get("/api/v1/audit").json()["entries"])
+            fake.state.signal = True
+            wait_until(lambda: admin.core.watcher.state(device) == "online", "it was never seen back", 10)  # type: ignore[attr-defined]
+            fake.state.signal = False
+            wait_until(lambda: listed(admin)[0]["failing"], "the new one never failed", 20)
+            assert [each.path for each in services.at(HOOKS)] == ["/old-room", "/new-room"]
+            [line] = [each for each in admin.get("/api/v1/audit").json()["entries"] if each["event"] == "alert_not_delivered"]
+            assert line["said"] == "HTTP 404: no such room"
+    finally:
+        let_go.set()
         fake.stop()
 
 
@@ -878,6 +1089,17 @@ def switched(admin: Any, hook: str, how: str, on: bool) -> None:
     assert reply.status_code == 200, reply.text
 
 
+def handed_on(admin: Any, count: int) -> None:
+    """Waits until so many starts and ends of the watches for no signal were handed on: written in the activity log, and with
+    that given to each destination or held back there. A watch counts as gone off or over (`standing`) before that, and between
+    the two its picture is written to the disk, which takes as long as it takes."""
+
+    def of_the_watches() -> int:
+        return sum(each["event"] == "alert" and each.get("watch") == "no_signal" for each in admin.get("/api/v1/audit").json()["entries"])
+
+    wait_until(lambda: of_the_watches() >= count, "a watch's start or end was never handed on", 20)
+
+
 def titles_told(services: FakeService) -> list[str]:
     return [json.loads(each.body)["title"] for each in services.at(HOOKS)]
 
@@ -913,6 +1135,7 @@ def test_a_screen_watchs_alert_a_switch_dropped_is_followed_there_by_no_reminder
             assert len(services.at(HOOKS)) == 1, f"reminded of a dark screen it never heard of: {titles_told(services)}"
             fake.state.signal = True
             wait_until(lambda: admin.core.screens.standing(office) == [], "the watch was never over", 20)  # type: ignore[attr-defined]
+            handed_on(admin, 2)
             time.sleep(1.0)
             assert len(services.at(HOOKS)) == 1, f"'a picture again' told where its dark screen never arrived: {titles_told(services)}"
             fake.state.signal = False  # (dark again: told, and its end after it)
@@ -978,6 +1201,7 @@ def test_a_screen_watchs_end_within_quiet_hours_is_told_when_they_end_where_its_
             if meanwhile == "back and dark again within them":
                 fake.state.signal = False
                 wait_until(lambda: admin.core.screens.standing(office) == ["no_signal"], "the watch never went off again", 20)  # type: ignore[attr-defined]
+            handed_on(admin, 2 if meanwhile == "back within them" else 3)
             time.sleep(0.6)
             assert len(services.at(HOOKS)) == 1, titles_told(services)  # (nothing within them)
             stop_ended(admin, hook, "its quiet hours")

@@ -20,7 +20,9 @@ from qkvm import alerts, cli, egress, kvm, server, update, vault
 from qkvm.core import Core, DeviceManager
 from qkvm.kvm import Device, DeviceSpec, KvmDevice, KvmError, bounded
 from qkvm.store import DeviceRecord, Store
+from tests import PREPARING
 from tests.fake_kvm import FakeKvm
+from tests.standstills import Standstills
 from tests.test_a_password_a_device_rejects_again_and_again import that_long_has_passed
 from tests.test_alerts import Inbox, baseline
 from tests.test_hardening import LiveWall
@@ -140,11 +142,15 @@ def test_a_kvm_never_heard_from_is_not_waited_for(tmp_path: Path, fake: FakeKvm,
     fake.state.stall = 30
     monkeypatch.setattr(kvm, "FIRST_CONTACT_WAIT", 0.2)
     with wall(tmp_path) as client:  # qKVM starts again, and this time the KVM says nothing
-        for _ in range(3):
-            began = time.monotonic()
-            reply = client.get(snap(device))
-            assert time.monotonic() - began < 1.0  # not the three seconds it takes to give up on it
-            assert (reply.status_code, reply.json()["code"]) == (503, "no_stream")  # the tile shows "connecting"
+        took: list[tuple[float, float]] = []
+        with Standstills() as stood:
+            for _ in range(3):
+                began = time.monotonic()
+                reply = client.get(snap(device))
+                took.append((began, time.monotonic()))
+                assert (reply.status_code, reply.json()["code"]) == (503, "no_stream")  # the tile shows "connecting"
+        waited = [ended - began - stood.between(began, ended) for began, ended in took]
+        assert max(waited) < 1.0, waited  # not the three seconds it takes to give up on it
         fake.state.stall = 0
         wait_until(lambda: client.get(snap(device)).status_code == 200, "no picture once the KVM answered", timeout=10)
 
@@ -174,7 +180,7 @@ def test_a_picture_under_way_survives_its_kvm_being_changed(tmp_path: Path, fake
         viewer = visitor(admin, 50060)
         assert viewer.post("/api/v1/login", json={"password": PASSWORD}).status_code == 200
         assert viewer.get(snap(device)).status_code == 200
-        fake.state.slow_snapshot = 1.0
+        fake.state.slow_snapshot = 4.0  # (still under way when the change comes; nobody waits for it after that)
         with ThreadPoolExecutor(max_workers=1) as pool:
             picture = pool.submit(viewer.get, snap(device))
             wait_until(lambda: len(fake.state.snapshot_queries) == 2, "the picture was never asked for")
@@ -261,11 +267,11 @@ def test_a_request_parked_by_an_account_that_was_then_removed_changes_nothing(
 ) -> None:
     monkeypatch.setattr(server, "BODY_TIMEOUT", 5.0)
     with LiveWall(tmp_path) as live, httpx.Client(base_url=live.url, headers=CSRF, timeout=10) as admin:
-        assert admin.post("/api/v1/setup", json={"password": PASSWORD}).status_code == 200
+        assert admin.post("/api/v1/setup", json={"password": PASSWORD}, timeout=PREPARING).status_code == 200
         created = admin.post("/api/v1/users", json={"name": "anna", "role": "admin", "password": OTHER})
         assert created.status_code == 201
         with httpx.Client(base_url=live.url, headers=CSRF, timeout=10) as anna:
-            assert anna.post("/api/v1/login", json={"name": "anna", "password": OTHER}).status_code == 200
+            assert anna.post("/api/v1/login", json={"name": "anna", "password": OTHER}, timeout=PREPARING).status_code == 200
             cookie = "; ".join(f"{name}={value}" for name, value in anna.cookies.items())
         # Anna starts a request that makes a new admin, and holds the last of it back.
         body = json.dumps({"name": "mallory", "role": "admin", "password": OTHER}).encode()

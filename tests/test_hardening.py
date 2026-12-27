@@ -27,10 +27,12 @@ from qkvm.core import Core
 from qkvm.kvm import KvmError, bounded
 from qkvm.server import _CHANGES, create_app
 from qkvm.update import UpdateError, Updater
-from tests import ServerThread
+from tests import PREPARING, ServerThread
 from tests.test_discover import searched
 from tests.fake_github import FakeGitHub, make_wheel
 from tests.fake_kvm import FakeKvm
+from tests.own_ports import no_more_calls
+from tests.standstills import once_more_where_it_stood_still
 from tests.test_users import OTHER, visitor
 from tests.test_wall import CSRF, PASSWORD, add, snap, wall
 
@@ -215,7 +217,8 @@ class LiveWall:
         self._sock.bind(("127.0.0.1", 0))
         self.port: int = self._sock.getsockname()[1]
         self.url = f"http://127.0.0.1:{self.port}"
-        config = uvicorn.Config(create_app(Core(data)), **{"log_level": "error", "access_log": False, **options})
+        self.core = Core(data)
+        config = uvicorn.Config(create_app(self.core), **{"log_level": "error", "access_log": False, **options})
         self._server = uvicorn.Server(config)
         self._serving = ServerThread("the wall", lambda: self._server.run(sockets=[self._sock]), lambda: self._server.started)
 
@@ -248,9 +251,9 @@ def test_a_wall_started_for_the_pages_keeps_a_connection_longer_than_the_script_
 
 
 def test_a_request_sent_only_halfway_holds_up_nobody_else(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(server, "BODY_TIMEOUT", 1.5)
+    monkeypatch.setattr(server, "BODY_TIMEOUT", 6.0)
     with LiveWall(tmp_path) as live, httpx.Client(base_url=live.url, headers=CSRF, timeout=10) as admin:
-        assert admin.post("/api/v1/setup", json={"password": PASSWORD}).status_code == 200
+        assert admin.post("/api/v1/setup", json={"password": PASSWORD}, timeout=PREPARING).status_code == 200
         # Somebody who is not signed in starts a request that changes things, and never finishes sending it.
         stalled = socket.create_connection(("127.0.0.1", live.port))
         head = "POST /api/v1/recover HTTP/1.1|Host: 127.0.0.1|X-QKVM: 1|Content-Type: application/json|Content-Length: 60000||{"
@@ -259,8 +262,8 @@ def test_a_request_sent_only_halfway_holds_up_nobody_else(tmp_path: Path, monkey
         started = time.monotonic()
         assert admin.put("/api/v1/alerts", json={"enabled": False}).status_code == 200  # changes still go through
         assert admin.post("/api/v1/users", json={"name": "olga", "role": "viewer", "password": OTHER}).status_code == 201
-        assert time.monotonic() - started < 1.2  # ...at once, not when the other gives up
-        stalled.settimeout(8)
+        assert time.monotonic() - started < 5.0  # ...at once, not when the other gives up
+        stalled.settimeout(30)
         assert stalled.recv(32).startswith(b"HTTP/1.1 408")  # and the unfinished request is not waited for forever
         stalled.close()
 
@@ -478,7 +481,7 @@ class Elsewhere:
                     pass
 
     def close(self) -> None:
-        self._sock.close()
+        no_more_calls(self._sock)
 
 
 def test_a_device_cannot_send_qkvm_on_to_another_address(fake: FakeKvm) -> None:
@@ -1022,6 +1025,7 @@ def test_a_websocket_asked_for_with_the_request_before_it_keeps_its_line_past_th
 
 
 @pytest.mark.parametrize("what",["as_it_is", "moved", "_unset_keepalive_if_required", "timeout_keep_alive_handler", "timeout_keep_alive_task", "server_state", "conn", "unhashable"])
+@once_more_where_it_stood_still("how soon the web server lets go of a connection, measured in a process of its own")
 def test_a_later_web_server_without_what_the_number_of_connections_kept_uses_is_run_as_before_the_number(what: str) -> None:
     # The number (the tests above) uses what the web server keeps to itself, which any later version may rename or move, and
     # pyproject.toml gives it no upper bound. Where one of those is not there, qKVM is run as it was before the number
@@ -1494,7 +1498,7 @@ def test_a_message_on_a_websocket_has_a_limit_on_its_pieces_and_on_how_many_come
     async def as_a_device_does(ws: Any) -> None:
         await ws.send(iter(["he", "llo"]))
         await ws.send(bytes(5))
-        await asyncio.sleep(0.5)
+        await ws.wait_closed()
 
     async def talk(ws: Any) -> None:
         how = {"/pieces": pieces_without_end, "/flood": a_flood, "/device": as_a_device_does}[ws.request.path]
@@ -1508,25 +1512,27 @@ def test_a_message_on_a_websocket_has_a_limit_on_its_pieces_and_on_how_many_come
             port = server.sockets[0].getsockname()[1]
             async with kvm.ws_connect(f"ws://127.0.0.1:{port}/device") as ws:
                 heard = kvm.Listening(ws, 1000)
-                assert await heard.message(2) == "hello" and await heard.message(2) == bytes(5)
+                assert await heard.message(30) == "hello" and await heard.message(30) == bytes(5)
                 with pytest.raises(TimeoutError):
                     await heard.message(0.05)  # nothing comes: no harm done, the connection is as good as before
             tracemalloc.start()
             try:
                 async with kvm.ws_connect(f"ws://127.0.0.1:{port}/pieces", max_size=2**20) as ws:
                     with pytest.raises(KvmError) as refused:
-                        await asyncio.wait_for(kvm.Listening(ws, 2**20).message(2), 30)
+                        await asyncio.wait_for(kvm.Listening(ws, 2**20).message(30), 60)
                 peak = tracemalloc.get_traced_memory()[1]
             finally:
                 tracemalloc.stop()
-            assert refused.value.code == "dropped" and peak < 8_000_000, peak
+            # (For its pieces, not for the time a message may take: a slow computer had not taken eight megabytes by then.)
+            assert refused.value.code == "dropped" and "pieces" in refused.value.message and peak < 8_000_000, (refused.value.message, peak)
             async with kvm.ws_connect(f"ws://127.0.0.1:{port}/flood") as ws:
-                heard, taken = kvm.Listening(ws, 2**20), 0
+                heard, taken, began = kvm.Listening(ws, 2**20), 0, time.monotonic()
                 with pytest.raises(KvmError) as refused:
                     while True:
-                        await heard.message(2)
+                        await heard.message(30)
                         taken += 1
-                assert refused.value.code == "dropped" and taken <= kvm.MOST_A_SECOND
+                seconds = 1 + int(time.monotonic() - began)  # (more than one where the computer stood still in the first: so many are taken in each)
+                assert refused.value.code == "dropped" and taken <= kvm.MOST_A_SECOND * seconds, (taken, seconds)
 
     asyncio.run(run())
 

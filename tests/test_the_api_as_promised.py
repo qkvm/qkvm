@@ -29,7 +29,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from qkvm import alerts, jetkvm, kvm, promise, screens, server, update, vault
+from qkvm import alerts, devicecode, jetkvm, kvm, promise, screens, server, totp, update, vault
 from qkvm.core import Core
 from tests.fake_amt import AmtState, FakeAmt
 from tests.fake_jetkvm import FakeJetKvm, JetState
@@ -126,10 +126,12 @@ GENERIC = {"unauthorized", "not_allowed", "forbidden", "totp_required", "rate_li
 Where = tuple[str, str] | str  # a row of the table, as (method, path); or a record described under a "### " heading of the chapter
 # Rows asked by a test of their own, below, and not by the long one: a machine's activity and the picture of its screen
 # alert (promised in 0.3.2, as the Desktop App reads them), which take a screen watch that goes off; and the alerts' settings
-# (promised in 0.4.0, as they were in 0.3.2), which take an address to send to.
+# (promised in 0.4.0, as they were in 0.3.2), which take an address to send to; and the code a KVM asks for (0.6.0), which takes
+# a KVM set to ask for one.
 ALERTS_ROWS: set[Where] = {("GET", "/api/v1/alerts"), ("PUT", "/api/v1/alerts"), ("POST", "/api/v1/alerts/pause"), ("POST", "/api/v1/alerts/test")}
 ACTIVITY_ROWS: set[Where] = {("GET", "/api/v1/audit"), ("GET", "/api/v1/devices/{}/alert-picture/{}")}
-ASKED_BY_THEIR_OWN: set[Where] = ACTIVITY_ROWS | ALERTS_ROWS
+CODE_ROW: tuple[str, str] = ("POST", "/api/v1/devices/{}/code")
+ASKED_BY_THEIR_OWN: set[Where] = ACTIVITY_ROWS | ALERTS_ROWS | {CODE_ROW}
 # What a value of each of these types may be listed as, in qkvm/api_v1.json (a boolean is no number there, as in JSON).
 LISTED_AS = {str: {"str"}, int: {"int", "num"}, float: {"num"}, bool: {"bool"}, list: {"list"}, dict: {"dict"}, type(None): {"null"}}
 
@@ -210,7 +212,7 @@ MEDIA_OFFERS = {"drives": LIST, "boot": LIST, "restart": BOOL, "upload": BOOL, "
 MEDIA_NOW = {"drive": STR, "image": STR, "name": STR, "where": STR, "read_only": BOOL, "first": BOOL, "by": STR, "at": NUM, "sha256": NULL}
 ACCOUNT = {"id": STR, "name": STR, "role": STR, "totp": BOOL, "must_enroll": BOOL, "sso": BOOL, "recovery_codes": INT, "token": BOOL}
 TILE = {"id": STR, "name": STR, "host": STR, "open_url": STR, "kind": STR, "picture": BOOL, "group": STR, "same_as": LIST, "can": LIST, "target": STR}
-ADMINS_TILE = {**TILE, "url": STR, "custom_open_url": STR, "username": STR, "tls": STR, "fingerprint": STR + NULL, "has_password": BOOL, "alerts": BOOL, "fingerbot_strength": STR, "no_signal_minutes": INT, "unchanged_minutes": INT}
+ADMINS_TILE = {**TILE, "url": STR, "custom_open_url": STR, "username": STR, "tls": STR, "fingerprint": STR + NULL, "has_password": BOOL, "alerts": BOOL, "fingerbot_strength": STR, "no_signal_minutes": INT, "unchanged_minutes": INT, "two_factor": BOOL}
 STATUS = {
     "can": LIST, "target": STR, "state": STR, "error": DICT + NULL, "last_seen_ago": INT + NULL, "video": DICT, "usb": DICT, "atx": DICT, "health": DICT,
     "about": DICT, "ports": DICT + NULL,
@@ -433,6 +435,13 @@ def test_every_promised_request_answers_as_the_table_says(tmp_path: Path, monkey
             {"power": INT + NULL, "control": STR + NULL, "kvm": STR + NULL, "consent": BOOL + NULL, "listener": BOOL + NULL, "session_timeout": INT + NULL, "make": STR + NULL, "model": STR + NULL, "serial": STR + NULL, "bios": STR + NULL, "plain": BOOL, "view": STR, "shutdown": STR + NULL},
         )  # fmt: skip
         assert status[amt_id]["screen"] is False and status[amt_id]["console"] is False and status[amt_id]["server"]["power"] == "On"
+        # Firmware with publicly known holes: told to an admin alone (above, a viewer's rows have no such field). The Comet's is an old one.
+        told = admin.get("/api/v1/status").json()
+        seen.shaped("How a machine is", told[kvm_id], {**STATUS, "fingerbot": DICT + NULL, "media": NULL, "several_inputs": BOOL, "firmware": DICT})
+        seen.shaped("How a machine is", told[kvm_id]["firmware"], {"update_to": STR + NULL, "how": STR, "holes": LIST})
+        for hole in told[kvm_id]["firmware"]["holes"]:
+            seen.shaped("How a machine is", hole, {"id": STR, "says": STR, "first": STR + NULL, "known_as": LIST, "source": STR})
+        assert "firmware" in told[amt_id] and told[amt_id]["firmware"] is None
         assert by_id[amt_id]["amt_view"] == status[amt_id]["server"]["amt"]["view"] == "stills"
 
         # --- what the wall saw of a machine: its history, kept beside the settings
@@ -825,6 +834,56 @@ def test_the_alerts_settings_answer_as_the_table_says(tmp_path: Path) -> None:
     finally:
         inbox.close()
     seen.all_where_the_readme_describes_them(ALERTS_ROWS)
+
+
+def test_the_code_a_kvm_asks_for_answers_as_the_table_says(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Promised in 0.6.0: a KVM with two-factor login on, which a person signs the wall in to; and how such a KVM is said.
+    monkeypatch.setattr(kvm, "STILL_THERE_EVERY", 0)
+    seen, secret = Seen(), totp.new_secret()
+    asks, plain = FakeKvm(FakeState(stock=True, totp_secret=secret)).start(), FakeKvm(FakeState()).start()
+    try:
+        with wall(tmp_path) as admin:
+            device = add(admin, asks.url, two_factor=True, force=True)
+            other = add(admin, plain.url)
+            account(admin, "olga", "operator")
+            account(admin, "victor", "viewer")
+            olga, victor = browser(admin, "olga"), browser(admin, "victor", port=50002)
+            [tile, _] = admin.get("/api/v1/wall").json()["devices"]
+            seen.shaped("A machine, as the wall lists it", tile, ADMINS_TILE)
+            assert tile["two_factor"] is True and "two_factor" not in olga.get("/api/v1/wall").json()["devices"][0]
+            status = olga.get("/api/v1/status").json()[device]
+            assert (status["state"], status["error"]["code"]) == ("auth", "code_needed")
+            picture = olga.get(snap(device))  # (one of the device's own, which the chapter names once for every request that asks one)
+            assert (picture.status_code, picture.json()["code"]) == (502, "code_needed")
+            assert 502 in promise.may_refuse(promise.requests()[("GET", "/api/v1/devices/{}/snapshot")], "code_needed")
+            at, now = f"/api/v1/devices/{device}/code", totp.code_at(secret, int(time.time() // totp.STEP))
+            near = {totp.code_at(secret, int(time.time() // totp.STEP) + ahead) for ahead in range(-3, 12)}
+            wrong = next(digits for digits in (f"{number:06}" for number in range(100)) if digits not in near)
+            seen.refused("POST", at, victor.post(at, json={"code": now}), 403, "not_allowed")
+            seen.refused("POST", at, olga.post(at, json={"code": "12345"}), 422, "invalid")
+            seen.refused("POST", at, olga.post(at, json={"code": now, "target": "0" * 32}), 409, "machine_changed")
+            seen.refused("POST", f"/api/v1/devices/{other}/code", olga.post(f"/api/v1/devices/{other}/code", json={"code": now}), 409, "not_offered")
+            seen.refused("POST", "/api/v1/devices/nosuch01/code", olga.post("/api/v1/devices/nosuch01/code", json={"code": now}), 404, "not_found")
+            assert asks.state.offered == []
+            seen.refused("POST", at, olga.post(at, json={"code": wrong}), 422, "code_refused")
+            # Taken: as typed off the app's screen, with the blank it shows between the two threes.
+            now = totp.code_at(secret, int(time.time() // totp.STEP))
+            done = olga.post(at, json={"code": f"{now[:3]} {now[3:]}", "target": tile["target"]})
+            assert done.status_code == 200, done.text
+            seen.shaped(CODE_ROW, done.json(), {"ok": BOOL})
+            wait_until(lambda: olga.get("/api/v1/status").json()[device]["state"] == "online", "the wall was never signed in")
+            assert olga.get(snap(device)).status_code == 200
+            # And held back, once five were not taken (the one above, and four more: one that is taken clears nothing): until when is said.
+            asks.state.tokens.clear()  # (the KVM was restarted)
+            for _ in range(devicecode.TRIES - 1):
+                seen.refused("POST", at, olga.post(at, json={"code": wrong}), 422, "code_refused")
+            held = olga.post(at, json={"code": wrong})
+            seen.refused("POST", at, held, 429, "rate_limited")
+            assert int(held.headers["Retry-After"]) > 0
+    finally:
+        asks.stop()
+        plain.stop()
+    seen.all_where_the_readme_describes_them({CODE_ROW})
 
 
 def test_what_nothing_is_served_at_is_refused_as_every_refusal_is(tmp_path: Path) -> None:

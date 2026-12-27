@@ -94,6 +94,8 @@ STILL_THERE_IN_A_WAIT = 120.0
 ACT_WAIT = 10.0  # seconds an action waits for its connection, where none is open (a wait between ends, say)
 LIVE_WAIT = 10.0  # seconds a live line's picture, keys and pointer wait for the connection to be open
 KEYS_AT_ONCE = 32  # key events written in one piece, each piece waited for (the server takes them at its pace)
+LAST_WORDS_WITHIN = 1.0  # seconds a server is given to have read the letting go, before qKVM ends a connection itself (see `_last_words`)
+MOST_HANG_UPS = 3  # connections in a row that a server ended as it was told to let go of the same, before it is told no more (see `_note_left_down`)
 
 # The modifier keys as browsers spell them -> HID usages (the JetKVM's table has their report bits, not these).
 MODIFIER_USAGES = {"ControlLeft": 0xE0, "ShiftLeft": 0xE1, "AltLeft": 0xE2, "MetaLeft": 0xE3, "ControlRight": 0xE4, "ShiftRight": 0xE5, "AltRight": 0xE6, "MetaRight": 0xE7}
@@ -169,6 +171,9 @@ class _Session:
         self.one_time: str | None = None
         self.since = time.monotonic()
         self.let_in_at: float | None = None  # when the handshake was over
+        # The server takes keys and the pointer on it, and what a connection before it left down has been let go of
+        # (`_take_over`): nothing else goes to the server before this. Set too once the connection is over.
+        self.input_begun = asyncio.Event()
         self.encoded: dict[str, tuple[int, Snapshot]] = {}  # the JPEG last made of each size, and of which frame
 
 
@@ -228,6 +233,15 @@ def _pieces(events: list[tuple[int, bool]], most: int) -> list[list[tuple[int, b
     return [piece for piece in pieces if piece]
 
 
+# What may still be down on a machine whose connection ended, by kind and address. A key or a button let go of between two
+# connections was told to nobody, one let go of as the connection died may never have arrived, and servers differ in what
+# they let go of by themselves as a viewer leaves (x11vnc of nothing, TigerVNC and QEMU of the keys alone): it stayed down
+# until somebody pressed it again. The next connection, whatever it is opened for, takes it over as its own, and lets go
+# first of what nobody holds any more (`VncDevice._take_over`). Kept here and not in the device, which is made anew whenever
+# its tile is edited; in memory only.
+_LEFT_DOWN: dict[str, rfb.LeftDown] = {}
+
+
 class VncDevice(Device):
     """A VNC server on the wall."""
 
@@ -276,6 +290,9 @@ class VncDevice(Device):
         self._refusal_until = 0.0
         self._bad = 0  # such connections in a row
         self._inputs = 0  # keys or the pointer on their way to the server now (see `inputting`)
+        # Whoever has this machine's keyboard and mouse through a live line (live.RfbHid.held): the keys each of them holds down
+        # on it now, by HID usage, and whether a button of the mouse. A connection opened anew leaves those alone.
+        self.hands: list[Callable[[], tuple[set[int], bool]]] = []
         self._making = 0  # pictures being made of the screen now, for whoever asked (see `snapshot`)
         self._made_at = float("-inf")  # ...and when the last of them was handed over (or came to nothing)
         self._held_off = 0  # while above 0, no session is opened (see `no_session`)
@@ -290,6 +307,7 @@ class VncDevice(Device):
     async def close(self) -> None:
         self._closed = True
         await super().close()  # (the status refresh first: one under way must not start a connection nobody would stop)
+        await self._last_words()
         await stopped([self._task])
 
     def takes_over(self, retired: Device) -> None:
@@ -358,6 +376,7 @@ class VncDevice(Device):
         try:
             task = self._task
             had = task is not None and not task.done()
+            await self._last_words()
             await stopped([task])
             yield had
         finally:
@@ -414,39 +433,115 @@ class VncDevice(Device):
         return (client.width, client.height) if client is not None and client.width else None
 
     async def let_go_key(self, usage: int) -> None:
-        """A key let go of, on the session that is open; with none open, nothing (and none is opened for it): a session that
-        ended let go of what it held with it, at the server."""
-        client, keysym = self._connected_or_none(), rfb.keysym_for(usage)
-        if client is not None and keysym is not None:
-            try:
-                await client.key(keysym, False)
-            except rfb.RfbError:
-                pass  # (the session is ending, and the server lets go of what it held with it)
+        """A key let go of, on the session that is open; with none open, nothing (and none is opened for it): what was down as
+        a session ended is let go of on the next one, first of all (`_take_over`). Never held back by what the tile has
+        found out since: what went down on the machine comes up again."""
+        keysym = rfb.keysym_for(usage)
+        if keysym is not None:
+            await self._let_go_of(lambda client: client.key(keysym, False))
 
     async def let_go_pointer(self, x: int, y: int, buttons: int) -> None:
         """Buttons let go of, on the session that is open; as `let_go_key`."""
-        client = self._connected_or_none()
-        if client is not None:
+        await self._let_go_of(lambda client: client.pointer(x, y, buttons))
+
+    async def _let_go_of(self, what: Callable[[rfb.Client], Awaitable[None]]) -> None:
+        session, client = self._session, self._connected_or_none()
+        if session is None or client is None:
+            return
+        await session.input_begun.wait()  # (sent sooner, a server that takes no input yet drops it)
+        if client is self._connected_or_none():
             try:
-                await client.pointer(x, y, buttons)
+                await what(client)
             except rfb.RfbError:
-                pass
+                pass  # (the session is ending: the next one says it, as what was still down)
 
     async def taking_input(self, within: float) -> rfb.Client:
         """The session's client, connecting where there is none, once the server takes keys on it (INPUT_AFTER from its
-        handshake); KvmError where none came within `within` seconds. A session that ended meanwhile: the next one."""
+        handshake) and what a session before left down was let go of (`_take_over`); KvmError where none came within
+        `within` seconds. A session that ended meanwhile: the next one."""
         deadline = time.monotonic() + within
         while True:
             client = await self.ready(max(0.1, deadline - time.monotonic()))
             session = self._session
-            if self.INPUT_AFTER and session is not None and session.client is client and session.let_in_at is not None:
-                wait = session.let_in_at + self.INPUT_AFTER - time.monotonic()
-                if wait > 0:
-                    await asyncio.sleep(wait)
-            if client is self._connected_or_none():
-                return client
+            if session is not None and session.client is client and not session.input_begun.is_set():
+                try:
+                    async with asyncio.timeout(max(0.1, deadline - time.monotonic())):
+                        await session.input_begun.wait()
+                except TimeoutError:
+                    pass
+            if session is not None and session.input_begun.is_set() and client is self._connected_or_none():
+                try:
+                    await self._take_over(client)  # (noted since, by the connection of this tile as it was before an edit: not left to the pacer, whose next turn may be a minute away)
+                    return client
+                except rfb.RfbError:
+                    await client.stream.close()  # (over, like any other: the next one, once this one has ended)
+                try:
+                    async with asyncio.timeout(max(0.1, deadline - time.monotonic())):
+                        await session.done.wait()
+                except TimeoutError:
+                    pass
             if time.monotonic() >= deadline:
                 raise KvmError("no_stream", f"Waiting for {self.THING}", 503)
+
+    def _known_as(self) -> str:
+        return f"{self.kind}\0{self.spec.base_url}"
+
+    async def _begin_input(self, session: _Session, client: rfb.Client) -> None:
+        """The session's first words, once its server takes any (INPUT_AFTER): see `_take_over`. Then everything else may go."""
+        assert session.let_in_at is not None
+        await asyncio.sleep(max(0.0, session.let_in_at + self.INPUT_AFTER - time.monotonic()))
+        try:
+            await self._take_over(client)
+        except rfb.RfbError:
+            await client.stream.close()  # (it takes nothing any more: over, for whoever waits on it, and the next one begins with this)
+            return
+        session.input_begun.set()
+
+    async def _take_over(self, client: rfb.Client) -> None:
+        """What a connection before this one left down on the machine (_LEFT_DOWN) is this one's own from now on: what nobody
+        holds any more is let go of, and what somebody holds still is left alone. Nothing is pressed anew: whether a key is
+        held is known only as far as the line has been read, and one let go of since, unread, would be typed twice."""
+        left = _LEFT_DOWN.pop(self._known_as(), None)
+        if left is None:
+            return
+        try:
+            held = [holds() for holds in list(self.hands)]
+            keysyms = {keysym for usages, _ in held for usage in usages if (keysym := rfb.keysym_for(usage)) is not None}
+            await client.take_over(left, keysyms, any(button for _, button in held))
+        except rfb.RfbError:
+            raise
+        except Exception as ex:  # (said, and no reason to keep back every key of this session, or to end it)
+            self._unexpected("letting go of what a connection before left down failed", ex)
+
+    async def _last_words(self, everything: bool = True) -> None:
+        """Before qKVM itself ends the session that is open: what is down on the machine is let go of on it (`everything`: also
+        what somebody holds still, as no next one may come), and its server is given LAST_WORDS_WITHIN to have read that.
+        Nothing is waited for where nothing was down."""
+        session, client = self._session, self._connected_or_none()
+        if session is None or client is None or (client.left_down() is None and self._known_as() not in _LEFT_DOWN):
+            return
+        try:
+            async with asyncio.timeout(self.INPUT_AFTER + LAST_WORDS_WITHIN):
+                await session.input_begun.wait()
+                if everything:
+                    await client.let_go_of_everything()
+                await client.read_by_now(LAST_WORDS_WITHIN)
+        except (rfb.RfbError, TimeoutError):
+            pass  # (what it is not known to have read is the next one's: `_note_left_down`)
+
+    def _note_left_down(self, left: rfb.LeftDown | None) -> None:
+        """The session is over: what may still be down of what went through it is kept for the next one (see _LEFT_DOWN)."""
+        if left is None:
+            return
+        if left.hang_ups >= MOST_HANG_UPS:
+            # (Told so at the start of every connection, a server that hangs up at it was never shown again.)
+            log.warning("%s: %s ended %d connections in a row as it was told to let go of a key or a button: it is not told again", self.label, self.THING, left.hang_ups)
+            return
+        if before := _LEFT_DOWN.pop(self._known_as(), None):  # (noted while this one was open: the one of its tile as it was before an edit)
+            left = rfb.LeftDown(tuple(dict.fromkeys((*before.keys, *left.keys))), left.place or before.place)
+        _LEFT_DOWN[self._known_as()] = left
+        while len(_LEFT_DOWN) > MOST_PACED:
+            del _LEFT_DOWN[next(iter(_LEFT_DOWN))]
 
     # --- the live line (live.py), where this server is the tile: its screen at a viewer's pace, keys and the pointer ---
 
@@ -557,7 +652,7 @@ class VncDevice(Device):
             raise KvmError("stopped", "It was not done: whoever asked for it may no longer do that", 403)
         # Its connection waited for where none is open (it answered "Connecting" at once, and the first click typed
         # nothing), and whoever asked asked again after that wait.
-        client = await self.ready(ACT_WAIT)
+        client = await self.taking_input(ACT_WAIT)
         if still is not None and not still():
             raise KvmError("stopped", "It was not done: whoever asked for it may no longer do that", 403)
         try:
@@ -574,7 +669,11 @@ class VncDevice(Device):
             raise self._not_taken(ex) from None
 
     async def _to_server(self, what: Callable[[rfb.Client], Any]) -> None:
-        client = self._connected(urgent=True)
+        """A key or the pointer, at once, on the connection that takes input now; KvmError where there is none. Nothing is
+        waited for here: whoever waits for a connection (`taking_input`) asks after that wait whether the word may still go."""
+        client, session = self._connected(urgent=True), self._session
+        if session is None or not session.input_begun.is_set():
+            raise KvmError("no_stream", f"Waiting for {self.THING}", 503)
         try:
             await what(client)
         except rfb.RfbError as ex:
@@ -767,6 +866,7 @@ class VncDevice(Device):
         offered = REJECTED.what("login", self.spec)
         client: rfb.Client | None = None
         error: KvmError | None = None
+        hung_up = False  # the server ended it, and not this program
         try:
             if not urgent:
                 self._check_backoff()
@@ -805,22 +905,29 @@ class VncDevice(Device):
             session.let_in_at = time.monotonic()
             self._let_in()
             session.client = client
+            if self.INPUT_AFTER <= 0 and self._known_as() not in _LEFT_DOWN:
+                session.input_begun.set()
             session.ready.set()
             if not self._failures and self.LOG_CONNECT:
                 log.info("%s: connected to %s %r (RFB %d.%d, %d by %d)", self.label, self.THING, plain(client.name, 60), *(client.version or (0, 0)), client.width, client.height)
             # The reading and the asking end together: a pacer that cannot ask any more, or that a silent server
             # never answers, ends the connection, where the reading alone would sit in a dead one for good.
             serving, pacing = asyncio.create_task(client.serve()), asyncio.create_task(self._pace(client))
+            beginning = None if session.input_begun.is_set() else asyncio.create_task(self._begin_input(session, client))
             try:
                 done, _ = await asyncio.wait({serving, pacing}, return_when=asyncio.FIRST_COMPLETED)
                 first = serving if serving in done else pacing
+                if first is pacing and isinstance(pacing.exception(), LetGo):
+                    await self._last_words()
                 first.result()  # raises what ended it
                 raise rfb.RfbError(rfb.CLOSED, "the connection ended")  # (neither returns without an error)
             finally:
-                for task in (serving, pacing):
+                ending = [task for task in (serving, pacing, beginning) if task is not None]
+                for task in ending:
                     task.cancel()
-                await asyncio.gather(serving, pacing, return_exceptions=True)
+                await asyncio.gather(*ending, return_exceptions=True)
         except rfb.RfbError as ex:
+            hung_up = ex.code == rfb.CLOSED
             error = self._ended(session, offered, ex)
         except LetGo:
             # Nobody looked for a while, and this family is not held for nobody (LET_GO_AFTER): no failure, nothing
@@ -847,8 +954,10 @@ class VncDevice(Device):
             session.error = error
             session.one_time = None
             session.encoded.clear()
+            self._note_left_down(session.client.left_down(hung_up) if session.client is not None else None)
             session.done.set()
             session.ready.set()
+            session.input_begun.set()
             try:
                 if client is not None:
                     await client.close()
@@ -953,6 +1062,8 @@ class VncDevice(Device):
             looking = self._watched()
             live = self._is_live()
             self._let_go_if_unwanted()
+            if self._session is not None and self._session.input_begun.is_set():
+                await self._take_over(client)  # (what the connection of this tile as it was before an edit left, where it ended only now)
             client.drawing = looking or live
             if client.stale and client.drawing:
                 full, client.stale = True, False
@@ -1264,13 +1375,15 @@ class ScreenInput:
     A key or a button pressed, or the pointer put somewhere, waits for the connection (LIVE_WAIT at the most, opening one
     where none is up; the screen is held all that while, as for any input), and for the server to take input on it
     (INPUT_AFTER); then `still` is asked, right before it goes, and where that says no it goes nowhere. A key or a button
-    let go of goes to the connection that is up, whatever was found since, and opens none: a connection that ended let
-    go of what it held with it, at the server. RFB has events for keys by keysym and for the pointer at a place, in the
-    screen's pixels, with the buttons held; it has no back and forward buttons (live.RfbHid sends none)."""
+    let go of goes to the connection that is up, whatever was found since, and opens none: what was down as a connection
+    ended is let go of first on the next one (VncDevice._take_over). RFB has events for keys by keysym and for the
+    pointer at a place, in the screen's pixels, with the buttons held; it has no back and forward buttons (live.RfbHid
+    sends none)."""
 
     def __init__(self, screen: VncDevice, allowed: Callable[[], Awaitable[None]] | None = None) -> None:
         self._screen = screen
         self._allowed = allowed
+        self.hands = screen.hands
 
     async def input_ready(self) -> None:
         """The connection keys and the pointer go through, open and taking them: KvmError where there is none to be had."""

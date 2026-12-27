@@ -1,0 +1,236 @@
+{
+  "format": 1,
+  "read": "2026-12-22",
+  "families": {
+    "glinet": {
+      "name": "GL.iNet Comet", "kind": "kvmd",
+      "version": {"start": "V", "numbers": 3, "builds": [" release"], "early": [" beta"]},
+      "update": "Install the newest stable firmware for this exact model, on the KVM's own page."
+    },
+    "pikvm": {
+      "name": "PiKVM", "kind": "kvmd", "own_models": ["v0", "v1", "v2", "v3", "v4mini", "v4plus"],
+      "version": {"start": "kvmd ", "numbers": 2},
+      "update": "This is about PiKVM's own system: update it with pikvm-update, as the PiKVM handbook says."
+    },
+    "jetkvm": {
+      "name": "JetKVM", "kind": "jetkvm",
+      "version": {"start": "", "numbers": 3, "early": ["-dev"]},
+      "update": "Update it on its own page, in its settings."
+    },
+    "ilo4": {
+      "name": "HPE iLO 4", "kind": "redfish",
+      "version": {"start": "iLO 4 v", "numbers": 2},
+      "update": "Get the iLO firmware for this server from HPE's support site."
+    },
+    "ilo5": {
+      "name": "HPE iLO 5", "kind": "redfish",
+      "version": {"start": "iLO 5 v", "numbers": 2},
+      "update": "Get the iLO firmware for this server from HPE's support site."
+    },
+    "ilo6": {
+      "name": "HPE iLO 6", "kind": "redfish",
+      "version": {"start": "iLO 6 v", "numbers": 2},
+      "update": "Get the iLO firmware for this server from HPE's support site."
+    },
+    "ilo7": {
+      "name": "HPE iLO 7", "kind": "redfish", "model_starts": ["HPE ProLiant ", "ProLiant "],
+      "version": {"start": "", "numbers": 3, "dated": true},
+      "update": "Get the iLO firmware for this server from HPE's support site; once on 1.27.00 it does not go back to an earlier version, HPE says."
+    },
+    "idrac": {
+      "name": "Dell iDRAC", "kind": "redfish", "model_starts": ["PowerEdge "],
+      "version": {"start": "", "numbers": 4},
+      "update": "Get the iDRAC firmware for this server from Dell's support site."
+    },
+    "amt": {
+      "name": "Intel AMT", "kind": "amt",
+      "version": {"start": "", "numbers": 3},
+      "update": "The update comes from the maker of the PC, with its firmware for the Intel Management Engine."
+    }
+  },
+  "holes": [
+    {
+      "id": "glinet-2026-11",
+      "says": "Whoever could change how its remote terminal is started could have it connect to a server of their own, which then controls the KVM completely.",
+      "first": "If it was ever connected to GL.iNet's GoodCloud, through which strangers got into some KVMs in November 2026, do any check for signs of misuse before you restart, reset or update it, as those can remove them.",
+      "known_as": ["vdb-submit-1112986"],
+      "sources": [
+        "https://www.gl-inet.com/en-us/blogs/blog/glinet-security-notice-2026-11-20",
+        "https://www.gl-inet.com/blogs/security-updates/security-advisories-vulnerabilities-and-cves-nov-24-2026",
+        "https://github.com/gl-inet/CVE-issues/blob/main/common/Root%20Access%20via%20Rtty%20Configuration%20Modification%20and%20TLS%20Certificate%20Verification%20Bypass.md"
+      ],
+      "affected": [
+        {"family": "glinet", "models": ["RM1", "RM1V2", "RM10", "RM10RC", "RM1PE", "RM4PE"], "before": "1.10.3", "fixed": "1.10.3"},
+        {"family": "glinet", "models": ["RMQ1"], "before": "1.8.7", "fixed": "1.8.7"}
+      ]
+    },
+    {
+      "id": "glinet-2026-04",
+      "says": "A changed firmware file was not noticed, and whoever had bound the KVM to their cloud account could still reach it after a factory reset.",
+      "known_as": ["CVE-2026-32290", "CVE-2026-32291", "CVE-2026-32292", "CVE-2026-32293", "CVE-2026-5959"],
+      "sources": ["https://www.gl-inet.com/blogs/security-updates/security-advisories-vulnerabilities-and-cves-apr-15-2026"],
+      "affected": [
+        {"family": "glinet", "models": ["RM1", "RM10", "RM10RC"], "before": "1.8.2", "fixed": "1.8.2"},
+        {"family": "glinet", "models": ["RM1PE"], "before": "1.8.1", "fixed": "1.8.2"}
+      ]
+    },
+    {
+      "id": "jetkvm-2026-12-cloud",
+      "says": "A prepared link, opened on the same network, could register a KVM that was in no cloud account to a stranger's, which gave them remote access.",
+      "known_as": ["CVE-2026-154623", "GHSA-3jx7-9jf5-739v"],
+      "sources": ["https://github.com/jetkvm/kvm/security/advisories/GHSA-3jx7-9jf5-739v"],
+      "affected": [
+        {"family": "jetkvm", "models": ["JetKVM"], "before": "0.5.12", "fixed": "0.5.12"},
+        {"family": "jetkvm", "models": ["JetKVM Mini"], "from": "0.5.21", "before": "0.5.26", "fixed": "0.5.26"}
+      ]
+    },
+    {
+      "id": "jetkvm-2026-12-browser",
+      "says": "A website, opened on the same network, could change the KVM's settings or start a session on it through the browser.",
+      "known_as": ["CVE-2026-154624", "CVE-2026-154625", "GHSA-xc74-5gqg-fxx8"],
+      "sources": ["https://github.com/jetkvm/kvm/security/advisories/GHSA-xc74-5gqg-fxx8"],
+      "affected": [
+        {"family": "jetkvm", "models": ["JetKVM"], "before": "0.5.12", "fixed": "0.5.12"}
+      ]
+    },
+    {
+      "id": "jetkvm-2026-03",
+      "says": "Its password could be guessed without any limit, and a changed firmware file was not noticed.",
+      "known_as": ["CVE-2026-32295", "CVE-2026-32294"],
+      "sources": ["https://www.cve.org/CVERecord?id=CVE-2026-32295", "https://www.cve.org/CVERecord?id=CVE-2026-32294"],
+      "affected": [
+        {"family": "jetkvm", "models": ["JetKVM"], "before": "0.5.4", "fixed": "0.5.4"}
+      ]
+    },
+    {
+      "id": "pikvm-2026-12-redirect",
+      "says": "Where sign-in with a redirect was allowed in its settings (it is not by default), a website could act as the person who is signed in.",
+      "known_as": ["GHSA-wv48-vfcw-xc54"],
+      "sources": ["https://github.com/pikvm/pikvm/security/advisories/GHSA-wv48-vfcw-xc54"],
+      "affected": [
+        {"family": "pikvm", "from": "4.108", "before": "4.243", "fixed": "4.243"}
+      ]
+    },
+    {
+      "id": "pikvm-2026-12-ipmi",
+      "says": "Where its IPMI service was switched on (it is off by default), anybody who reaches it could stop that service or make it use more and more memory.",
+      "known_as": ["GHSA-25p3-c742-329c", "GHSA-qmf6-xrm9-86q5"],
+      "sources": [
+        "https://github.com/pikvm/pikvm/security/advisories/GHSA-25p3-c742-329c",
+        "https://github.com/pikvm/pikvm/security/advisories/GHSA-qmf6-xrm9-86q5"
+      ],
+      "affected": [
+        {"family": "pikvm", "before": "4.242", "fixed": "4.242"}
+      ]
+    },
+    {
+      "id": "hpe-ilo-2026-12",
+      "says": "Where IPMI over LAN was switched on (it is off by default), somebody on the network could get past the sign-in.",
+      "known_as": ["CVE-2026-155706"],
+      "sources": [
+        "https://www.cve.org/CVERecord?id=CVE-2026-155706",
+        "https://support.hpe.com/hpesc/public/docDisplay?docId=hpesbhf05205en_us&docLocale=en_US"
+      ],
+      "affected": [
+        {"family": "ilo5", "before": "3.23", "fixed": "3.23"},
+        {"family": "ilo6", "before": "1.80", "fixed": "1.80"},
+        {"family": "ilo7", "from": "1.19.00", "before": "1.25.03", "fixed": "1.27.00"}
+      ]
+    },
+    {
+      "id": "hpe-ilo7-2026-12",
+      "says": "Somebody on the network could read protected parts of its firmware without signing in.",
+      "known_as": ["CVE-2026-155710"],
+      "sources": ["https://www.cve.org/CVERecord?id=CVE-2026-155710"],
+      "affected": [
+        {"family": "ilo7", "from": "1.11.00", "before": "1.25.03", "fixed": "1.27.00"}
+      ]
+    },
+    {
+      "id": "hpe-ilo-2023-12",
+      "says": "Somebody on the network could get past the sign-in.",
+      "known_as": ["CVE-2023-50272"],
+      "sources": ["https://www.cve.org/CVERecord?id=CVE-2023-50272"],
+      "affected": [
+        {"family": "ilo5", "from": "2.63", "before": "3.00", "fixed": "3.00"},
+        {"family": "ilo6", "from": "1.05", "before": "1.55", "fixed": "1.55"}
+      ]
+    },
+    {
+      "id": "hpe-ilo4-2017",
+      "says": "Somebody on the network could get past the sign-in and run programs on it.",
+      "known_as": ["CVE-2017-12542"],
+      "sources": ["https://www.cve.org/CVERecord?id=CVE-2017-12542"],
+      "affected": [
+        {"family": "ilo4", "before": "2.53", "fixed": "2.53"}
+      ]
+    },
+    {
+      "id": "dell-idrac9-2024-06",
+      "says": "Somebody on the network could take over another person's IPMI session.",
+      "known_as": ["CVE-2024-25943"],
+      "sources": ["https://www.cve.org/CVERecord?id=CVE-2024-25943"],
+      "affected": [
+        {"family": "idrac", "from": "3.00.00.00", "before": "7.00.00.172", "fixed": "7.00.00.172", "fixed_says": "7.00.00.172 (a server of the 15th or 16th generation: 7.10.50.00)"}
+      ]
+    },
+    {
+      "id": "dell-idrac9-2022-05",
+      "says": "Somebody on the network could get at the server's console over VNC without signing in.",
+      "known_as": ["CVE-2022-24422"],
+      "sources": ["https://www.cve.org/CVERecord?id=CVE-2022-24422"],
+      "affected": [
+        {"family": "idrac", "from": "5.00.00.00", "before": "5.10.10.00", "fixed": "5.10.10.00"}
+      ]
+    },
+    {
+      "id": "dell-idrac9-2021-07",
+      "says": "Somebody on the network could get at the server's virtual console without signing in.",
+      "known_as": ["CVE-2021-21538"],
+      "sources": ["https://www.cve.org/CVERecord?id=CVE-2021-21538"],
+      "affected": [
+        {"family": "idrac", "from": "4.40.00.00", "before": "4.40.10.00", "fixed": "4.40.10.00"}
+      ]
+    },
+    {
+      "id": "dell-idrac-2020-03",
+      "says": "Somebody on the network could bring it down, or run programs on it, without signing in.",
+      "known_as": ["CVE-2020-5344"],
+      "sources": ["https://www.cve.org/CVERecord?id=CVE-2020-5344"],
+      "affected": [
+        {"family": "idrac", "from": "2.00.00.00", "before": "2.65.65.65", "fixed": "2.65.65.65", "fixed_says": "2.65.65.65 (iDRAC8: 2.70.70.70)"},
+        {"family": "idrac", "from": "3.00.00.00", "before": "4.00.00.00", "fixed": "4.00.00.00"}
+      ]
+    },
+    {
+      "id": "intel-amt-2022-11",
+      "says": "Somebody on the network could get control of Intel AMT without signing in, or bring it down.",
+      "known_as": ["CVE-2022-26845", "CVE-2022-27497", "CVE-2022-29893"],
+      "sources": ["https://www.cve.org/CVERecord?id=CVE-2022-26845", "https://www.cve.org/CVERecord?id=CVE-2022-27497", "https://www.cve.org/CVERecord?id=CVE-2022-29893"],
+      "affected": [
+        {"family": "amt", "from": "11.0.0", "before": "11.8.93", "fixed": "11.8.93"},
+        {"family": "amt", "from": "11.10.0", "before": "11.12.93", "fixed": "11.12.93"},
+        {"family": "amt", "from": "11.20.0", "before": "11.22.93", "fixed": "11.22.93"},
+        {"family": "amt", "from": "12.0.0", "before": "12.0.92", "fixed": "12.0.92"},
+        {"family": "amt", "from": "14.0.0", "before": "14.1.67", "fixed": "14.1.67"},
+        {"family": "amt", "from": "15.0.0", "before": "15.0.42", "fixed": "15.0.42"},
+        {"family": "amt", "from": "16.0.0", "before": "16.1.25", "fixed": "16.1.25"}
+      ]
+    },
+    {
+      "id": "intel-amt-2017-05",
+      "says": "Somebody on the network could control the PC through Intel AMT without its password.",
+      "known_as": ["CVE-2017-5689"],
+      "sources": ["https://www.cve.org/CVERecord?id=CVE-2017-5689"],
+      "affected": [
+        {"family": "amt", "from": "6.0.0", "before": "6.2.61", "fixed": "6.2.61", "fixed_says": "6.2.61.3535"},
+        {"family": "amt", "from": "7.0.0", "before": "7.1.91", "fixed": "7.1.91", "fixed_says": "7.1.91.3272"},
+        {"family": "amt", "from": "8.0.0", "before": "8.1.71", "fixed": "8.1.71", "fixed_says": "8.1.71.3608"},
+        {"family": "amt", "from": "9.0.0", "before": "9.1.41", "fixed": "9.1.41", "fixed_says": "9.1.41.3024"},
+        {"family": "amt", "from": "10.0.0", "before": "10.0.55", "fixed": "10.0.55", "fixed_says": "10.0.55.3000"},
+        {"family": "amt", "from": "11.0.0", "before": "11.0.25", "fixed": "11.0.25", "fixed_says": "11.0.25.3001"},
+        {"family": "amt", "from": "11.6.0", "before": "11.6.27", "fixed": "11.6.27", "fixed_says": "11.6.27.3264"}
+      ]
+    }
+  ]
+}

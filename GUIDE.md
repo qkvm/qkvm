@@ -37,6 +37,9 @@ that directory, by default in `<data-directory>.keys/vault.key`. Back up that ke
 Where the system's Python refuses `pip install` outside an environment of its own (Debian,
 Ubuntu and others do), `pipx install qkvm` does the same and makes that environment for you.
 
+On Windows, use Python 3.11.9 or a later 3.11, or 3.12.3 or newer. Earlier ones have a fault that can
+end a program as it stops. Since 0.6.0 qKVM works around it, for the wall, and says so at its start.
+
 **As a container:**
 
 ```
@@ -244,6 +247,19 @@ The first visit walks you through four steps:
   - *Reboot KVM*: restarts the KVM itself.
   - *Media...* (an admin's, where the machine has virtual media): an image in its drive, see
     [Virtual media](#virtual-media).
+- **Firmware with known holes** (an admin's, since 0.6.0): where the firmware a machine says it runs
+  has publicly known security holes, its **Actions** box says so, with what to do before an update,
+  the version to update to (one free of every hole the list knows, or word that there is none yet),
+  and under *What is known* each hole with its public name and a link to the notice it is from. It is
+  a note and no alert: nothing is refused or coloured for it, and the wall itself says nothing. qKVM
+  compares the model and version the machine gives with a list that comes with qKVM, and asks nothing
+  on the internet. The list covers GL.iNet Comets, PiKVM, JetKVM and JetKVM Mini, HPE iLO 4 to 7, Dell
+  iDRAC and Intel AMT, holds the holes that matter to somebody on the same network, and is as new as
+  your qKVM. So no note does not mean no hole: a version qKVM cannot read for certain (a build of your
+  own, another maker's server) says nothing. What it says of a PiKVM is about PiKVM's own system. A KVM
+  on another system built on it gets no note where it names a model of its own; where it names none, or
+  one of PiKVM's, the note may be there, and its maker knows whether it holds. Keep an eye on the
+  maker's own notices too.
 - **Bulk actions:** press **Select** (or `S`) to enter select mode, tick the KVMs you want
   (*Select all* takes the ones currently shown, so filter or search first), then
   **Run action...**. You confirm against the list of machines; what can lose somebody's work
@@ -334,6 +350,51 @@ an `.rdp` file. As a tile's console link, a MeshCentral link is not offered on a
 under the same host name, where a browser would hand that page the sign-in to qKVM. They go
 into an export with the machine and come back with an import. A change is in the activity log
 (`open_in_changed`).
+
+### A KVM that asks for a two-factor code
+
+A PiKVM can ask for a code from an authenticator app with every sign-in, and so can a KVM whose
+software is made from PiKVM's. It never says that it does: a sign-in without the code is refused
+as a wrong password is. So you say it: tick *This KVM asks for a two-factor code* when you add or
+edit the KVM, and type the code its app shows. From then on qKVM never sends the password alone.
+
+- **The code is used once and not kept.** It goes to the KVM right behind the password, and is
+  in no file, no log and no export. The key the codes are made from is never asked for: kept
+  beside the password, it would be a second password and no second step.
+- **When a code is needed again.** The KVM gives qKVM a session for the code, which qKVM keeps in
+  its memory only. The KVM ends it when it or its software is restarted; when its own time
+  limit for a session runs out (PiKVM has none unless you set one); and when somebody signs out on the
+  KVM's own page **as the same user**, which on a PiKVM ends every session of that user. qKVM forgets
+  it when qKVM is restarted or [locked](#how-it-is-protected), when the KVM is taken off the wall,
+  and when its address, user name, password or certificate is changed. Another name or group asks
+  for nothing.
+- **A session that qKVM forgets stays open at the KVM.** qKVM does not sign out there: on a PiKVM
+  that would end every session of the same user, also those of people at its own page. Nobody has
+  the forgotten session any more, and it is over as the KVM ends any other (see above). To end it at
+  once, sign out on the KVM's own page as the user that qKVM signs in as.
+- **How it looks.** The tile says *Needs a code*, in the colour of a KVM that is in use elsewhere:
+  the KVM is there, and nothing is wrong with it. Meanwhile qKVM asks it only whether it is still
+  there, with no password, so a KVM that needs a code locks nobody out. An [alert](#alerts) says
+  "needs a two-factor code", by the switches for a rejected login.
+- **Who may type it.** Any operator or admin who has the KVM: *Type the code* on its tile or in
+  the enlarged view. One person's code signs in the whole wall, and nobody else is asked. A
+  viewer, a wall screen and a script's token see that a code is needed and cannot answer. The
+  activity log says who signed the wall in to which KVM, and whose code went out and was not taken,
+  whatever the KVM made of it; never the code.
+- **A code that is not taken.** The KVM does not say why: the code may have run out, the KVM's
+  clock may be wrong (codes go by it), or the saved password may not be right any more. After five
+  that were not taken within ten minutes qKVM sends no more to that KVM for a while, whoever types
+  them, so that a KVM that counts wrong sign-ins does not lock qKVM out. A right code in between
+  does not clear them, as it clears nothing on a GL.iNet KVM: they are over after ten minutes. A
+  lockout the KVM itself tells of is waited out. Both go by the KVM's address (host and port), and
+  the five come along when the address of its tile is changed. A KVM that is on the wall by two
+  addresses has five codes for each of them, so ten wrong ones reach it, which is what a GL.iNet KVM
+  locks qKVM out after: type its codes on one of the two. The counts are kept in memory only, and
+  begin anew when qKVM is restarted.
+- **Give qKVM a user of its own** on the PiKVM (in its terminal: `kvmd-htpasswd add qkvm`). Then
+  somebody who signs out there as `admin` does not sign qKVM out.
+- A GL.iNet KVM set to have each sign-in approved on its own screen is another thing, and
+  cannot be used by qKVM while that is on.
 
 ## Live view and control
 
@@ -431,7 +492,9 @@ seconds whether it is there (a WebSocket ping, which a browser and every library
 themselves); one that has answered none of three is gone, and so is one that takes nothing off
 the line for ten seconds, or is not reading what it is told, or sends pings by the dozen a second,
 more than two thousand other frames a second, or a message in more than sixteen pieces: what it
-had down is let go of either way. One account (a token, a wall screen) has 32 lines open at the
+had down is let go of either way. Where the connection to the machine itself has ended by then
+(a VNC server, a PC with Intel AMT, a Proxmox console, an OpenBMC server), the next one lets go
+of it before anything else. One account (a token, a wall screen) has 32 lines open at the
 most, the passes it was given and has not used counted with them. A pass is
 redeemed from the address it was given to. While a line holds a machine's keyboard and mouse,
 an action from the page for that machine is refused (`409 busy`), for whoever holds them too:
@@ -950,31 +1013,59 @@ one hiccup stays quiet.
     is typed, blanks at its ends too. One of fewer than four characters (those blanks not
     counted) is refused, typed or saved: what the server says back is shown with the password
     taken out, and one that short could not be told apart from the server's own words.
+    For a mailbox of Microsoft 365 take *Email (Microsoft 365)*: Microsoft is ending password
+    sign-in for SMTP ([Mail through Microsoft 365](#mail-through-microsoft-365)).
   - **Email (Resend):** mail through Resend, by its API key; the sender is of a domain you
     verified there.
+  - **Email (Microsoft 365):** mail from one mailbox of your tenant, by an application of
+    your own that may send as that mailbox and do nothing else. An administrator sets it up
+    once ([below](#mail-through-microsoft-365)).
   - **Slack:** an incoming webhook, or a service that takes Slack's messages.
   - **Microsoft Teams:** a Workflows webhook (in Teams, *Workflows*, "Post to a channel when
     a webhook request is received"), sent an Adaptive Card with a button to the wall. The
     Office 365 connectors (addresses on `outlook.office.com` and `webhook.office.com`) were
     retired by Microsoft, take nothing any more, and are refused with a sentence saying so.
+  - **Google Chat:** a webhook of a space (in Google Chat in a browser: the arrow beside the
+    space's name, *Apps & integrations*, *Add webhooks*, then *Copy link*). Google offers them
+    to Google Workspace accounts of a business, not to personal ones. It may mention nobody.
   - **Telegram:** a bot (from BotFather) and the chat it writes to: its number (`-100...` for
     a group or a channel) or a channel's `@name`.
   - **Discord:** a webhook (Server Settings, Integrations, Webhooks). It may mention nobody.
+  - **Matrix:** a room of a homeserver, public or your own, by the homeserver's address, an
+    access token and the room's internal ID (it starts with `!`; in Element: the room's settings,
+    *Advanced*), not its `#name`. Best is an account made for this alone, which has joined the
+    room: whoever holds an access token is that account. It is sent as a plain message, **not
+    end-to-end encrypted**, in an encrypted room too: use a room without encryption. It
+    mentions nobody.
   - **PagerDuty:** an integration of the Events API v2, by its routing key, in the US or the
     EU region. A problem opens an incident and "back to normal" resolves it: one incident per
     machine and kind of trouble (down, login, a problem, the screen), so a machine that goes
     offline and then answers without a picture stays one incident.
+  - **Pushover:** the API token of an application you make at Pushover, and the key it goes to:
+    your user key, or the key of a group made there for several people. Trouble of severity
+    error or critical is sent at high priority, which sounds within a person's own quiet hours
+    at Pushover too; the rest at normal priority. Never as an emergency, which repeats until
+    somebody confirms it. Pushover takes 1,024 characters in a message: of many machines at once
+    it names as many as go in, and counts the rest
+    ([How they are delivered](#how-they-are-delivered)).
   - **ntfy:** a topic on ntfy.sh or on a server of your own, with an access token where it
     asks for one. A tap on the notification opens the wall at the tile.
+  - **Gotify:** a server of your own, by its address and the token of an application you make
+    there (*Apps*; the token of a client does not send). A tap on the notification opens the
+    wall at the tile.
   - **Webhook (JSON):** anything that takes a JSON POST, signed (below).
 - Every address, key, token and password of a destination is stored encrypted with the
   saved passwords, and never shown again: the list shows where it goes by its host only. A
   password, token or key goes only where it was saved for: where a destination is to be
   reached elsewhere (another host or port in its address, another mail server or port,
-  PagerDuty's other region), it is typed again, and the box asks for it.
+  PagerDuty's other region, another cloud, tenant or application of Microsoft 365), it is
+  typed again, and the box asks for it.
 - **Edited to send elsewhere, a destination starts with nothing known:** another address (a
   webhook's, a chat's or ntfy's, its path and topic included), another Telegram chat, another
-  PagerDuty routing key or region, other recipients of a mail, or another mail server. What
+  Matrix room or homeserver, another Pushover user or group key, another Gotify server or
+  application token (the token is what names the application), another
+  PagerDuty routing key or region, other recipients of a mail, or another mail server
+  (for Microsoft 365, another cloud, tenant or application). What
   the receiver before was told is not carried over: the new one is told no "back to normal",
   no reminder and no "Backups are made again" of a trouble it never heard, and what waited for
   the destination is dropped (its log says "Not sent"). A trouble still open at the receiver
@@ -1060,7 +1151,7 @@ one hiccup stays quiet.
 | Offline (the KVM or the server's controller stopped answering) | critical |
 | Server critical fault (its controller says so) | critical |
 | Certificate changed | error |
-| Login rejected | error |
+| Login rejected, or a two-factor code needed (see [A KVM that asks for a two-factor code](#a-kvm-that-asks-for-a-two-factor-code)) | error |
 | Other problem (what the tile shows as a problem) | error |
 | Backup failed (a backup of the wall was not made: see [Backups](#backups)) | error |
 | Picture lost (no video signal; a server switched off) | warning |
@@ -1072,7 +1163,8 @@ login, other problems and a backup not made; "Warnings and worse" adds the pictu
 normal" is told exactly where the trouble it ends was told (whatever came between), so an
 incident opened is closed; it is written down, so after a restart too. PagerDuty
 is sent the severity as it is; ntfy is sent high priority for trouble, default for what is
-over. A machine told as offline that answers again without a picture is not told "picture
+over; Pushover and Gotify are sent high priority (1, and 8) for error and critical, normal (0,
+and 5) for the rest. A machine told as offline that answers again without a picture is not told "picture
 lost" where it was told as offline (it had none to lose); a destination that was not told it
 was offline (it does not hear offline) is told the picture is lost. Its "back to normal" comes
 with the picture.
@@ -1082,18 +1174,29 @@ with the picture.
 - Each destination is sent to by itself, in the order things happened: one that is slow or
   away holds up neither the watching nor another destination.
 - **Many changes at once are one message.** A switch that dies takes its machines with it in
-  the same look: an email, a chat or ntfy is sent one message listing them (thirty by name,
-  then a count; fewer by name where they are long and the service takes no more: Discord 2,000
-  characters, Telegram 4,096, ntfy 4,096 bytes). The daily seal of the activity log, where it
-  falls in such a message, is its first line, and is never only counted. So such a destination
-  waits one look (about fifteen seconds) before the first message of a run, for the machines a
-  look behind the others, and is left alone for one look more after a message of several.
-  Between two messages to one destination there is a second at the least (Discord two,
-  Telegram three), within what each service allows. The JSON webhook and PagerDuty are sent
-  each change by itself: a program, or an incident per machine.
+  the same look: an email, a chat, Pushover, ntfy or Gotify is sent one message listing them:
+  thirty by name at the most, then a count of the rest ("and 12 more"). Fewer are named where
+  the service takes no more in one message: Pushover 1,024 characters (thirty go in where
+  their names are short, eighteen where they are 40 characters long), Discord 2,000, Telegram
+  4,096, Google Chat and ntfy 4,096 bytes; Matrix and Gotify are sent 4,000 characters at the
+  most. No name is cut in the middle, and the count says how many are left out. What qKVM says
+  of itself stands first in such a message and is never counted instead: the daily seal of the
+  activity log, the end of a client secret, a backup that failed. A long text of one machine is
+  cut there and ends in "...". So such a
+  destination waits one look (about fifteen seconds) before the first message of a run, for
+  the machines a look behind the others, and is left alone for one look more after a message
+  of several. Between two messages to one destination there is a second at the least (Discord
+  and Microsoft 365 two, Telegram three), within what each service allows. The JSON webhook
+  and PagerDuty are sent each change by itself: a program, or an incident per machine.
 - **Tried again** after 5, 30 and 120 seconds where the service was busy (429, and then after
   its own `Retry-After`, ten minutes at the most), broken (5xx) or did not answer in time;
-  never where it said no (any other 4xx: a wrong token is not sent again and again). A mail
+  never where it said no (any other 4xx: a wrong token is not sent again and again; Pushover's
+  429 as well, which says that the application's messages of the month are used up). Matrix,
+  Pushover and Gotify say in their answer that they took the alert: a yes without that (from a
+  sign-in page in front of the server, say) is no delivery, is said to be none, and is tried
+  again. A message to Matrix tried again after an answer that got lost is in the room once: the
+  server knows it by its number. Pushover is sent two alerts at once at the most, as it asks: a
+  third destination there waits for its turn. A mail
   server's yes to the end of the message is the delivery: the line lost after it is no
   failure, and the mail is not sent again. One that takes the mail for some of its addresses
   and refuses the others is not tried again either (the others have it): the delivery log
@@ -1147,7 +1250,8 @@ with the picture.
   happened and the link.
 - The words are fixed, with fixed places for the name, the event and the link: there are no
   templates, and nothing a name or a device sends can run. A machine named `<!channel>` does
-  not call a Slack channel together, Discord is told to mention nobody, and a name with a line
+  not call a Slack channel together, `<users/all>` calls nobody in Google Chat, Discord and Matrix
+  are told to mention nobody, and a name with a line
   break in it cannot add a header to a mail.
 - **Where qKVM may send.** Before every send the name is looked up, and every address it
   leads to is checked; the connection then goes to the address that was checked, with the
@@ -1167,15 +1271,18 @@ with the picture.
   (`127.0.0.1`, `localhost`, `::1`) and your own network's addresses (10.x, 172.16 to 31.x,
   192.168.x, fc00::/7, and 100.64.0.0/10, where Tailscale's are) only where the destination's
   *May be a private address* is ticked, which is off for a new one. The same holds for a mail
-  server. So a self-hosted ntfy on the network, over a tailnet, or on the same computer as
-  qKVM (at another port than qKVM's) needs that tick.
+  server. *Email (Microsoft 365)* has no such tick: where a name of Microsoft's leads to such an
+  address, nothing is sent there, and the delivery log says so. So a self-hosted ntfy, Gotify
+  or Matrix homeserver on the network, over a tailnet, or on the same computer as qKVM (at
+  another port than qKVM's) needs that tick.
 - A webhook's JSON, as 0.3.2 sent it, with three fields more:
   `{"app": "QKVM", "event": "offline", "device": "Build server", "address": "192.168.1.20",
   "state": "offline", "previous": "online", "title": "...", "message": "...", "link": "...",
   "time": "2026-11-16T09:00:00Z", "id": "msg_...", "what": "offline", "severity": "critical"}`.
-  `event` is `offline`, `no_signal`, `problem`, `unchanged`, `recovered` or `test`; `what`
-  is the event as above (`offline`, `no_signal`, `unchanged`, `auth`, `certificate`, `fault`,
-  `problem`, `recovered`, `test`).
+  `event` is `offline`, `no_signal`, `problem`, `unchanged`, `backup`, `recovered`, `log_seal`
+  or `test`; `what` is the event as above (`offline`, `no_signal`, `unchanged`, `auth`,
+  `certificate`, `fault`, `problem`, `backup`, `recovered`, `log_seal`, `test`). `log_seal` is
+  the activity log's daily seal, where the destination asks for it.
 - **The signature** (Standard Webhooks): each request has `webhook-id`, `webhook-timestamp`
   (Unix seconds) and `webhook-signature`: `v1,` and the base64 of HMAC-SHA256, keyed with the
   secret after `whsec_` (base64), over `webhook-id.webhook-timestamp.body`. The secret is
@@ -1183,6 +1290,88 @@ with the picture.
   *Edit* box, makes another, and the old one stops working. The libraries of standardwebhooks.com check it; a receiver should also
   refuse a timestamp more than five minutes off. *Send without a signature* is for a
   receiver that cannot check one.
+
+### Mail through Microsoft 365
+
+Microsoft is ending sign-in with a password for SMTP in Exchange Online. By its announcements of
+[January](https://techcommunity.microsoft.com/blog/exchange/updated-exchange-online-smtp-auth-basic-authentication-deprecation-timeline/4489835)
+and [December 2026](https://techcommunity.microsoft.com/blog/exchange/reminder-smtp-auth-basic-authentication-will-be-disabled-by-default-soon/4583078),
+it is switched off by default for existing tenants in stages from the end of January 2027, and the
+date it goes for good is to be named in the second half of 2027. A destination of the kind *Email (SMTP)* on
+`smtp.office365.com` stops working once that reaches your tenant, unless an administrator has
+its mailbox exempted at Microsoft, which lasts until March 31, 2027. *Email (Microsoft 365)*
+takes its place: qKVM signs in as an application of your tenant and sends by Microsoft Graph,
+over HTTPS.
+
+The application gets one right, to send as one mailbox. It reads no mail, and it cannot send
+as anybody else. Whoever sets it up needs the role Application Developer in Microsoft Entra (or
+one that may do more), and Exchange Administrator for step 5.
+
+1. **The mailbox.** Choose or make the one the alerts come from. A mail that cannot be
+   delivered comes back to its inbox, so somebody should look there now and then.
+2. **The application.** In the [Microsoft Entra admin center](https://entra.microsoft.com):
+   *Entra ID*, *App registrations*, *New registration*, a name such as `qKVM alerts`, and
+   *Single tenant only* under *Supported account types*. No redirect URI. Note the *Application
+   (client) ID* and the *Directory (tenant) ID* of its *Overview*.
+3. **No API permission.** Leave *API permissions* as it is, and add no `Mail.Send` there: that
+   one is for every mailbox of the tenant, and it adds to the right of step 5 instead of being
+   held back by it. (The `User.Read` a new application has counts only where a person signs in.)
+4. **The client secret.** *Certificates & secrets*, *New client secret*. Microsoft allows 24
+   months at the most and recommends less than 12. Copy its *Value* at once (it is shown
+   this once, and it is not the *Secret ID*), and note the day under *Expires*.
+5. **The right to send, for that mailbox alone.** In
+   [Exchange Online PowerShell](https://learn.microsoft.com/en-us/powershell/exchange/connect-to-exchange-online-powershell),
+   with the *Application ID* and the *Object ID* the application has under *Enterprise apps* in
+   Microsoft Entra (the object ID under *App registrations* is another one):
+
+   ```powershell
+   Connect-ExchangeOnline
+   New-ServicePrincipal -AppId <application ID> -ObjectId <object ID> -DisplayName "qKVM alerts"
+   New-ManagementScope -Name "qKVM alerts" -RecipientRestrictionFilter "PrimarySmtpAddress -eq 'alerts@example.com'"
+   New-ManagementRoleAssignment -Name "qKVM alerts" -App <application ID> -Role "Application Mail.Send" -CustomResourceScope "qKVM alerts"
+   ```
+
+6. **Check the limit.** The first line should say `InScope` True for `Application Mail.Send`, the second
+   False, with any other mailbox of yours:
+
+   ```powershell
+   Test-ServicePrincipalAuthorization -Identity <application ID> -Resource alerts@example.com
+   Test-ServicePrincipalAuthorization -Identity <application ID> -Resource somebody.else@example.com
+   ```
+
+7. **In qKVM:** *Settings > Alerts > Add destination > Email (Microsoft 365)*: the tenant, the
+   application's ID, the secret's value and the day it ends, the mailbox, and up to ten
+   addresses to send to. Then *Send test*. A change in Exchange Online takes from 30 minutes to two
+   hours to count, though the check of step 6 shows it at once: until then the test says
+   that the application may not send from this mailbox.
+
+**When the secret ends**, Microsoft takes no more mail from qKVM. So the day it ends is asked
+for with it (Microsoft tells it to an application only with a right to read every application
+of the tenant). 30, 14, 7, 3 and 1 days before, and on the day, qKVM sends a mail to the
+addresses of this destination and writes a line in the activity log; from 30 days before, the
+list under *Settings > Alerts* shows it too. The mail waits while alerts are off or paused, and
+for the end of quiet hours. What was said is saved with the destination: where such a day passes
+while qKVM or the destination is off, one mail and one line follow once it is on again, and a
+restart says nothing twice. Where its addresses change within those 30 days, they are mailed
+within a quarter of an hour. To renew it: make a new secret as in step 4, enter its value and
+its day under *Edit*, send a test, and delete the old one in Microsoft Entra.
+
+- The client secret is stored encrypted, as every secret of a destination, and goes only to
+  Microsoft's sign-in, for the cloud, the tenant and the application it was saved for. The
+  access token it brings lasts about an hour and is kept in memory only. It is forgotten when it
+  ends, when qKVM locks the saved passwords, and when the destination is changed, switched off or
+  removed.
+- A mail has no copy under *Sent Items*, so that the mailbox does not fill up. `HTTP 202` in the
+  delivery log means that Exchange Online took it, not yet that it arrived.
+- Let the wall reach `login.microsoftonline.com` and `graph.microsoft.com` on 443. The
+  national clouds have hosts of their own, chosen by *Microsoft's cloud*: GCC High
+  (`login.microsoftonline.us`, `graph.microsoft.us`), DoD (`login.microsoftonline.us`,
+  `dod-graph.microsoft.us`) and China, run by 21Vianet (`login.partner.microsoftonline.cn`,
+  `microsoftgraph.chinacloudapi.cn`). GCC is on the worldwide ones.
+- Why not SMTP with OAuth: it needs SMTP sign-in switched on for the mailbox, the security
+  defaults of the tenant switched off, and full access to the mailbox by Microsoft's own steps.
+  Microsoft describes the limit to one mailbox under
+  [Role Based Access Control for Applications](https://learn.microsoft.com/en-us/exchange/permissions-exo/application-rbac).
 
 ### From 0.3.2
 
@@ -1199,7 +1388,7 @@ that a proxy cannot be made to carry an alert somewhere the rules above refuse. 
 reaches the internet only through a proxy stops alerting after the update (the activity log
 and the list say why). Behind such a proxy, let the firewall pass the wall's connections to
 the services it alerts (HTTPS on 443 to their hosts, the mail server on 587 or 465), or send
-the alerts to a service on your own network (an ntfy or a mail relay of your own, with *May be
+the alerts to a service on your own network (an ntfy, a Gotify or a mail relay of your own, with *May be
 a private address* ticked), which passes them on.
 
 Until the first destination is changed in 0.4.0, its address is also kept where 0.3.2 reads it:
@@ -1319,7 +1508,7 @@ computer.
 servers, the saved actions, the alert settings, the wall's settings.
 
 - **With a passphrase** it is an encrypted file (`qkvm-<date>.qkvm`). It holds everything,
-  the passwords of the devices, the texts of saved actions and the address alerts go to
+  the passwords of the devices, the texts of saved actions and every alert destination
   included, and opens with that passphrase only (scrypt and AES-256-GCM, as the saved
   passwords themselves are kept). The passphrase needs ten characters or more; keep it
   somewhere else than the file. Nothing of the wall can be read off the file without it,
@@ -1327,7 +1516,7 @@ servers, the saved actions, the alert settings, the wall's settings.
   password of a tile of a kind this version does not know (from a later version's settings)
   is left out, and counted among those not in the file.
 - **Without one** it is a plain file (`qkvm-<date>.json`): the same, with every password
-  and the alert address left out, and the saved actions that type a text left out with
+  and the alert destinations left out, and the saved actions that type a text left out with
   their text. It can be read, compared and kept anywhere.
 
 **Import** reads either kind and says what is in it before anything is taken: every device
@@ -1347,7 +1536,7 @@ else: read that list. Then it takes in what you tick.
   certificate it came with. One from a plain file says "Login failed" on its tile, with
   *Update login* beside it, until its password is typed.
 - The alert settings and the wall's settings, of which there is one set, are **replaced**,
-  and only where you tick them. A file without an alert address leaves the address the wall
+  and only where you tick them. A file without alert destinations leaves those the wall
   has. The link an alert carries back to the wall, and a pause, are the wall's own and are
   in no file.
 - No device is talked to while a file is read. What does not pass (an address that is none,
@@ -1362,7 +1551,10 @@ when it reads one.
 **Not in any such file:** accounts, tokens and display links, two-factor keys and the
 recovery key. Each is locked to the key of the qKVM it was made on, and could be carried
 over only by carrying that key. Nor the [history](#history) of what the wall saw: that is what
-happened here, not a setting, and an import leaves the one that is here as it is. To keep a whole qKVM, accounts and all, use
+happened here, not a setting, and an import leaves the one that is here as it is. A KVM that asks for a two-factor code is
+in the file as one that does, and needs a code where the file is taken in: qKVM's session on it is in no file.
+A version before 0.6.0 that takes the file in sends the KVM its password alone, which it refuses: update that one first.
+To keep a whole qKVM, accounts and all, use
 [Backups](#backups), or keep a copy of its
 data folder with qKVM stopped, plus a separately protected backup of its server storage key.
 Keep a record that pairs those backups; an account password or recovery code cannot replace
@@ -1435,13 +1627,18 @@ by the id its kit names, and the time in UTC), the wall's account's alone. It is
 a name of its own and takes that name only once it is whole, on the disk, and has been read
 back with the key. Only then do the oldest of this key's backups beyond those to keep go: those
 older than the new one, never the new one, and never one whose name is later than it (made
-while the clock was ahead). A run cut off leaves no backup behind, and the next run takes away
-what it left (a `.partial` file of this key's). Backups of another key are never touched: another
-wall's in the same folder, or this wall's from before its key was made new. Settings says how
-many there are; delete them yourself when they are no longer wanted. Nothing else in the
-folder is touched either. *Verify the latest* reads this key's newest backup whole with the
-key, restores nothing, and says what it holds: machines, accounts, saved secrets and whether
-each opens, the activity log, the history. After the folder is changed, the latest is the new
+while the clock was ahead: it stays until that time has come). A file counts as one of them
+by what is in it, not by its name: it opens with the key and was made at the time its name
+says. Any other of such a name is neither counted nor removed. `qkvm.log` says how many are
+damaged or no backups at all, and names the newest of them: these you may delete. It says too
+how many it left alone and cannot tell: a run looks into the newest 2000, and a file may be a
+later version's, or a good backup that somebody gave another name. A run cut off leaves no
+backup behind, and the next run takes away what it left (a `.partial` file of this key's).
+Backups of another key are never touched: another wall's in the same folder, or this wall's
+from before its key was made new. Settings says how many there are; delete them yourself when
+they are no longer wanted. Nothing else in the folder is touched either. *Verify the latest*
+reads this key's newest backup whole with the key, restores nothing, and says what it holds:
+machines, accounts, saved secrets and whether each opens, the activity log, the history. After the folder is changed, the latest is the new
 folder's, and there is none until a backup is made there; the last run says where the backup
 it made is.
 
@@ -1715,11 +1912,11 @@ with the statuses it comes with; the ones the requests below answer:
 | 405 | `method_not_allowed`: the address is served, by another method, which `Allow` names. Only an admin meets it, and an address nothing is served at: to anybody else either is 403 `not_allowed` | the request |
 | 409 | `busy` (something else is being done to that machine), `changed`, `moved` (a change of a machine's virtual media picked from a list of another machine: its tile was edited to another address, or another machine, since), `machine_changed` (an action or a live picture asked for the machine a tile was at when it was looked at, its `target`, and an edit has put another machine under the tile since: nothing was sent; since 0.4.0), `input_changed` (keys or text asked for the computer on one input of a KVM with several, its `input`, and the KVM, asked right before they were to go, showed another on screen or did not say which: nothing was sent; since 0.4.0), `duplicate` (an image of that name is there already), `no_text`, `in_use`, `console_held`, `enabled`, `not_enabled`, `not_started`, `not_initialized`, `not_yet` and `other_address` (the page a program is signed in on: the program has not asked yet; it is connected to another address than the page's, and the person has not said that they know it), `no_second_step`, `no_password` (the account has no password here: it is signed in by the identity proxy), `same_host` (a device's page on a host name qKVM is looked at under), `unknown_kind` (a tile of a kind of machine this version does not know, kept from a later version: nothing is sent to it; it can be removed) | the state of things |
 | 411, 413 | `length_required` (a body sent without its length), `too_large` (a body over 64 KiB, a file over what a file may be, an image over 16 GB) | the request |
-| 422 | `invalid`, `name_required`; for a file: `not_a_file`, `damaged`, `newer`, `passphrase_needed`, `wrong_passphrase`, `too_large` | the request |
-| 429 | `rate_limited`, with `Retry-After` in seconds, which is meant; `busy` (too many passwords being checked at once: try again shortly) | |
+| 422 | `invalid`, `name_required`, `code_refused` (a KVM did not take the two-factor code typed for it; since 0.6.0); for a file: `not_a_file`, `damaged`, `newer`, `passphrase_needed`, `wrong_passphrase`, `too_large` | the request |
+| 429 | `rate_limited`, with `Retry-After` in seconds, which is meant (422 from an add or an edit whose two-factor code is held back, with `Retry-After` too); `busy` (too many passwords being checked at once: try again shortly) | |
 | 500, 501 | `internal` (the details are in the wall's log); `missing_driver` (a JetKVM, where the Python that runs qKVM lacks the aiortc package qKVM is installed with) | the wall's |
-| 502 | the device's: `unreachable`, `dropped`, `auth_failed`, `no_password`, `not_set_up`, `cert_mismatch`, `cert_invalid`, `plain_only`, `https_only` (a KVM whose plain address sends everybody on to HTTPS at the same host, which is said and not followed; 422 from an add or an edit), `another_machine` (another machine answers at the address than the one the tile was added for, a PC with Intel AMT by its PlatformGUID, a JetKVM by its own number (which it says once signed in), a server by its UUID and its controller's, or has its guest's number on its Proxmox, by the guest's SMBIOS UUID: nothing was sent; 422 from an edit), `bad_response`, `action_failed`, `console_time_up` | the device |
-| 503 | `no_stream` (not yet: ask again), `no_sign_in` (the device answers, and does not sign qKVM in), `locked` (qKVM cannot open the saved passwords just now), `busy` (no memory to check a password with), `no_video` (no picture can be made on the computer qKVM runs on: no video worker can start there, and the message says why; the same for every machine whose picture qKVM makes itself, and `GET /healthz` says `"video": "unavailable"` meanwhile. A worker that only takes long to start is `no_stream` until three in a row do) | |
+| 502 | the device's: `unreachable`, `dropped`, `auth_failed`, `code_needed` (a KVM that asks for a two-factor code, and qKVM has no session on it: nothing was sent, and a person types one; since 0.6.0; 422 from an add or an edit), `no_password`, `not_set_up`, `cert_mismatch`, `cert_invalid`, `plain_only`, `https_only` (a KVM whose plain address sends everybody on to HTTPS at the same host, which is said and not followed; 422 from an add or an edit), `another_machine` (another machine answers at the address than the one the tile was added for, a PC with Intel AMT by its PlatformGUID, a JetKVM by its own number (which it says once signed in), a server by its UUID and its controller's, or has its guest's number on its Proxmox, by the guest's SMBIOS UUID: nothing was sent; 422 from an edit), `bad_response`, `action_failed`, `console_time_up` | the device |
+| 503 | `no_stream` (not yet: ask again), `no_sign_in` (the device answers, and does not sign qKVM in; 422 from an add or an edit, with `Retry-After` where the KVM's own lockout is known), `locked` (qKVM cannot open the saved passwords just now), `busy` (no memory to check a password with), `no_video` (no picture can be made on the computer qKVM runs on: no video worker can start there, and the message says why; the same for every machine whose picture qKVM makes itself, and `GET /healthz` says `"video": "unavailable"` meanwhile. A worker that only takes long to start is `no_stream` until three in a row do) | |
 | 504 | `timeout`: no answer from the device | |
 | 507 | `not_saved`: the change could not be written down (a full disk), and was taken back | the wall's disk |
 | 507 | `no_space`: an image larger than the space free on the device's own storage | the device's |
@@ -1765,6 +1962,7 @@ wherever something is written down; `locked`; and the device's own wherever a de
 | `POST /api/v1/devices/{id}/actions` | operator | `action`*, and what that one needs (the table below); `batch` (any id of letters, digits and "-", up to forty: ties several requests together as one act in the activity log); `target` (since 0.4.0: the machine's `target` as the person saw it when they were asked, which [Doing something](#doing-something) says more of; left out, it is not asked); `input` (since 0.4.0: on a KVM with several inputs, the status's `ports.active` as the person saw it, for keys, text, `ctrl_alt_del` and a saved action; left out, it is not asked); `one_input` (since 0.4.0: `true` instead of `input`, for the same actions, where the status said neither `several_inputs` nor `ports`; left out, it is not asked) | `ok`, `note` (null; or "already on", "already off" for a server that was so; or "pressed, but the computer is still off", "held, but the computer is still on", "pressed; its board has not said since", "pressed; not seen: its connection ended" (the tile was edited or removed, or the wall locked itself; and "held; ..." of the same) for a KVM's power button whose change its board did not show: it was pressed). 404 `not_found` (also: the saved action is gone); 409 `busy` (with `by`, the name of whoever has the machine's keyboard and mouse over a live line, where that is why: an account's, or a token's with "(token)"; to an admin in person the message adds that they can take them over in the live view: an action never takes over by itself); 409 `conflict` (it waited for the last holder of the keyboard to be let go of, and meanwhile the tile was changed or taken off the wall: nothing was sent); 409 `changed` (the saved action was edited since it was listed); 409 `machine_changed` (the tile is at another machine than `target` names: nothing was sent); 409 `input_changed` (keys or text, and the KVM, asked right before they were to go, shows another input than `input` on screen, or does not say which; or a machine that has no inputs to choose from; or, with `one_input`, a KVM qKVM knows has several inputs, or may have several where its inputs are not known at the moment (the status's `several_inputs` without `ports`), or whose switch, asked right before they were to go, answers anything but kvmd's own word that it has none within two seconds of a connection; with `input` too, where its switch says it is not in step; or where they could not leave within half a second of that answer: nothing was sent); 409 `no_text`; 403 `not_allowed` (a token and a saved text); 403 `stopped`; 422 `invalid` (also: an action this machine cannot do; `input` and `one_input` both); 502 `action_failed` (the device refused); 504 `timeout` and 502 `dropped` (it may have been done); the device's. Every action is written to the activity log with the account; keys and text with the input they named (`input`, counted from 1 there) or `one_input` (since 0.4.0), and one refused for its input before anything went, as the KVM's own refusal is (`action_failed`, in its words). Never the text that was typed |
 | `PUT /api/v1/devices/{id}/view` | operator, a person | `view`*: "health", "stills" or "live"; `target` (since 0.4.0: the PC's `target` as the person saw it, as for an action; left out, it is not asked) | which of its three views a PC with Intel AMT is in (see [Intel AMT](#intel-amt)): `ok`, `amt_view` (as it is now). In effect at once; each change is written to the activity log (`amt_view_changed`, with `view` and `was`), and one that changes nothing is not. 403 `not_allowed` (a token: it changes no setting of a tile); 404 `not_found`; 409 `machine_changed` (the tile is at another machine than `target` names, a PC or not: nothing was changed); 422 `invalid` (no PC with Intel AMT, where `target` names the machine it is at or none); 507 `not_saved` |
 | `POST /api/v1/devices/{id}/console?target=...` | operator, a person | `{}` | `url`: a way into a server's own console, signed in, good for one use, for the browser of whoever asked; it is in no log, and is not to be kept. `target` (since 0.4.0, in the address: the machine's `target` as the person saw it, as for an action; left out, it is not asked). 403 `not_allowed` (a token); 404 `not_found`; 404 `no_console` (no such way in from this device); 409 `machine_changed` (the tile is at another machine than `target` names: nothing was asked of it); 409 `same_host` (the browser reaches the device by a host name qKVM is looked at under, the one this request came by or one in `allowed_hosts`: it would hand the device its sign-in to qKVM, and nothing is asked of the device); the device's |
+| `POST /api/v1/devices/{id}/code` | operator, a person | `code`* (the six digits the KVM's authenticator app shows; blanks in them are left out), `target` (the machine's `target` as the person saw it, as for an action; left out, it is not asked) | since 0.6.0: signs the wall in to a KVM that needs a two-factor code (`code_needed`): `ok`, by this code, or because somebody else's was taken first, and then this one was not sent. The code is sent once and kept nowhere. Waits for the KVM, up to 25 seconds. 403 `not_allowed` (a token); 403 `stopped` (whoever asked lost the right meanwhile: not sent); 404 `not_found`; 409 `machine_changed` (the tile is at another machine than `target` names: not sent); 409 `not_offered` (this machine is not set to ask for a code); 409 `busy` (another code is being tried on it at this moment); 422 `invalid` (not six digits: not sent); 422 `code_refused` (the KVM did not take it, and does not say whether the code or the saved password is wrong: ask for the next one); 429 `rate_limited`, with `Retry-After` (five were not taken within ten minutes: not sent); the device's, where 503 `no_sign_in` with `Retry-After` is a lockout of the KVM's own, told by the code that met it (which was sent) and by each one after it (not sent). Where the code went out, the message says so: with `timeout`, `dropped`, `bad_response` and `https_only`, that it may have been used and the next one is to be typed |
 | `GET /api/v1/devices/{id}/media?target=...` | admin, a person | `target` (since 0.4.0, in the address: the machine's `target` as the box that lists was opened for it; left out or empty, it is not asked) | what can be mounted on the machine, asked of it now: `images` (each `id`, the only thing a mount names, `name`, `where` (for a virtual machine on Proxmox, the storage; null on a KVM's own and a server's), `size` in bytes or null, `partial` (an upload of it was cut off: only to delete; a JetKVM's keeps its name with `.incomplete`), `sha256` (where qKVM carried it there and it is still that image, else null)), `unseen` (a sentence for each place whose images could not be listed, in the device's words: a storage the token may not read), `left_out` (how many entries were no image qKVM passes on to the device), `notes` (sentences of what stands against a change now: a KVM's File Sharing on, its drive offline or busy), `space` (a KVM's own storage: `free` and `size` in bytes; null elsewhere), `mounted` (what is in its drive now, as the status's `media` below, or null), `uploading` (an upload to it under way, as `GET .../media/upload` says it, or null), `listed` (the machine this list was made of: a mark of the address it is spoken to at and of what it is known by there, which a change sends back) and `offers`, by what the last look at the machine found: `drives` (what an image goes in as: "cd", read-only; "flash", a kvmd KVM's USB flash drive; "disk", a JetKVM's, read-only), `writable` (of `drives`: those an image may be mounted writable in, where that is chosen), `boot` (how it can be told to start from it: "once", "until_unmounted"; none on a KVM), `restart` (it can be restarted from here: a KVM with a power board too), `upload` (images are carried through qKVM to it), `delete` (images can be deleted from it), `drops_input` (a mount or an unmount drops its keyboard and mouse for a moment), `where` ("proxmox": the images are on the storages of its node; "device": on the KVM's own storage; "qkvm": a server's, in the folder qKVM serves them from); and for a server `served_from` (the wall's address as its controller reaches it, or null where there is none). 403 `not_allowed` (a token); 404 `not_found`; 404 `no_virtual_media`; 409 `machine_changed` (the tile is at another machine than `target` names: nothing was asked of it, and its list, whose `listed` a change would carry, is not handed out); 502 `another_machine`; the device's |
 | `POST /api/v1/devices/{id}/media` | admin, a person | `image`* (an `id` as listed), `machine`* (the machine's name, as the confirmation named it), `listed` (`listed` of the `GET .../media` the image was picked from: the change is refused where the tile's machine is no longer that one, its tile edited to another address or another machine meanwhile; left out, as by a client before 0.3.2, it is not asked), `drive` (of the offer's `drives`; "cd", the default), `writable` (true: the machine may change what is on it; only for a drive of the offer's `writable`; false, the default), `boot` ("none", the default: its boot order is left as it is; "once": it is restarted now to start from the image, and its boot order is as before for every start after; "until_unmounted": it starts from the image from its next start until it is unmounted), `restart` (true: restart it now, with "until_unmounted"; "once" always restarts; on a machine that cannot be told to start from it, a KVM, with `boot` "none": its reset button, its power button where it is off, for its boot menu to find the drive). A restart of a virtual machine stops it at once and starts it again | the image is put in its drive, read-only: `ok`, `note` (null, or a sentence: a CD-ROM drive added where there was none, which a running guest has from its next start; how it starts), `mounted`. 409 `moved` (the tile's machine is not the one `listed` names any more: nothing was done, and nothing was asked of either machine); 409 `changed` (the machine is called otherwise now, the image is no longer listed, or its settings were changed on the device meanwhile: nothing was done); 409 `busy` (as for an action; with a restart also while somebody has its keyboard and mouse over a live line, with `by`); 409 `changed` also where another image is in a KVM's drive (unmount it first), or the image is not there whole; 409 `busy` where another image is in a server's drive; 409 `action_failed` (no CD-ROM drive and no place for one, a boot order the wall does not read; a KVM's File Sharing on, its drive offline; a KVM that did not mount it as asked, which has it taken out again; no address servers reach the wall at, a server's controller that takes HTTPS alone while the wall is reached over plain HTTP, another tool's boot override); 502 `action_failed` (a server's controller did not mount it: in its words); 422 `invalid` (a drive it has not got, writable where that is not offered, a way of starting it cannot do, a restart with `boot` "none" where it can be told to start from it, a restart where it has no power board); 504 `timeout` and 502 `dropped` (it may have been done); 502 `another_machine`; the device's. A refusal after the image was put in says so: `"mounted": true`. Every mount, and every start or restart from it, is in the activity log with the account, the machine, the image, the drive, and its SHA-256 where qKVM carried it there |
 | `POST /api/v1/devices/{id}/media/unmount` | admin, a person | `image`* (`image` of `mounted`, as the confirmation named it), `machine`*, `listed` (as for a mount) | the drive is emptied, and the boot order put back where it was set to start from the image from here: `ok`, `note` ("nothing was mounted"; or what is left of the boot order), `mounted` (null). 409 `moved` (as for a mount); 409 `changed` (another image is in the drive now, or the machine is called otherwise: nothing was taken out); 409 `busy`; 502 `another_machine`; the device's. In the activity log as a mount is |
@@ -1779,9 +1977,9 @@ wherever something is written down; `locked`; and the device's own wherever a de
 | `POST /api/v1/export` | admin, a person | `password`* (the account's own, again), `parts`* (of "devices", "actions", "alerts", "wall", and since 0.4.0 "signin": signing in through an identity provider, its client secret only in an encrypted file), `passphrase` (10 characters or more: an encrypted file with the passwords in it; empty: a plain file without them) | the file as `application/json` with a `Content-Disposition` name (`qkvm-<date>.qkvm` or `.json`), and the header `X-QKVM-Not-Opened`: how many saved passwords or texts are not in it because they do not open any more. 401 `bad_password`; 422 `invalid`, `too_large` (more in the wall than a file holds); 503 `locked` |
 | `POST /api/v1/import/read` | admin, a person | `file`* (its text), `passphrase` (of an encrypted one) | what the file holds, changing nothing: `encrypted`, `secrets` (a plain file with passwords in it), `made` (seconds since 1970, 0 where it does not say), `program` (the version that wrote it), `devices` (null where the file has no such part; else each `name`, `host`, `kind`, `group`, `password` (whether one is in the file), `tls`, `open_url`, `new` (this wall would take it), `same_as` (the name of the tile here that is the same device, or empty)), `actions` (null, or each `name`, `kind`, `keys`, `text` (of the new ones; what a button will type is read before it is taken), `enter`, `danger`, `new`), `alerts` (null, or `enabled`, `address` (the file names one), `host` (of that address), `format`, `kinds`, `destinations` (each `kind`, `name`, `host`, `private`; the first is the one `address`, `host` and `format` speak of)), `wall` (null, or `interval`, `update_check`), `signin` (since 0.4.0, there where the file has it: `enabled`, `name`, `issuer`, `client_id`, `password` (whether the client secret is in the file), `roles` (each `group` and the `role` it gives), `anyone`, `domain`, `private`), `left_out` (a sentence for each entry that did not pass). 422 `not_a_file`, `damaged`, `newer`, `passphrase_needed`, `wrong_passphrase`, `too_large` |
 | `POST /api/v1/import` | admin, a person | `file`*, `passphrase`, `take` (which parts, of the five; left out: the file is read and nothing is taken) | what was taken: `devices`, `actions` (how many were added), `alerts`, `wall` (whether they were replaced), `signin` (since 0.4.0, there where it was taken: true; it is taken in switched off), `left_out`. 422 `not_a_file`, `damaged`, `newer`, `passphrase_needed`, `wrong_passphrase`, `too_large`; 503 `locked`; 507 `not_saved` |
-| `GET /api/v1/audit?device=&limit=` | admin | | what the activity log says of one machine (the chapter [Activity log](#activity-log)): `device`* (its `id`; entries written before 0.2.0 named it only, and are found by the name it has now), `limit` (1 to 500, 100 left out; a number beyond either end is taken as that end). `entries` (newest first, at most `limit` of them), `more` (there are older ones than the last), `missing` (null; or `count`, `since` and `why`: entries the wall could not write, and so the log is not whole). Each entry: `time` (seconds since 1970), `event` (a word for what happened: `device_added`, `action`, `action_failed`, `alert`, `live_opened` and the rest; one not met is one added since), `user` (who did it: an account's name, or a token's followed by " (token)"; left out where the wall did it by itself, as an alert), `device` and `device_id` (the machine by its name at the time, and by its id: since 0.2.0); where its event has them, `action` (the action's name, as `POST .../actions` takes it), `error` and `note` (sentences: why it failed, and what else is to be known), `state` and `was` (an alert: the state the machine went into and the one it came from); and an alert of a [watched screen](#watching-a-screen) `watch` (`no_signal` or `unchanged`), `minutes`, `back` (true: it is over) and, where its picture was kept, `picture` (the stamp to ask for it by, below: digits) and `picture_at` (when the wall had that picture, in seconds since 1970). Whatever else an entry holds is as its event writes it. 503 `activity_unavailable` (the log could not be read in time: ask again in a moment); 503 `busy` (read in turns, as the history is: `Retry-After` says when). Without `device` (the whole log), with the log's other parameters, and its download, it is the page's own |
+| `GET /api/v1/audit?device=&limit=` | admin | | what the activity log says of one machine (the chapter [Activity log](#activity-log)): `device`* (its `id`; entries written before 0.2.0 named it only, and are found by the name it has now), `limit` (1 to 500, 100 left out; a number beyond either end is taken as that end). `entries` (newest first, at most `limit` of them), `more` (there are older ones than the last), `missing` (null; or `count`, `since` and `why`: entries the wall could not write, and so the log is not whole; or has not written yet, its disk being slow: `why` then begins with `not written yet`, and asked again in a moment they are there). Each entry: `time` (seconds since 1970), `event` (a word for what happened: `device_added`, `action`, `action_failed`, `alert`, `live_opened` and the rest; one not met is one added since), `user` (who did it: an account's name, or a token's followed by " (token)"; left out where the wall did it by itself, as an alert), `device` and `device_id` (the machine by its name at the time, and by its id: since 0.2.0); where its event has them, `action` (the action's name, as `POST .../actions` takes it), `error` and `note` (sentences: why it failed, and what else is to be known), `state` and `was` (an alert: the state the machine went into and the one it came from); and an alert of a [watched screen](#watching-a-screen) `watch` (`no_signal` or `unchanged`), `minutes`, `back` (true: it is over) and, where its picture was kept, `picture` (the stamp to ask for it by, below: digits) and `picture_at` (when the wall had that picture, in seconds since 1970). Whatever else an entry holds is as its event writes it. 503 `activity_unavailable` (the log could not be read in time: ask again in a moment); 503 `busy` (read in turns, as the history is: `Retry-After` says when). Without `device` (the whole log), with the log's other parameters, and its download, it is the page's own |
 | `GET /api/v1/devices/{id}/alert-picture/{stamp}` | admin | | the picture a screen alert of the machine kept, by the `picture` of the alert's entry (above): `image/jpeg` or `image/png`, with `Cache-Control: no-store`. Only the last alert's picture of each machine is kept, for 30 days, and it goes when the machine leaves the wall. 404 `not_found`; 404 `no_picture` (no longer kept, or never of this machine) |
-| `GET /api/v1/alerts` | admin | | how the wall tells of trouble (the chapter [Alerts](#alerts)): `enabled`, `has_webhook` (an address to send to is saved; it is never shown), `format` ("auto", "json", "ntfy", "slack", "discord"), `offline`, `no_signal`, `problem`, `recovered` (which changes are told), `link` (the wall's own address, for an alert to point at; empty: none), `paused_until` (seconds since 1970 while alerts are paused; else null), `last_sent` (when an alert last went out, or null), `last_error` (why the last one did not, a sentence, or null) |
+| `GET /api/v1/alerts` | admin | | how the wall tells of trouble (the chapter [Alerts](#alerts)): `enabled`, `has_webhook` (an address to send to is saved; it is never shown), `format` ("auto", "json", "ntfy", "slack", "discord"; where the first destination is of another kind, that kind's own name, as "teams" or "gotify"), `offline`, `no_signal`, `problem`, `recovered` (which changes are told), `link` (the wall's own address, for an alert to point at; empty: none), `paused_until` (seconds since 1970 while alerts are paused; else null), `last_sent` (when an alert last went out, or null), `last_error` (why the last one did not, a sentence, or null) |
 | `PUT /api/v1/alerts` | admin | `enabled`*, `webhook` (the address; left out or empty: the saved one is kept), `forget_webhook` (true: the saved one goes), `format`, `offline`, `no_signal`, `problem`, `recovered` (each true where left out), `link` (left out: as it is; empty: none), `private` (since 0.4.0: whether the address may be a private one; left out or null: as it is) | as `GET /api/v1/alerts` answers, as saved. 422 `invalid` (an address alerts are not sent to, a link that is no address of a wall: nothing was changed); 507 `not_saved` |
 | `POST /api/v1/alerts/pause` | admin | `minutes`* (0 to 10080; 0: send again from now) | as `GET /api/v1/alerts` answers. 507 `not_saved` |
 | `POST /api/v1/alerts/test` | admin | | a test alert, sent at once and tried once, to the saved address: as `GET /api/v1/alerts` answers. 409 `no_webhook` (no address is saved); 502 `not_delivered` (the message says what the other end answered) |
@@ -1802,7 +2000,7 @@ In `devices` of `GET /api/v1/wall`:
 | `amt_view` | a PC with Intel AMT's only: which of its three views its tile is in, `health`, `stills` or `live` (`PUT .../view` changes it) |
 | `target` | the machine the tile is at (0.4.0): 32 hexadecimal digits, a mark of the address it is spoken to at and of what it is known by there, which an action and a live picture send back. It changes where an edit puts another machine under the tile, and where what qKVM knows of the machine grows (its certificate or its number first remembered); not with a new name or group. Nothing secret is in it, and nothing can be read out of it |
 | `open_in` | to an operator and an admin, where the machine has any (0.4.0): where else it is opened, by kind, `meshcentral` (the https address of its page on a MeshCentral), `rustdesk` (its RustDesk ID), `rdp` (its Remote Desktop host, and port where it is not 3389), as [Open in](#open-in) says. Plain links: nothing secret is in them |
-| to an admin only | `url`, `custom_open_url`, `username`, `tls` (`pinned`, `system`, `insecure`), `fingerprint`, `has_password`, `alerts`, `fingerbot_strength` (how hard a Fingerbot paired with the KVM presses: `firm` or `light`), `no_signal_minutes` and `unchanged_minutes` (its screen watched: [Watching a screen](#watching-a-screen); 0 is off). The password is never sent to anybody |
+| to an admin only | `url`, `custom_open_url`, `username`, `tls` (`pinned`, `system`, `insecure`), `fingerprint`, `has_password`, `alerts`, `fingerbot_strength` (how hard a Fingerbot paired with the KVM presses: `firm` or `light`), `no_signal_minutes` and `unchanged_minutes` (its screen watched: [Watching a screen](#watching-a-screen); 0 is off), `two_factor` (since 0.6.0: the KVM asks for a two-factor code; false for every other kind). The password is never sent to anybody |
 
 **`can`** says what this machine can be asked: from its driver, and from what the wall last
 found at the device (a power board, several inputs, a light). It is in the wall's answer
@@ -1845,7 +2043,7 @@ guessed at.
 |---|---|
 | `can` | as above, as of this look |
 | `target` | since 0.4.0: the machine this status was found at, as the tile's `target` in the wall says it. Where it is not the `target` of the tile as a client has it, the tile was pointed at another machine since the client fetched the wall: that status is not of the machine it shows, and the wall is fetched again |
-| `state` | `online`, `no_signal` (there, and its computer shows nothing; a server: switched off), `offline`, `auth` (it refuses the saved password), `error` (its certificate changed, it does not sign qKVM in, a server reports a critical fault, and the like: `error.code` says which), `busy` (a JetKVM whose one viewer is somebody else), `connecting` (nothing known yet) |
+| `state` | `online`, `no_signal` (there, and its computer shows nothing; a server: switched off), `offline`, `auth` (it refuses the saved password; since 0.6.0 also, with `error.code` `code_needed`, a KVM that needs a two-factor code, which is no failure: say "Needs a code", the label in `code_states` of `words.json`), `error` (its certificate changed, it does not sign qKVM in, a server reports a critical fault, and the like: `error.code` says which), `busy` (a JetKVM whose one viewer is somebody else), `connecting` (nothing known yet) |
 | `error` | null, or `code` and `message` (the message fit to show) |
 | `last_seen_ago` | seconds since the device last answered; null: never |
 | `video` | `signal` (true or false), `width`, `height`, `fps` |
@@ -1853,7 +2051,8 @@ guessed at.
 | `atx` | `enabled` (a power board, or a server), `power` (the computer is on; asleep counts as on; null where the board does not say, at this look), `hdd`; and on a KVM with the kvmd interface, only where the board is no witness of the power, `note`: `code` and `message` (left out otherwise, as before 0.3.2). `power_led_unwired`: the board says the power light is off while the screen shows a picture, so its power-LED wires are probably not connected (the page says neither *Power on* nor *Power off* then, and why); never on a KVM with several inputs, whose board may be another computer's |
 | `fingerbot` | a KVM's: null, or, where a Fingerbot is paired with it, `battery` (percent; null until it was asked, which is once an hour) and `low` (below 25). Nothing of the computer's power comes from a Fingerbot |
 | `health` | `temp` (the KVM's own, or a server's hottest processor, in degrees Celsius), `cpu`, `mem` (percent) |
-| `about` | `model`, `version`, as the device says them |
+| `about` | `model`, `version`, as the device says them (of a JetKVM: `JetKVM`, or since 0.6.0 `JetKVM Mini` where it says it is one) |
+| `firmware` | since 0.6.0, to an admin only (left out for everybody else): null, or, where the firmware `about` names has publicly known holes, `update_to` (the version to update to, one with none of the holes the list knows, in words where it depends on the model; null where the list knows of none), `how` (a sentence) and `holes`, each `id`, `says` (a sentence), `first` (a sentence: what to do before an update; null where there is nothing), `known_as` (its public names, CVE numbers among them) and `source` (the address of the notice). Null says only that qKVM knows of none for certain |
 | `ports` | null, or `active` (counted from 0) and `list` (each `name`, `signal`) for a KVM with several inputs |
 | `several_inputs` | since 0.4.0, a KVM's: true where it has shown several inputs at the machine its tile is at, kept with the tile across restarts, locks and a certificate trusted anew, also while `ports` is null; let go of once its switch has said at every look for ten minutes that there is none, or when the tile is removed or pointed elsewhere (for an hour after that its switch is asked at every look); true also where qKVM cannot tell yet, until the KVM's switch answers (left out otherwise). Keys and text for it name their input ([Doing something](#doing-something)) |
 | `kind` | said by a JetKVM's and a server's status; a KVM's says neither this nor `picture` (the wall says both for every tile) |
@@ -1874,11 +2073,12 @@ wall takes that server's screen from; else null).
 
 A business PC with Intel AMT (`kind` `amt`) is said as a server is, with no temperatures, fans
 or light (empty, or null), `screen` true where its screen can be had through its KVM (and
-`screen`, `keys`, `text`, `live` and `control` in its `can`), else false with `no_screen` saying
-why, and one more record in `server`, `amt`: `power` (the engine's own number for the power
-state, of which `server`'s `power` is the word, but for *Shutting down*, which `server`'s `power`
-says from the moment the engine takes a shutdown of the wall's until the PC is seen off, while
-the engine itself says nothing of it), `control` (how the engine was set up: "none",
+`screen`, `keys`, `text`, `live` and `control` in its `can`), else false with `no_screen`
+saying why (since 0.6.0 beside a true `screen` too: what the last session tried came to, until
+the next is), and one more record in `server`, `amt`: `power` (the engine's own number for the
+power state, of which `server`'s `power` is the word, but for *Shutting down*, which `server`'s
+`power` says from the moment the engine takes a shutdown of the wall's until the PC is seen
+off, while the engine itself says nothing of it), `control` (how the engine was set up: "none",
 "client", "admin", or null where it did not say), `kvm` ("enabled", "disabled", "mebx" where it
 was switched off in the PC's MEBx, "absent" on vPro Essentials, which has none, or null),
 `consent` (true where a KVM session needs the code the PC shows on its own screen, false, or
@@ -1886,9 +2086,9 @@ null), `listener` (true where the engine's redirection listener is on, which its
 through; false, or null), `session_timeout` (the minutes after which the engine ends a KVM
 session, 0 for never, or null), `make`, `model`, `serial` and `bios` as the engine says them,
 `plain` (true where the wall reaches the engine over plain HTTP), `view` (its tile's view, as
-`amt_view` above: in `health`, `screen` is false and `no_screen` says so, whatever the KVM is like),
-and `shutdown` (since 0.4.0: what may be the matter where a shutdown of the wall's has not come
-about three minutes after the engine took it; else null).
+`amt_view` above: in `health`, `screen` is false and `no_screen` says so, whatever the KVM is
+like), and `shutdown` (since 0.4.0: what may be the matter where a shutdown of the wall's has
+not come about three minutes after the engine took it; else null).
 
 A virtual machine on Proxmox VE (`kind` `proxmox`) is said as a server is: `state` `online` while it
 runs and `no_signal` while it is stopped, `atx.power` the same, no temperatures, fans or light,
@@ -2006,7 +2206,8 @@ nobody), and change with the page: `setup`; `devices` (adding, changing and remo
 whose plain address sends everybody on to HTTPS at the same host is refused 422 `https_only`, with
 `use`, that address, which the page offers and nothing takes by itself; but for an edit with
 `force` that leaves its address, kind, certificate check, user name and password as they are,
-saved as any other),
+saved as any other; since 0.6.0 with `two_factor`, whether the KVM asks for a two-factor code, as it was
+where it is left out, and `code`, used once where qKVM has no session on it: 422 `code_needed` without one),
 `devices/{id}/certificate` and `devices/{id}/trust` (since 0.4.0 with `target` as for an action, in the address and in the
 body: 409 `machine_changed`, nothing shown or pinned, where the tile is at another machine by then), `devices/{id}/kvm` (switching a PC's Intel AMT
 KVM on or off on its engine, `{"on": true}`, and since 0.4.0 `target` as for an action: 409 `machine_changed`, nothing
@@ -2018,7 +2219,7 @@ tailnet that is there was not asked); `netbird` (NetBird's management API, `{"ur
 [Over Tailscale or NetBird](#over-tailscale-or-netbird) says: its token is taken and never handed back); `proxmox` (`proxmox/guests`, `{"url",
 "username", "password"}`: the virtual machines an API token may see on a Proxmox, to pick from when
 adding them, and `named`, the one an address names by its ID); `actions` (saving one);
-`users`; `security`; `recovery`; `oidc` (signing in through an identity provider, as
+`users` (an account; `devices` and `groups` say what it may see, as for a token); `security`; `recovery`; `oidc` (signing in through an identity provider, as
 [Sign in with an identity provider](#sign-in-with-an-identity-provider) says: `oidc` itself, its settings, whose client
 secret is taken and never handed back; `oidc/logout`, which signs out every browser the provider signed in; and three that
 take nobody, `oidc/offer` for the sign-in page's button, `oidc/begin` for its press, and `oidc/callback`, the way back from
@@ -2039,6 +2240,14 @@ above: `q`, `kind`, `before`, `since`, `until` and `user`, the whole log without
 for it), and `take` sent to `import/read`, which is checked as for an import and not heard. A
 program written against them is written against this version. Their codes are in `words.json` all
 the same.
+
+**An edit does not lift a limit it says nothing of.** Since 0.6.0 what is left out of these stays as it was:
+`devices` and `groups` of an account and of an alert destination; `enabled`, `minimal`, `events`, `least` and the
+three `quiet_` fields of a destination; `domain` of `oidc`; `danger` of a saved action. (Before, an edit that left
+out `devices` and `groups` made the account or the destination one for every KVM.) To lift one, say so: `devices` as null is every
+KVM, `events` as null every event, `domain` as "" any address. `groups` named without `devices` adds them to the
+single KVMs an account or a destination has; to one that is for every KVM it says that these groups alone are
+meant, as when it is made.
 
 ## Clients and versions
 
@@ -2061,7 +2270,8 @@ next, and says the same things the page says.
   `can` shows the right buttons for it without having heard of it.
 - **The words are one file.** `words.json`, in the source at `qkvm/static/words.json` and
   served by every wall at `/static/words.json`, holds the states and what the page says for
-  each (`states`; and `server_states`, for a server, whose "no signal" is "powered off"), a
+  each (`states`; and `server_states`, for a server, whose "no signal" is "powered off"; since 0.6.0 also
+  `code_states`, by the code of the trouble, read before both: `code_needed` is "Needs a code"), a
   device's trouble by its code and the state a tile shows it under (`codes`), every code the
   wall refuses a request with and the statuses it comes with (`refusals`), the kinds of
   device and their names (`kinds`), and the words of `can` with a label for each. The page
@@ -2263,6 +2473,11 @@ Who signed in, changed what, and did what to which machine: *Settings > Activity
   that which fails (a file held open by another program, on Windows) is taken up again at the
   next entry, from where it stopped, and no other file goes. A line cut off by a power cut is
   ended before the next entry, which is not lost with it.
+- **What is not in the log is said.** While the disk is slow, entries wait in memory: the page, a
+  machine's history and a check say how many are *not written yet*, and a download is refused
+  until they are. Those a full disk refused are counted as missing, and a download that cannot
+  say so itself yet has `-incomplete` in its name. A stop waits 15 seconds at the most: the log
+  of qKVM then says how many entries are lost, and from when to when.
 - **How much is kept:** 50 MB, in ten files of 5 MB. A busy wall (64 machines with alerts
   on, three people working at them: live views, keyboards taken, actions, sign-ins, some 1,200
   entries a day) writes about 190 kB a day: 50 MB is some nine months of it. An entry is 90 to
@@ -2335,10 +2550,11 @@ Who signed in, changed what, and did what to which machine: *Settings > Activity
   minute of an address and ten a minute in all; the next one says with `unsaid` how many were left
   out), refused because too many are under way (`full`, one a minute), let in or turned away; every change of the
   settings, accounts, tokens, machines and saved actions; every action on a machine, and one
-  that failed; a live view opened and ended, with how long it was open; keyboard and mouse
+  that failed; a two-factor code typed for a KVM, taken or not (`code_taken`, `code_refused`), never the code; a live view opened and ended, with how long it was open; keyboard and mouse
   taken, taken over and given back; a server's console opened, or asked for and not had;
   alerts (one of a [watched screen](#watching-a-screen) with `watch`, `minutes`, `back` where it
-  is over, and `picture` and `picture_at` where a picture was kept); a file of the wall exported or taken in, and a download of this log with what it was
+  is over, and `picture` and `picture_at` where a picture was kept; one of a KVM that needs a two-factor code with
+  `code`, `code_needed`); a file of the wall exported or taken in, and a download of this log with what it was
   of. Never a password, a key pressed, or a text that was typed. An account's live views write
   120 entries an hour at the most, and the next one says how many were left out: two entries a
   view, a script opening lines in a loop would otherwise push out of the log what was done
@@ -2419,7 +2635,8 @@ Who signed in, changed what, and did what to which machine: *Settings > Activity
   (`--audit-syslog`): what a collector keeps is the head of every line. And an alert destination
   with *Daily seal of the activity log* ticked (not offered for PagerDuty, where every event
   opens an incident) is sent, ten minutes after each start and then once a day (within a pause
-  too; in its quiet hours, when they end), a message that is no trouble: `qKVM activity log seal: line N head H`,
+  too; in its quiet hours, when they end), a message that is no trouble: `qKVM activity log seal: line N head H`
+  (the first line of the message, where other changes go with it),
   through the alerts' own way out, with no secret in it and nothing of what the log says. With
   those heads kept elsewhere, even a log written anew with the key shows.
 - **Check the log** (*Settings > Activity*, beside the downloads) reads the files through on the
@@ -2474,7 +2691,7 @@ Who signed in, changed what, and did what to which machine: *Settings > Activity
   writes it, `night script (token)`; in any case),
   `since` and `until` (seconds since 1970), `before` (older than this: the next page),
   `limit` (1 to 500, 100 left out) answers `entries` (newest first, as written), `more`, and
-  `missing` (entries that could not be written, or null). `GET /api/v1/audit/export` takes the
+  `missing` (entries that could not be written, or are not yet, or null). `GET /api/v1/audit/export` takes the
   same but `before` and `limit`, and `format` (`csv` or `jsonl`), and answers the file with its
   `Content-Length`, or 503 `activity_unavailable` or `busy`, 507 `not_saved`. `POST
   /api/v1/audit/check` checks the chain and answers `running`, `said` and `result` (`intact`,
@@ -3976,6 +4193,10 @@ taken as `docker-compose.yml` takes it, and updated with `docker compose -f <the
   computer under load can, counts only when three do so in a row). The tiles whose pictures qKVM makes itself (JetKVMs,
   servers, PCs with Intel AMT, VNC servers, Proxmox guests) say why (`no_video`), and so does
   `qkvm.log`, once.
+  On Windows qKVM copies its video libraries to the temporary folder for this, some 120 MB, with
+  the first picture after its start, and removes the copy as it stops. Where that fails (the disk
+  is full, or a virus scanner keeps one of the files to itself), it takes away what it had copied
+  and tries again after 10 seconds, after a minute, and then every five minutes.
 - **Carrying on after a restart:** qKVM opens the saved device passwords itself at start, and
   goes on watching, alerting and answering a collector without anybody signing in. A browser
   that signed in with *Keep this browser signed in for 30 days* stays signed in across the
@@ -4157,8 +4378,8 @@ for your password again.
 ### Which versions get fixes
 
 - **Before 1.0, only the newest release gets fixes**, security fixes too: they come as the next
-  release (0.4.1, 0.4.2, or 0.5.0), and nothing is carried back to an older line, so that the
-  program can move fast. An older release gets none: update (it is made to be easy, below).
+  release (after 0.6.0 that is 0.6.1 or 0.7.0), and nothing is carried back to an older line, so
+  that the program can move fast. An older release gets none: update (it is made to be easy, below).
 - **Long-term support starts with 1.0**: from then on some minor versions are kept with
   security fixes for a stated time while newer ones come out, as large projects keep their
   long-term-support releases. Which ones, and for how long, is said here when 1.0 comes.
@@ -4168,13 +4389,16 @@ for your password again.
   which every wall that checks for updates shows with its **Update** button. Watch the
   repository's releases or advisories on GitHub to hear of them without a wall.
 - **An update works from every release of the minor version before it** and of its own: in
-  place, with pip or by a new image (to 0.4.x: from 0.3.0 on). From an older release, go to the
-  newest release of each minor version between first (from 0.2.2: to 0.3.2, then on). What
-  those releases saved (settings, the vault, exports) is carried over by the program itself,
-  and a test opens a data folder made by the newest release of the minor version before.
+  place, with pip or by a new image. To 0.6.0 it works from every release from 0.3.0 on. From an
+  older release, go to the newest release of each minor version between first (from 0.2.2: to
+  0.3.2, then on). What those releases saved (settings, the vault, exports) is carried over by
+  the program itself, and a test opens a data folder made by the newest release of the minor
+  version before.
 - **Going back to the release an update came from** (by itself, where the new version does not
   start, or with `qkvm --roll-back`) finds what that release saved. What only the newer version
-  has (a second alert destination, say) it does not see.
+  has (a second alert destination, say) it does not see. A release before 0.6.0 sends a KVM that
+  asks for a two-factor code its password alone, and its tile says *Login rejected*: the password
+  is right, so leave it as it is, or take that KVM off the wall before you go back.
 
 There is no promise of a response time; see [Security](SECURITY.md) for how to report a problem.
 
@@ -4381,9 +4605,17 @@ at its word. `stop` and `restart` leave one small file there, which the running 
 up. That is also the whole of who may stop qKVM: **whoever can write to its data folder**,
 and whoever can write there can change its files as well. Keep the
 folder writable by the account qKVM runs as and by nobody else; qKVM says so at start when it
-is not, with what to do, and runs no update from a folder others may write. What qKVM makes
-is yours alone from its first moment: on Windows the data folder, `<data folder>.keys` beside
-it (where the storage key is kept), the key and every file it writes in them are yours,
+is not, with what to do, and runs no update from a folder others may write. The folders above
+it count as well: who may write one of them can put another in the data folder's place. On Linux
+and macOS every start names those that others may write or another account owns, with what to do
+(`chmod go-w`, or `chmod +t` where others have to go on writing there), and starts all the same.
+On Windows nothing is asked of you for them: an installed update runs from the very folder that
+was looked at. (Where a link or a mapped drive leads to the data folder, that is the folder's
+own path, and an update is installed and run only where that is short enough for Windows, some 150
+characters; the update and every start say so where it is not, with what to do: with qKVM stopped,
+move the folder to a shorter path, and `<data folder>.keys` with it, under the new name.) What
+qKVM makes is yours alone from its first moment: on Windows the data folder, `<data folder>.keys`
+beside it (where the storage key is kept), the key and every file it writes in them are yours,
 SYSTEM's and the Administrators'. A folder it finds is used as it is found and never changed,
 by any command, on Windows as on Linux (made elsewhere, on another drive say, or reached
 through a junction): every start says what it lets others do, with the line that changes it,
@@ -4717,7 +4949,11 @@ tested with.
   stand-in only. Which virtual machine has the number is asked a moment before the command or the
   console it decides (one request before it): a guest deleted and another made with its number in
   that moment is not told apart.
-- KVMs with two-factor login enabled are not supported.
+- A KVM with two-factor login on is signed in to by a code that a person types
+  ([A KVM that asks for a two-factor code](#a-kvm-that-asks-for-a-two-factor-code)): after a restart of
+  qKVM its tile shows nothing until somebody did. This was built from PiKVM's published source
+  and tried against a stand-in of it only. A GL.iNet KVM set to have each sign-in approved on its
+  own screen is not supported.
 - qKVM itself has been run on Windows 11 and on Linux (Debian 13 and Ubuntu 24.04, as a
   service and in a container; amd64, and arm64 in a container), with Python 3.11 to 3.14.
   macOS has no verified native-video sandbox in this candidate. Native-video paths
@@ -4777,6 +5013,12 @@ tested with.
   service: turned on in *Settings > Alerts*, and a test alert shown by the page's worker. Safari,
   Firefox, Edge and the browsers of phones were not tried; on an iPhone the wall's certificate has
   to be one it trusts.
+- *Alerts to Google Chat, Matrix, Pushover and Gotify, and mail through Microsoft 365,* were built
+  from what the makers publish of their services and tried against stand-ins: none was sent through
+  the real services yet, nor by an application of a real Microsoft tenant. *Send test* shows what
+  yours answers.
+- *A JetKVM Mini* is told from a JetKVM by what it says of itself, as JetKVM's published source has it.
+  No real one was tried.
 - *Virtual media of a server* was built from the standard's VirtualMedia (v1.7) and the remote
   media actions AMI documents for its MegaRAC, against a stand-in that reads the image back from
   the wall over a real connection as a controller does, and tried on three real AMI boards of
@@ -4913,10 +5155,19 @@ python tools/under_load.py --late 10:0 --repeat 20 -- tests/test_jetkvm.py      
 Such a test waits for what it means instead of a moment of the clock; where the time is a limit of
 the program's, it stays, and the test measures it with the program's own clock.
 
-An update is tried on a data folder the released version before it made: `tests/fixtures/data-0.3.2.tar`,
-made by 0.3.2 as published, run as a person runs it, with accounts, devices, alerts, history and
-an export (`tools/make_0_3_2_data.py` says how; every name and secret in it is made up for it).
-`tests/test_a_data_folder_of_0_3_2.py` opens it with the version of today; with
+An update is tried on data folders the versions before it made, `tests/fixtures/data-<version>.tar`:
+each made by that version, run as a person runs it, with accounts, tokens, a machine of every kind,
+alert destinations, history, an export and a backup; every name and secret in them is made up for
+them. They hold storage keys, so they stay with the maintainers, and their tests are skipped
+without them. `tools/make_a_data_folder.py` makes one, from the source of 0.4.2 or any version after
+it, and `tests/test_a_data_folder_of_the_releases_before.py` opens it with the version of today: the
+accounts sign in, every kind of machine is reached with the password saved then, every secret opens
+as what was typed, and the history, the activity log and the settings are what they were. A new
+version's folder is made when it is out, and its number added to that test's `RELEASES` and to
+what `tools/export_public.py` keeps back.
+
+0.3.2's folder has a script and a test of its own (`tools/make_0_3_2_data.py`,
+`tests/test_a_data_folder_of_0_3_2.py`), for what only it needs; with
 `QKVM_RELEASED_0_3_2` naming the released 0.3.2's source, it also starts that 0.3.2 again on the
 folder afterwards, as a person who goes back would.
 

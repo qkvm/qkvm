@@ -20,6 +20,7 @@ import sys
 import unicodedata
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Generator, Iterator
 from dataclasses import MISSING, asdict, dataclass, field, fields
 from pathlib import Path
@@ -139,6 +140,9 @@ class DeviceRecord:
     # is first seen (DeviceManager._several), emptied by the change that points the tile at another machine
     # (DeviceManager._install). (A record of 0.3.2 has none.)
     several_inputs_at: str = ""
+    # A KVM that kvmd runs on, whose own login asks for a two-factor code (devicecode.py): its password is never sent alone, and
+    # a person types the code where qKVM holds no session on it. (A record of 0.5.0 has none; another kind's is never set.)
+    two_factor: bool = False
 
 
 FINGERBOT_STRENGTHS = ("firm", "light")  # (what fingerbot_strength may be; anything else in a file is taken as the first)
@@ -336,6 +340,9 @@ class DestinationRecord:
     # Told the activity log's head once a day (0.4.0, chain.py: kept there, it shows a later rewrite of the log), quietly; never
     # where it is PagerDuty, whose every event opens an incident.
     log_seal: bool = False
+    # What was said of the end of its client secret (0.6.0, Microsoft 365: m365.said_of), so that a start neither loses a notice
+    # nor says one again. The wall's own: not in an exported file. {}: nothing yet, and for every other kind.
+    end_said: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -961,8 +968,14 @@ class Store:
             self.recovered_from = aside
         self.save()
 
-    def snapshot(self) -> dict[str, Any]:
-        """Everything that gets saved, copied into plain data. Quick, and safe to hand to another thread."""
+    def snapshot(self, **coming: Any) -> dict[str, Any]:
+        """Everything that gets saved, copied into plain data. Quick, and safe to hand to another thread. `coming`: parts of it
+        (destinations=, alerts=) as a change that is written down before it is in force will have them. The settings in memory
+        are left as they are, for whoever looks at them from a thread meanwhile."""
+        if coming:
+            then = copy.copy(self)
+            vars(then).update(coming)
+            return then.snapshot()
         beyond = copy.deepcopy(self._beyond)  # what a later version wrote and this one does not know: carried along (see _beyond)
 
         def things(part: str, records: list[Any]) -> list[dict[str, Any]]:
@@ -1656,6 +1669,29 @@ class Sealing:
     at: float = field(default_factory=time.time)  # when it was asked for: its time, as an entry's is when it is given
 
 
+# Why entries are missing from a reading of the log that the writer has only not come to yet (`missing`, see AuditLog.short_of).
+# The page knows by these first words, up to the colon, that they are not lost (static/app.js, logShort).
+NOT_YET = "not written yet: the disk or the computer is slow just now"
+
+
+@dataclass(frozen=True)
+class Behind:
+    """Entries given to the activity log's writer that it has not written yet: how many, and when the first and the last of
+    them were made."""
+
+    count: int
+    since: float
+    until: float
+
+    def said(self) -> str:
+        """How many and from when to when, and nothing of what they hold: the beginning of a sentence."""
+        first, last = (time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(at)) for at in (self.since, self.until))
+        if self.count == 1:
+            return f"1 entry of the activity log, made at {first},"
+        return f"{self.count} entries of the activity log, made from {first} to {last},"
+
+
+FLUSH_WITHIN = 5.0  # seconds whoever reads the log waits for what was given before it
 SEAL_EVERY = 3600.0  # seconds after a seal after which one is written again, where anything was written since
 
 
@@ -1721,6 +1757,9 @@ class AuditLog:
         self._waiting: queue.Queue[str | Sealing | None] = queue.Queue()  # (None: the writer ends there, see close)
         self._writer: threading.Thread | None = None
         self._starting = threading.Lock()
+        # What was given and is not written yet, in its order: its number, and when it was made (None: a seal, which nobody made).
+        self._given = 0
+        self._behind: deque[tuple[int, float | None]] = deque()
         self.key = key
         # The writer's: where the chain stands, (number, head) of the last line of it in the file; None until it has looked
         # (`_begin`), and again where a write may have been cut short (it looks again before the next).
@@ -1740,11 +1779,13 @@ class AuditLog:
     def write(self, event: str, ip: str, **detail: Any) -> None:
         if chain.FIELD in detail:
             detail["chain_"] = detail.pop(chain.FIELD)  # (the chain's own field is the writer's alone)
-        line = json.dumps({"time": time.time(), "event": event, "ip": ip, **detail}) + "\n"
-        self._give(line)
+        now = time.time()
+        self._give(json.dumps({"time": now, "event": event, "ip": ip, **detail}) + "\n", now)
 
-    def _give(self, item: str | Sealing) -> None:
+    def _give(self, item: str | Sealing, made: float | None = None) -> None:
         with self._starting:  # (with the writer's end, see close: an entry is never left behind a writer that has ended)
+            self._given += 1
+            self._behind.append((self._given, made))
             self._waiting.put(item)
             if self._writer is None:
                 self._writer = threading.Thread(target=self._write_on, name="activity-log", daemon=True)
@@ -1767,7 +1808,8 @@ class AuditLog:
 
     def close(self, within: float = 5.0) -> None:
         """What was given is written, and the writer's thread ends: waited for `within` seconds at the most (a disk that
-        does not answer does not hold whoever closes it). An entry given after this starts one again, as the first did.
+        does not answer does not hold whoever closes it: what is left then is said where the program ends, see left_behind).
+        An entry given after this starts one again, as the first did.
 
         For a wall that ends (its listeners closed, and opened anew where the network settings changed): one ended in a
         test went on waiting for an entry that never came, a thread for every wall, some 1,400 in one run of the tests."""
@@ -1798,6 +1840,8 @@ class AuditLog:
             except Exception:  # whatever goes wrong with one entry, the ones after it are written
                 pass
             finally:
+                with self._starting:
+                    self._behind.popleft()
                 if isinstance(item, Sealing):
                     item.done.set()
                 self._waiting.task_done()
@@ -2207,8 +2251,8 @@ class AuditLog:
         the lines are in (the outside review of 0.4.0, M3: after a start over a log cut back and turned round, the check said
         lines out of their order and nothing of where the wall had come to). `walk` is made by whoever asks (its key, the heads
         kept outside), and may be looked at while this runs (how far it is: walk.verdict.entries). CheckHalted where `halt`
-        is set meanwhile."""
-        self.flush()
+        is set meanwhile. What the log is short of (short_of) is a note of the verdict: nothing wrong with the chain."""
+        short = self.short_of(self.flush())
         if walk.own is None and self.head is not None:
             walk.own = self.head
         if walk.kept is None and self.held is not None:
@@ -2221,13 +2265,57 @@ class AuditLog:
                 walk.take(entry)
         finally:
             reading.close()
-        return walk.end()
+        verdict = walk.end()
+        if short is not None:
+            entries = "1 entry is" if short["count"] == 1 else f"{short['count']} entries are"
+            verdict.notes.insert(0, f"{entries} not in the log, and so not in this check ({short['why']})")
+        return verdict
 
-    def flush(self, within: float = 5.0) -> None:
-        """Wait until what has been given so far is written, though not for ever."""
-        deadline = time.monotonic() + within
-        while self._waiting.unfinished_tasks and time.monotonic() < deadline:
+    def flush(self, within: float | None = None) -> Behind | None:
+        """Wait until what has been given so far is written, though not for ever: None where all of it is, else what is not
+        yet. (Entries wait behind a seal, which is written through to the disk: as long as that takes, nothing given since is
+        in the files.) Whoever reads the log after this says so (short_of): entries were left out of the page, a download and
+        a check, and nothing said that they were."""
+        deadline = time.monotonic() + (FLUSH_WITHIN if within is None else within)
+        with self._starting:
+            given = self._given
+        while time.monotonic() < deadline:
+            with self._starting:
+                if not self._behind or self._behind[0][0] > given:
+                    return None
             time.sleep(0.005)
+        return self.behind(given)
+
+    def behind(self, given: int | None = None) -> Behind | None:
+        """What is given and not written, as it is now (of the first `given` ones only, where that is said). Waits for nothing."""
+        with self._starting:
+            made = [at for number, at in self._behind if at is not None and (given is None or number <= given)]
+        return Behind(len(made), min(made), max(made)) if made else None
+
+    def short_of(self, behind: Behind | None) -> dict[str, Any] | None:
+        """What a reading of the log is short of, as `missing` says it: the entries that could not be written since the program
+        started, and those not written yet as it began (`behind`, as flush answered). None: nothing."""
+        if behind is None:
+            return self.missing
+        lost = self.missing
+        if lost is None:
+            return {"count": behind.count, "since": behind.since, "why": NOT_YET}
+        return {"count": lost["count"] + behind.count, "since": min(lost["since"], behind.since), "why": f"{lost['why']}; {behind.count} of them {NOT_YET}"}
+
+    @property
+    def hole_unsaid(self) -> bool:
+        """Whether entries could not be written and the log does not say so itself yet (a "log_gap", written before the next
+        entry the disk takes): a copy of it made now would not say it either."""
+        return self._unsaid > 0
+
+    def left_behind(self) -> bool:
+        """(Where the program ends, after close.) What the disk has not taken by now goes with the program: said in the
+        program's own log, and whether there was any. Waits for nothing: how long a stop waits for the disk is over."""
+        behind = self.behind()
+        if behind is None:
+            return False
+        log.error("%s %s not written before qKVM ended, and %s lost", behind.said(), *(("was", "is") if behind.count == 1 else ("were", "are")))
+        return True
 
     def tail(self, limit: int, wanted: Callable[[dict[str, Any]], bool] | None = None) -> list[dict[str, Any]]:
         """The newest `limit` entries, newest first. `wanted`: only those it says yes to."""

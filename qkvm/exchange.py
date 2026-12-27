@@ -34,7 +34,7 @@ from cryptography import x509
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives import serialization
 
-from . import alerts, destinations, egress, oidc, open_in, screens
+from . import alerts, destinations, egress, m365, oidc, open_in, screens
 from .amt import at_its_port
 from .kvm import KEYS, MAX_TEXT, POWER_KEY_REFUSED, names_the_power_key
 from .store import AMT_VIEWS, FINGERBOT_STRENGTHS, ROLES, DestinationRecord, Store, as_a_line, device_url, jetkvm_machine_from_before, machine_from_before, sealed_for
@@ -93,6 +93,7 @@ class Device:
     unchanged_minutes: int = 0  # ...and minutes with a screen that looks the same
     amt_view: str = "stills"  # a PC with Intel AMT: which of its three views its tile is in (store.AMT_VIEWS)
     open_in: dict[str, str] = field(default_factory=dict)  # where else it is opened (open_in.py), each checked; 0.4.0
+    two_factor: bool = False  # a KVM whose own login asks for a two-factor code (devicecode.py); 0.6.0. Never a code, nor a session
 
 
 @dataclass(frozen=True)
@@ -220,6 +221,8 @@ def gather(store: Store, vault: Vault, what: set[str], secrets: bool, not_opened
                 "machine": device.machine if _IDENT.fullmatch(device.machine) else "",
                 # (0.4.0. Only where it has any: a file of a wall without them is as before. Each as it is shown, checked again.)
                 **({"open_in": links} if (links := open_in.kept(device.open_in)) else {}),
+                # (0.6.0. Only where it is so, likewise: a version before tries the password alone, which the KVM refuses.)
+                **({"two_factor": True} if device.two_factor is True and device.kind == "kvmd" else {}),
             }
             for device in store.devices
         ]
@@ -581,6 +584,10 @@ def _devices(said: Any, left_out: list[str]) -> list[Device]:
             # (And a JetKVM's, from a file of 0.2.0 or before, which kept none for a JetKVM: its number, as at an upgrade.)
             machine = jetkvm_machine_from_before(kind, ident, machine)
             links = _links(entry.get("open_in"))
+            two_factor = entry.get("two_factor")
+            if two_factor is not None and not isinstance(two_factor, bool):
+                # (Not taken as "no": the password would go out alone, to a KVM that may count that as a wrong sign-in.)
+                raise ValueError("whether it asks for a two-factor code is not said in a way this version knows")
             device = Device(
                 name=name or urlsplit(url).netloc[:80],  # (no longer than a name may be, as the form names one that is added without a name)
                 url=url,
@@ -599,6 +606,7 @@ def _devices(said: Any, left_out: list[str]) -> list[Device]:
                 **watches,
                 amt_view=view if kind == "amt" else AMT_VIEWS[0],
                 open_in=links,
+                two_factor=two_factor is True and kind == "kvmd",
             )
         except ValueError as ex:
             left_out.append(f"Device {number}: {ex}")
@@ -697,6 +705,8 @@ def destination_record(one: dict[str, Any], made_id: str, where: dict[str, str],
     )  # fmt: skip
     record.devices = None if one["devices"] is None else [where[url] for url in one["devices"] if url in where]
     record.secret = vault.encrypt(json.dumps(one["secrets"]), sealed_for(made_id))
+    if record.kind == "m365":
+        record.end_said = m365.said_of(None, str(record.config["secret_expires"]))  # (this wall's own: it begins here)
     return record
 
 

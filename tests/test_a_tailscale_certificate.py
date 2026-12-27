@@ -15,7 +15,6 @@ import json
 import socket
 import ssl
 import sys
-import threading
 import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -34,6 +33,7 @@ from qkvm import cli, tailcert, tailnet, update, vault
 from qkvm.core import Core
 from qkvm.server import create_app
 from qkvm.tlscert import ensure_certificate
+from tests import ServerThread
 from tests.test_wall import an_authority, port_to_listen_on, usage, wall
 
 NAME = "wall.tail0test.ts.net"
@@ -404,13 +404,9 @@ def test_the_name_is_served_tailscales_certificate_and_the_rest_the_walls_own_an
     port = listening.getsockname()[1]
     config = uvicorn.Config(hello, **cli.served_as(core, str(own_cert), str(own_key)), log_level="error", lifespan="off")
     server = uvicorn.Server(config)
-    serving = threading.Thread(target=lambda: server.run(sockets=[listening]), daemon=True)
-    serving.start()
+    serving = ServerThread("the server", lambda: server.run(sockets=[listening]), lambda: server.started)
     try:
-        deadline = time.monotonic() + 20
-        while not server.started:
-            assert time.monotonic() < deadline and serving.is_alive(), "the server did not start"
-            time.sleep(0.05)
+        serving.start()
         own = x509.load_pem_x509_certificate(own_cert.read_bytes())
         first = leaf_of(holder.held.pem) if holder.held else None
         assert shown(port, NAME) == first

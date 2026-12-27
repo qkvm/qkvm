@@ -23,6 +23,7 @@ from packaging.version import Version
 
 from qkvm import about, conformance, kvm, live, server, update, vault
 from qkvm.tlscert import ensure_certificate
+from tests import PREPARING
 from tests.fake_amt import AmtState, FakeAmt
 from tests.fake_jetkvm import FakeJetKvm, JetState
 from tests.fake_kvm import FakeKvm, FakeState
@@ -288,7 +289,7 @@ def test_a_wall_over_https_is_checked_only_with_a_certificate_it_trusts(tmp_path
         wall.url = wall.url.replace("http://", "https://")
         client = httpx.Client(base_url=wall.url, headers={"X-QKVM": "1"}, verify=str(cert), timeout=10)
         wall.clients.append(client)
-        assert client.post("/api/v1/setup", json={"password": "correct horse battery"}).status_code == 200
+        assert client.post("/api/v1/setup", json={"password": "correct horse battery"}, timeout=PREPARING).status_code == 200
         secret, file = token(client, tmp_path, "viewer")
         code, report = checked(wall.url, "--token-file", str(file))  # (its own certificate, which nothing else vouches for)
         assert code == 2 and "certificate" in report and secret not in report, report

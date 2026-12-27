@@ -1,5 +1,139 @@
 # Changes
 
+## 0.6.0
+
+Alerts to Pushover, Gotify, Matrix and Google Chat, and by mail through Microsoft 365. KVMs that ask for a two-factor
+code can be added. An admin is told of KVM firmware with publicly known holes. Upgrade with
+`pip install --upgrade qkvm` or `docker pull qkvm/qkvm:0.6.0`; from 0.3.0 on, the app's own update installs it in place.
+0.6.0 needs the same libraries as 0.5.0. If a script of yours edits accounts or alert destinations, read the first line
+of *Fixed*.
+
+### Added
+
+- **Alerts to Google Chat, Matrix, Pushover and Gotify**, under *Settings > Alerts > Add destination*. They follow the
+  rules of the other kinds: events, severity, quiet hours, reminders, *Send test* and the log. Pushover and Gotify are
+  sent high priority for an error and for what is critical, and normal for the rest; Pushover's emergency priority is
+  never used. Google Chat's webhooks need a Google Workspace account. A Matrix message is not encrypted, in an
+  encrypted room either.
+- **Alerts by mail through Microsoft 365.** Microsoft switches off sign-in with a password for SMTP in stages from the
+  end of January 2027. The new kind *Email (Microsoft 365)* needs none: an application of your tenant sends by
+  Microsoft Graph, and may send from one mailbox only. The guide has an administrator's steps, under *Mail through
+  Microsoft 365*. An application's client secret ends one day: qKVM says so 30, 14, 7, 3 and 1 days before and on the
+  day, by mail and in the activity log.
+- **KVMs with two-factor login**: a PiKVM, a GL.iNet Comet, and others whose software is made from PiKVM's. Tick *This
+  KVM asks for a two-factor code* when you add or edit the KVM, and type the code its app shows. The code is sent once
+  and kept nowhere, and the password is never sent without one. qKVM keeps the KVM's session in memory only: after a
+  restart of qKVM or of the KVM its tile says *Needs a code*, and any operator or admin who has the KVM signs the whole
+  wall in to it. Five codes that a KVM did not take within ten minutes, and qKVM sends it no more for a while. The
+  activity log says whose code went out and what came of it.
+- **Firmware with publicly known holes.** Where the version a machine gives has some, its *Actions* box tells an admin:
+  what to do until it is updated, the version to update to, and each hole with a link to its notice. It covers GL.iNet
+  Comets, PiKVM, JetKVM, HPE iLO 4 to 7, Dell iDRAC and Intel AMT. The list comes with qKVM and is as new as your
+  qKVM; nothing is asked on the internet. No note does not mean no hole.
+- **The API:** `POST /api/v1/devices/{id}/code`; the codes `code_needed` and `code_refused`; `two_factor` in an add, an
+  edit and, for an admin, the wall; `firmware` in a machine's status, for an admin; `note` in the answer to an add; and
+  `Retry-After` where an add or an edit is refused because no code may be sent yet. Nothing of before changes, but for
+  the first line of *Fixed*.
+
+### Changed
+
+- **What the wall says of itself comes first in an alert of many changes:** the activity log's daily seal, a client
+  secret that ends and a backup that failed are named before the machines, and never only counted.
+- **A JetKVM Mini is called one**, where it was called a JetKVM.
+- **A start looks at the folders above the data folder too.** On Linux and macOS it names one that others may write or that
+  another account owns, with what to do, and starts all the same. On Windows an installed update now runs from the very
+  folder that was looked at, for as long as it runs; that part comes with `pip` or a new installation of 0.6.0, not with the
+  app's own update. Where a link or a mapped drive leads to the data folder, the folder's own path has to be short enough for
+  that, some 150 characters: where it is longer no update is installed or run, and qKVM says so, with what to do.
+
+### Fixed
+
+- **An edit over the API no longer lifts a limit it says nothing of.** A script that edited an account or an alert
+  destination and left out `devices` and `groups` made it one for every KVM, with nothing said (accounts since 0.2.0,
+  destinations since 0.4.0). What is left out stays as it was now. The same holds for a destination's `enabled`,
+  `minimal`, `events`, `least` and quiet hours, for the email domain of the identity provider, and for the question
+  before a saved action. The page always sends every field and was right. What was opened so stays open: if a script of
+  yours makes such edits, look under *Settings > Accounts* and *Settings > Alerts* for one that says all KVMs and
+  should not, and edit it.
+- **The activity log says so where it is short of entries because the disk is slow.** They were left out of the page, a
+  download and a check with nothing said, and could be lost the same way when qKVM was stopped. The page, a machine's
+  history and a check now say how many are not written yet, and a download is refused until they are. A stop that leaves
+  some behind says in the log of qKVM how many are lost, and from when to when.
+- **On Windows, keys and mouse movements to a KVM that was added by its host name are sent at once.** Each could wait
+  until the KVM had confirmed the one before it.
+- **A power button's press that never reached the KVM is no longer said to have perhaps pressed**, the power board's or
+  the Fingerbot's. A KVM ends a connection that was idle for a while. A press sent in that very moment did nothing, but
+  qKVM said that it may have pressed, and kept the button back for a while. Each press goes out on a new connection now.
+- **On Windows the wall no longer stands still for a moment when a KVM at an `http://` address is added or saved.** Pictures
+  and keys of all machines waited for a quarter of a second, longer on a busy computer.
+- **An alert whose service asks for an impossibly long wait is tried again**, after ten minutes at the most, instead of
+  being given up on.
+- **A new address for alerts that fails from its first alert is in the activity log**, where the address before it was
+  failing too. Nothing was written of it, and the list showed it as failing before anything was sent there.
+- **Find KVMs on my network also says it where it had no connection left to look for a VNC server.** Such an address
+  looked like one with nothing there.
+- **A search on Windows with Python 3.13 or newer no longer writes that qKVM stood still when it did not.** It was in the
+  program's log only; what the search found was right.
+- **On Windows, video that cannot start no longer fills the disk.** qKVM copies its video libraries to the temporary folder
+  with the first picture. Where that failed (a virus scanner kept one of the files, or the disk was full), what it had
+  copied stayed, some 120 MB, and it tried again and again. It is taken away now, what older versions left is removed,
+  qKVM tries again after 10 seconds, a minute and then every five, and says why in plain words.
+- **On Windows an update is installed though another program is reading its files at that moment**, a virus scanner or a
+  backup say. The install could end with *Access is denied* then, and had to be started again. qKVM now tries that step
+  again for a few seconds.
+- **An update whose installation is cut off by a stop of qKVM, or as it listens again, is said as it ended.** Cut off in
+  its last step, it could be installed all the same, while the page and the activity log said that it was not. Where that
+  step has not ended by then, both say that it is not known, and that the next start shows it.
+- **A version that is installed again over itself is never left half there.** Its old folder was removed first: a power cut in
+  that moment left part of a version, which the next start ran. It steps aside whole now, and goes once the new one is named.
+- **On Windows with an older Python, qKVM no longer risks ending by a crash as it stops or opens its listeners again.**
+  Python before 3.11.9, and 3.12.0 to 3.12.2, has a fault there that could end it so, rarely. qKVM works around it and
+  says so at its start. Python 3.11.9 or a later 3.11, or 3.12.3 or newer, does not have the fault.
+- **A JetKVM is no longer said to be offline when qKVM's own computer stood still.** After more than five seconds of that (a
+  virtual machine paused or moved, a very busy PC) its tile said "The JetKVM stopped sending video" for some seconds, and
+  keys and buttons held on it were let go of. The same could happen while a busy computer was decoding a late picture.
+  A JetKVM that falls silent is still offline after five seconds.
+- **A JetKVM that loses power while qKVM's own computer is busy is said to be offline as soon as any other.** Where qKVM had
+  fallen behind decoding its video in that moment, its last picture stayed up for some twelve seconds in place of seven. A
+  computer whose screen went to sleep in such a moment had its connection made anew, and keys held on it were let go of.
+- **Back up now works right after a backup.** Pressed the moment one had ended, on a busy computer, it could be refused:
+  "A backup is being made just now". Pressed once more, it worked. No backup was lost by it.
+- **Backups go to make room by what is in them, not by their names.** In a backups' folder where others may put files too, files
+  that only had the name of a backup could make qKVM remove good ones. Such files are left alone now, and the log says how
+  many there are and which of them can be deleted.
+- **The box of an ntfy destination no longer asks for its saved token again** when the address of the same server is
+  typed once more, where that server has a port of its own.
+- **Taking in a file of very many devices holds the wall up for less time.** qKVM checked a file without a passphrase
+  between two pictures, and with 2000 devices in it every tile stood still for over half a second. It now checks such a
+  file beside the pictures. What it takes in, and in what order, is as before.
+- **A key or a mouse button no longer stays down on a machine whose connection ended while it was held.** Let go of
+  before the next connection, or as the line was cut, it could stay pressed until somebody pressed it again: on a VNC
+  server, a PC with Intel AMT, a Proxmox console and an OpenBMC server. The next connection now lets go of it before
+  anything else, and leaves alone what you still hold. Where qKVM ends a connection itself, it lets go of everything on
+  it first.
+- **A restart for a mounted image no longer shuts a running machine down that shows a picture**, where the power board of a
+  PiKVM or a Comet has no wire to the machine's power light. *Restart it now* pressed the power button then, and said that
+  the machine was off and was switched on (since 0.3.0). Now it presses the power button there only where the power light is
+  out and there is no picture either, and else reset. A JetKVM is asked again right before the press, so a machine that was
+  switched on while the image was being mounted is not switched off again. A machine that runs with a dark screen (asleep,
+  or no video cable) still looks like one that is off where that light is not wired. Leave *Restart it now* unticked there,
+  and on a JetKVM whose power and disk lights are not wired.
+- **In a small window all of the first run's last step can be reached.** On a laptop its top, with *What to add* and part of the
+  addresses, stood above the window and could not be scrolled to. The page that signs a program in had the same fault.
+- **A PC with Intel AMT says why its screen is not shown for as long as that is so:** another certificate on its port for
+  the screen, a session it refuses, no answer. It was said for some seconds after each try, and the tile waited for a
+  screen the rest of the time.
+
+### Known
+
+- What is new was built from the makers' published documents and source, and tried against stand-ins only: with no real
+  KVM that has two-factor login on, no Microsoft 365 tenant, and none of Google Chat, Pushover, a Matrix homeserver and
+  a Gotify server.
+- A GL.iNet KVM that wants each sign-in approved on its own screen cannot be added.
+- The Desktop App 0.5.0 shows such a KVM of a wall it is signed in to, but cannot type its code or add one of its own.
+  Update it to 0.6.0 for both.
+- The rest of 0.5.0's Known stands.
+
 ## 0.5.0
 
 Sign the Desktop App 0.5.0 in through your browser, with your identity provider too. Find KVMs on my network finds

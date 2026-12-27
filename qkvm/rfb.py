@@ -37,14 +37,16 @@ import struct
 import time
 import types
 import zlib
-from collections.abc import Awaitable, Callable, Generator, Iterator
+from collections import deque
+from collections.abc import Awaitable, Callable, Container, Generator, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, TypeVar
+from typing import Any, NamedTuple, TypeVar
 
 from cryptography.hazmat.decrepit.ciphers.algorithms import TripleDES
 from cryptography.hazmat.primitives.ciphers import Cipher, modes
 
 from .kvm import picture_size
+from .netbind import sent_at_once
 from .video import VideoSession
 
 log = logging.getLogger("qkvm")
@@ -279,6 +281,8 @@ WRITE_WAIT = 8.0  # seconds a server has to take what is sent to it
 MESSAGE_WITHIN = 60.0  # seconds a message may take to arrive in full (a 4K screen in Raw is 32 MB)
 HANDSHAKE_STEP = 8.0  # seconds each answer of the handshake has to come in
 BATCH_BYTES = 1024 * 1024  # bytes of rectangles gathered before they are drawn, in a thread, in one go
+HANG_UP_WITHIN = 10.0  # seconds after it was told to let go of what was left down in which a server's hanging up is put down to that
+MOST_ASKED = 4  # askings for the screen that are open, of which it is kept what was said before them (see `Client._asked`)
 MOST_PIECES = 4096  # pieces (frames) one message of a WebSocket that carries the protocol may arrive in
 CHUNK = 64 * 1024  # bytes read from the network at a time, where a rectangle is read in pieces
 # Bytes a zlib stream may be longer than what it holds: stored blocks cost 5 bytes per 65535, so the largest screen
@@ -475,17 +479,21 @@ async def open_tcp(host: str, port: int, tls: ssl.SSLContext | None, within: flo
     `name`: the server's name for TLS (what its certificate is checked against), where `host` is one of its addresses."""
     async with asyncio.timeout(within):
         reader, writer = await asyncio.open_connection(host, port, ssl=tls, server_hostname=(name or host) if tls is not None else None)
+    sent_at_once(writer.transport)
     sock = writer.get_extra_info("socket")
     if sock is not None:
         _keep_alive(sock)
     return TcpStream(reader, writer)
 
 
-async def greeting(host: str, port: int, within: float, tls: ssl.SSLContext | None = None) -> str | None:
+async def greeting(
+    host: str, port: int, within: float, tls: ssl.SSLContext | None = None, failed: Callable[[OSError], None] | None = None
+) -> str | None:
     """The protocol version a server at `host`:`port` greets with ("3.8"), or None where none does. Nothing is sent to it.
 
     `tls`: the server speaks TLS from the first byte, and greets inside it: asked over TLS checked with this context (TLS's
     own handshake is all that is sent). A certificate that this check refuses is not "no greeting": that error is raised.
+    `failed`: told the system's error where that is why there is none (a refusal, or a connection this computer had none to give for).
     """
     writer: asyncio.StreamWriter | None = None
     try:
@@ -494,7 +502,11 @@ async def greeting(host: str, port: int, within: float, tls: ssl.SSLContext | No
             said = await reader.readexactly(12)
     except ssl.SSLCertVerificationError:
         raise
-    except (OSError, asyncio.IncompleteReadError, TimeoutError):
+    except (asyncio.IncompleteReadError, TimeoutError):
+        return None
+    except OSError as ex:
+        if failed is not None:
+            failed(ex)
         return None
     finally:
         if writer is not None:
@@ -808,6 +820,14 @@ def decode_jpeg(data: bytes, width: int, height: int, session: VideoSession | No
         raise RfbError(PROTOCOL, f"a JPEG that cannot be read ({type(ex).__name__})") from None
 
 
+class LeftDown(NamedTuple):
+    """What a connection may have left down at its server as it ended (see `Client.left_down`)."""
+
+    keys: tuple[int, ...]  # keysyms, the ones pressed last at the end
+    place: tuple[int, int] | None  # where a button of the mouse was last held, or let go of; None: none was down
+    hang_ups: int = 0  # connections in a row that the server ended right after it was told to let go of this, and of nothing more
+
+
 class Client:
     """One connection to a VNC server, from the handshake on. The screen it keeps is `rgb`, `width` by `height`.
 
@@ -823,6 +843,11 @@ class Client:
     "RFB 004.000" and speaks 3.8); any other greeting of another version is refused. `signs_in`: the ways of signing in
     a family's server may ask for (Intel AMT's KVM is signed in to before RFB begins: there, None alone, and a server
     that asks for VNC authentication instead is "a way this program does not speak", and is sent nothing).
+
+    `left_down()` is what may still be down at the server of all that was pressed through this client, for whoever makes
+    the next connection to it: servers differ in what they let go of as a viewer leaves (some of nothing). A key or a
+    button let go of counts as that only once the server answered an asking for the screen that was sent after it: RFB
+    answers no key and no pointer event, and one written into a connection that is already dead looks like any other.
     """
 
     def __init__(
@@ -863,6 +888,20 @@ class Client:
         self.drawing = True
         self.stale = False
         self.pending = 0  # update requests sent that no update has answered yet
+        # What was pressed through this client (see `left_down`). Every key or pointer event is a word, numbered in the
+        # order the words go out (the lock they are written under is taken in that order).
+        self._words = 0
+        self._down: dict[int, int] = {}  # keysym -> the word that pressed it, noted before it goes: it may have arrived whatever became of it
+        self._up: dict[int, int] = {}  # keysym -> the word that let go of it, where that has gone out and is not known to have been read
+        self._pressed = self._released = 0  # the same of the pointer's buttons, all of them as one (0: nothing to tell)
+        self._button_at = (0, 0)  # where the pointer was with the last word that had a button down, or let go of it
+        # The last word before each asking for the screen that is still open: what changed, the heartbeat's pixel, and one of
+        # `read_by_now` beside them. A server may answer several with one update, and the older of those are never answered:
+        # kept all, a still screen left one more with every heartbeat, and a letting go counted as read ever later.
+        self._asked: deque[int] = deque(maxlen=MOST_ASKED)
+        self._read_up_to = 0  # the server has read every word up to this one
+        # What a connection before this one left down (`take_over`): hang-ups at it so far, the last word that let go of it, and when
+        self._hang_ups, self._told, self._told_at = 0, 0, float("-inf")
         self.resized = False  # the server changed the screen's size since the last look
         self._zrle = zlib.decompressobj()
         self._tight = [zlib.decompressobj() for _ in range(4)]
@@ -995,20 +1034,109 @@ class Client:
         """Ask for an update: what changed, or (`incremental` False) the whole of `area` (the whole screen where none is given)."""
         x, y, width, height = area if area is not None else (0, 0, self.width, self.height)
         self.pending += 1
+        self._asked.append(self._words)
         await self._write(struct.pack(">BBHHHH", UPDATE_REQUEST, 1 if incremental else 0, x, y, width, height))
 
     async def key(self, keysym: int, down: bool) -> None:
-        await self._write(struct.pack(">BBxxI", KEY_EVENT, 1 if down else 0, keysym & 0xFFFFFFFF))
+        await self.keys([(keysym, down)])
 
     async def keys(self, events: list[tuple[int, bool]]) -> None:
         """Several key events in one piece, in this order."""
+        word = self._word()
+        for keysym, down in events:
+            if down:
+                self._up.pop(keysym, None)
+                self._down[keysym] = word
+                self._hang_ups, self._told_at = 0, float("-inf")  # (something new is owed from here on)
         await self._write(b"".join(struct.pack(">BBxxI", KEY_EVENT, 1 if down else 0, keysym & 0xFFFFFFFF) for keysym, down in events))
+        for keysym, down in dict(events).items():  # (each key as the piece left it)
+            if not down and 0 < self._down.get(keysym, 0) <= word:  # (not one pressed again meanwhile)
+                del self._down[keysym]
+                self._up[keysym] = word
 
     async def pointer(self, x: int, y: int, buttons: int = 0) -> None:
         """The pointer at (x, y) of the screen, with these buttons held (bit 0 the left one, 1 the middle, 2 the right, 3 and 4 the wheel)."""
         x = min(max(0, x), max(0, self.width - 1))
         y = min(max(0, y), max(0, self.height - 1))
+        word = self._word()
+        if buttons & 0xFF:
+            self._pressed, self._button_at = word, (x, y)
+            self._hang_ups, self._told_at = 0, float("-inf")
+        elif self._pressed > self._released:
+            self._released, self._button_at = word, (x, y)  # (the word that lets go: what is dropped is dropped here, wherever the pointer goes after it)
         await self._write(struct.pack(">BBHH", POINTER_EVENT, buttons & 0xFF, x, y))
+        if not buttons & 0xFF and self._pressed < word:
+            self._pressed = 0
+
+    def _word(self) -> int:
+        self._words += 1
+        return self._words
+
+    def left_down(self, hung_up: bool = False) -> LeftDown | None:
+        """What may still be down at the server of what was pressed through this client, or taken over by it. What was let go
+        of is among it until the server is known to have read that. None: nothing. (`hung_up`: the server has just ended the
+        connection itself.)"""
+        keys, place = tuple({**self._down, **self._up}), self._button_at if self._pressed or self._released else None
+        if not keys and place is None:
+            return None
+        return LeftDown(keys, place, self._hang_ups + (hung_up and time.monotonic() - self._told_at <= HANG_UP_WITHIN))
+
+    async def take_over(self, left: LeftDown, held: Container[int], button_held: bool) -> None:
+        """What a connection before this one left down is this one's own from now on, as if it had been pressed through it. What
+        is not among `held` (keysyms), and the pointer's buttons where none is, is let go of. What somebody holds still is left
+        alone: it comes up as they let go of it, and nothing is ever put down here."""
+        word = self._word()
+        keys = [keysym for keysym in left.keys if keysym not in self._down]  # (one pressed through this one is its own already)
+        self._down.update(dict.fromkeys(keys, word))
+        place = None if self._pressed else left.place
+        if place is not None:
+            self._pressed, self._button_at = word, place
+        self._hang_ups, self._told = left.hang_ups, word + 1
+        up, button_up = [keysym for keysym in keys if keysym not in held], place is not None and not button_held
+        if up or button_up:
+            await self._let_go_of(up, button_up)
+            self._told, self._told_at = self._words, time.monotonic()
+
+    async def let_go_of_everything(self) -> None:
+        await self._let_go_of(list(self._down), self._pressed > 0)
+
+    async def _let_go_of(self, keys: list[int], button: bool) -> None:
+        """These keys, the last one pressed first, and then the pointer's buttons, where they were last held."""
+        if keys:
+            await self.keys([(keysym, False) for keysym in reversed(keys)])
+        if button:
+            await self.pointer(*self._button_at, 0)
+
+    def _answered(self) -> None:
+        """An update came: it answers the oldest asking that is open, and the server had read every word sent before that one.
+        (One that pushes its frames unasked, as OpenBMC's does, may have sent it a moment before. That one lets go of
+        everything itself as its last viewer leaves.)"""
+        if not self._asked:
+            return
+        self._read_up_to = max(self._read_up_to, self._asked.popleft())
+        if self._read_up_to >= self._told:
+            self._hang_ups, self._told_at = 0, float("-inf")
+        self._up = {keysym: word for keysym, word in self._up.items() if word > self._read_up_to}
+        if self._released <= self._read_up_to:
+            self._released = 0
+
+    async def read_by_now(self, within: float) -> bool:
+        """Until the server has read all that was sent to it before this, `within` seconds at the most: whether it has. Asked
+        by one pixel of the screen, which any server answers at once, also where nothing changes; not before a first frame
+        was drawn (a frame of one pixel would be taken for the screen), nor where nothing is drawn, before a first answer."""
+        sent, deadline = self._words, time.monotonic() + within
+        while self._read_up_to < sent:
+            seen = self.updates
+            if self.frames or (self.updates and not self.drawing):
+                await self.request(incremental=False, area=(0, 0, 1, 1))
+            while self.updates == seen:
+                self.updated.clear()
+                try:
+                    async with asyncio.timeout(max(0.0, deadline - time.monotonic())):
+                        await self.updated.wait()
+                except TimeoutError:
+                    return False
+        return True
 
     def rest_decoder(self) -> None:
         """Let the video worker its Tight JPEGs are decoded in (some 35 MB) rest, where nothing is drawn now (`drawing`
@@ -1278,6 +1406,7 @@ class Client:
             else:
                 self.stale = True
         self.pending = max(0, self.pending - 1)
+        self._answered()
         self.updates += 1
         self.updated.set()
 

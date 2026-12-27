@@ -328,9 +328,13 @@ def test_not_enough_room_on_the_disk_is_said_before_any_library_is_fetched(githu
     release_with(github, kit.pure("2.0"), requires=(f"{kit.PURE}>=2",))
     update = updater(github, tmp_path)
     asyncio.run(update.check())
+    left = [tmp_path / "updates" / name for name in ("9.9.9.tmp", "9.9.9.old", "9.9.8.old")]  # (what one that was cut off left is no room taken)
+    for each in (*left, tmp_path / "updates" / "somebody's.old"):
+        each.mkdir(parents=True)
     monkeypatch.setattr(shutil, "disk_usage", lambda path: shutil._ntuple_diskusage(10**9, 10**9 - 50_000_000, 50_000_000))  # type: ignore[attr-defined]
     with pytest.raises(UpdateError, match=r"needs 100\.0 MB free in .*; there is 50\.0 MB"):
         asyncio.run(update.install())
+    assert not any(each.exists() for each in left) and (tmp_path / "updates" / "somebody's.old").exists()
     assert not any(path.startswith("/packages/") for path in github.asked) and starter.pointer(tmp_path) is None
 
 

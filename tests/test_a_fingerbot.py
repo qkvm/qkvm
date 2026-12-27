@@ -10,6 +10,7 @@ been pressed. Nothing of the computer's power comes from a Fingerbot.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import threading
 import time
@@ -22,6 +23,7 @@ from fastapi.testclient import TestClient
 
 from qkvm import kvm
 from tests.fake_kvm import FakeKvm, FakeState
+from tests.test_a_kvm_that_closes_its_idle_connections_together import Closer, behind_a_closer
 from tests.test_history import hist
 from tests.test_wall import CSRF, PASSWORD, add, wait_until, wall
 
@@ -129,7 +131,7 @@ def test_a_press_is_answered_once_the_comet_took_it_and_its_time_is_over(tmp_pat
             # As the Comet's own page sends a press: the time in milliseconds, firm (2) unless the machine says otherwise.
             assert fake.state.presses == [("500", "2"), ("1200", "2")]
             # The history keeps that it was pressed; the tile's power is what it was: nothing.
-            events = client.get(hist(device, what="events")).json()["rows"]
+            events = events_once_there(client, device, 2)
             assert [(row["kind"], row["what"], row["ok"]) for row in events] == [("pressed", "fingerbot_power", True), ("pressed", "fingerbot_power_long", True)]
             assert status_of(client, device)["atx"]["power"] is None
     finally:
@@ -139,6 +141,7 @@ def test_a_press_is_answered_once_the_comet_took_it_and_its_time_is_over(tmp_pat
 def test_a_second_press_while_one_runs_is_refused(tmp_path: Path, quick: dict[str, float]) -> None:
     # One thing at a time per machine, for the whole of the press: a second press is refused before anything is sent, a
     # power board's button on the same machine too.
+    quick["fingerbot_power_long"] = 4.0  # (the two others come within it, on a busy computer too)
     fake = FakeKvm(FakeState(fingerbot=True, atx=True, fingerbot_answer=0.2)).start()
     try:
         with wall(tmp_path) as client:
@@ -180,7 +183,7 @@ def test_press_failed_is_said_as_a_failure(tmp_path: Path, quick: dict[str, floa
             time.sleep(1.0)
             fake.state.fingerbot_fails = True
             assert press(client, device, "fingerbot_power_long")[1].json()["code"] == "action_failed"
-            events = client.get(hist(device, what="events")).json()["rows"]
+            events = events_once_there(client, device, 2)
             assert [(row["what"], row["ok"]) for row in events] == [("fingerbot_power", False), ("fingerbot_power_long", False)]
             failed = [entry for entry in audit(client) if entry["event"] == "action_failed"][::-1]  # (the log: newest first)
             assert [(entry["action"], entry["error"]) for entry in failed] == [
@@ -191,10 +194,10 @@ def test_press_failed_is_said_as_a_failure(tmp_path: Path, quick: dict[str, floa
         fake.stop()
 
 
-def events_once_there(client: TestClient, device: str) -> list[dict[str, Any]]:
-    """The machine's history of presses, once the press just answered is in it: the history's writer puts a row there a
-    moment after the answer has gone out (the board's tests wait the same way)."""
-    wait_until(lambda: client.get(hist(device, what="events")).json()["rows"], "the press never reached the history")
+def events_once_there(client: TestClient, device: str, many: int = 1) -> list[dict[str, Any]]:
+    """The machine's history of presses, once the press just answered is in it (`many`: that one and those before it): the
+    history's writer puts a row there a moment after the answer has gone out (the board's tests wait the same way)."""
+    wait_until(lambda: len(client.get(hist(device, what="events")).json()["rows"]) >= many, "the press never reached the history", timeout=30)
     rows: list[dict[str, Any]] = client.get(hist(device, what="events")).json()["rows"]
     return rows
 
@@ -341,13 +344,14 @@ def test_a_comet_that_says_its_fingerbot_again_has_the_tile_looked_at_no_more_of
             monkeypatch.setattr(kvm, "STATUS_TTL", 4.0)
             looks = sum(1 for question in list(fake.state.asked) if question == "GET /api/streamer")
             sent = fake.state.fingerbot_events_sent
-            until = time.monotonic() + 3.0
-            while time.monotonic() < until:
+            began, give_up = time.monotonic(), time.monotonic() + 60.0
+            while fake.state.fingerbot_events_sent < sent + 20 and time.monotonic() < give_up:  # (two seconds of them, on a computer that runs)
                 watched(client, device)
                 time.sleep(0.1)
+            took = time.monotonic() - began
             assert fake.state.fingerbot_events_sent >= sent + 20, "the stand-in did not say it again: the test proves nothing"
             more = sum(1 for question in list(fake.state.asked) if question == "GET /api/streamer") - looks
-            assert more <= 2, f"the tile was looked at {more} times in three seconds while the KVM said the same again"
+            assert more <= 2 + took / 4.0, f"the tile was looked at {more} times in {took:.1f} s while the KVM said the same again"
             assert "fingerbot" in watched(client, device)["can"]
     finally:
         fake.stop()
@@ -371,8 +375,9 @@ def test_who_may_press_and_what_the_activity_log_says(tmp_path: Path, quick: dic
                 people[name] = person
             assert press(people["vera"], device, "fingerbot_power")[1].status_code == 403
             assert fake.state.presses == []
-            assert press(people["olga"], device, "fingerbot_power", batch="run-7")[1].status_code == 200
-            assert press(admin, device, "fingerbot_power_long")[1].status_code == 200
+            for who, action, more in ((people["olga"], "fingerbot_power", {"batch": "run-7"}), (admin, "fingerbot_power_long", {})):
+                took, reply = press(who, device, action, **more)
+                assert reply.status_code == 200, f"{action} after {took:.2f} s: {reply.text}"
             name = next(d["name"] for d in admin.get("/api/v1/wall").json()["devices"] if d["id"] == device)
             done = [entry for entry in audit(admin) if entry["event"] == "action"][::-1]  # (the log: newest first)
             assert [(entry["user"], entry["device"], entry["action"], entry["strength"], entry.get("batch")) for entry in done] == [
@@ -382,22 +387,25 @@ def test_who_may_press_and_what_the_activity_log_says(tmp_path: Path, quick: dic
         fake.stop()
 
 
-def test_its_battery_is_asked_seldom_and_a_low_one_is_said(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_its_battery_is_asked_seldom_and_a_low_one_is_said(tmp_path: Path) -> None:
     # Its battery is a round trip to the Fingerbot (0.6 to 0.7 s on the real one): asked once it is known, then once an hour,
-    # not at every look; below a quarter it is low, as the Comet's own page shows it. (Here once every three seconds.)
-    monkeypatch.setattr(kvm, "FINGERBOT_BATTERY_EVERY", 3.0, raising=False)
+    # not at every look; below a quarter it is low, as the Comet's own page shows it.
     fake = FakeKvm(FakeState(fingerbot=True, fingerbot_battery=12)).start()
     try:
         with wall(tmp_path) as client:
             device = add(client, fake.url)
-            wait_until(lambda: watched(client, device)["fingerbot"] == {"battery": 12, "low": True}, "a low battery was never said")
+            wait_until(lambda: watched(client, device).get("fingerbot") == {"battery": 12, "low": True}, "a low battery was never said", timeout=30)
             for _ in range(20):
                 watched(client, device)
                 time.sleep(0.02)
             assert fake.state.battery_asked == 1, f"asked {fake.state.battery_asked} times in 20 looks"
-            # Once it is time again, asked again.
+            # Once it is time again, asked again. (The question put back an hour. With qKVM's clock put forward instead, a look at
+            # the KVM under way in that moment had run out of its time, and the tile was offline: 11 of 30 on a busy Linux.)
             fake.state.fingerbot_battery = 80
-            wait_until(lambda: watched(client, device)["fingerbot"] == {"battery": 80, "low": False}, "the battery was never asked again", timeout=8)
+            (paced,) = kvm.PACED._by_address.values()
+            paced.battery_next -= kvm.FINGERBOT_BATTERY_EVERY + 1
+            paced.battery_asked_at -= kvm.FINGERBOT_BATTERY_EVERY + 1
+            wait_until(lambda: watched(client, device).get("fingerbot") == {"battery": 80, "low": False}, "the battery was never asked again", timeout=30)
             assert fake.state.battery_asked == 2
     finally:
         fake.stop()
@@ -481,7 +489,7 @@ def test_an_answer_that_is_neither_yes_nor_no_may_have_pressed(tmp_path: Path, q
             fake.state.fingerbot_reply = (404, '{"ok": false, "result": {"error": "NotFoundError", "error_msg": "Not found"}}')
             _, answer = press(client, device, "fingerbot_power")
             assert answer.json() == {"code": "action_failed", "message": 'The Fingerbot did not press: the KVM said "Not found"'}
-            events = client.get(hist(device, what="events")).json()["rows"]
+            events = events_once_there(client, device, len(unknown) + 1)
             assert [row["ok"] for row in events] == [None] * len(unknown) + [False]
             assert len(fake.state.presses) == len(unknown) + 1
     finally:
@@ -553,7 +561,8 @@ def test_a_battery_question_under_way_holds_a_press_up_for_seconds_at_most(tmp_p
 def test_a_tile_saved_anew_while_the_kvm_is_asked_presses_nothing_and_says_so(tmp_path: Path, quick: dict[str, float]) -> None:
     # Nothing was sent: the KVM was only being asked whether a Fingerbot is paired. "It may have been done all the same"
     # would be untrue, and the history would keep that nobody knows.
-    fake = FakeKvm(FakeState(fingerbot=True, fingerbot_event_after=1.5)).start()
+    # (It says so after eight seconds, which nobody waits for: the edit ends the question.)
+    fake = FakeKvm(FakeState(fingerbot=True, fingerbot_event_after=8.0)).start()
     try:
         with wall(tmp_path) as client:
             device = add(client, fake.url)
@@ -638,21 +647,22 @@ def test_a_press_with_no_clear_answer_leaves_the_fingerbot_alone_for_as_long_as_
             assert len(fake.state.presses) == 1
             time.sleep(1.1)  # (the answer's time, the press's and the arm's, from when it was sent)
             assert press(client, device, "fingerbot_power")[1].status_code == 200
-            # Saved anew while the press is on its way: it may have been done, and the new client leaves it alone too. (With seconds
-            # for its arm to come back: the tile is saved, and the next press asked for, within that, on a busy machine too.)
-            fake.state.fingerbot_answer = 1.0
-            monkeypatch.setattr(kvm, "FINGERBOT_BACK", 8.0)
+            # Saved anew while the press is on its way: it may have been done, and the new client leaves it alone too. (Not answered
+            # before the tile is saved, which took a loaded Windows longer than the second that the answer took here once.)
+            fake.state.fingerbot_silent = True
+            monkeypatch.setattr(kvm, "FINGERBOT_ANSWER", 60.0)
             answers: list[Any] = []
             pressing = threading.Thread(target=lambda: answers.append(press(client, device, "fingerbot_power")))
             pressing.start()
             wait_until(lambda: len(fake.state.presses) == 3, "the press was never sent")
             assert client.put(f"/api/v1/devices/{device}", json={"url": fake.url, "username": "admin", "name": "Renamed"}).status_code == 200
-            pressing.join(15)
-            assert answers[0][1].json()["code"] == "timeout", answers[0][1].text
+            pressing.join(60)
+            assert answers[0][1].json()["code"] == "timeout" and "was being changed" in answers[0][1].json()["message"], answers[0][1].text
             _, after = press(client, device, "fingerbot_power")
             assert (after.status_code, after.json()["code"]) == (409, "busy"), after.text
             assert len(fake.state.presses) == 3
     finally:
+        fake.state.fingerbot_silent = False
         fake.stop()
 
 
@@ -729,10 +739,11 @@ def test_a_press_cut_off_by_qkvm_stopping_while_the_kvm_is_asked_pressed_nothing
 # --- from the review of the second round of fixes -------------------------------------------------------------------
 
 
-def test_a_press_that_never_reached_the_kvm_pressed_nothing_and_holds_nothing(tmp_path: Path, quick: dict[str, float], monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_press_waits_for_no_connection_that_a_slow_picture_holds(tmp_path: Path, quick: dict[str, float], monkeypatch: pytest.MonkeyPatch) -> None:
     # Register row 4 of 0.2.1 (w16c): no connection to the KVM to be had in time (all of them in use: httpx's PoolTimeout),
-    # and the press was said "may have pressed" and held the Fingerbot for its whole time, though nothing had gone out.
-    monkeypatch.setattr(kvm, "FINGERBOT_ANSWER", 0.3, raising=False)  # (and so the click waits 0.8 s for a connection)
+    # and the press was said "may have pressed" and held the Fingerbot for its whole time, though nothing had gone out. Then
+    # it was said "nothing was pressed". It goes out on a connection of its own now, and presses.
+    monkeypatch.setattr(kvm, "FINGERBOT_ANSWER", 0.3, raising=False)  # (and so the click waited 0.8 s for a connection)
     monkeypatch.setattr(kvm.KvmDevice, "LIMITS", httpx.Limits(max_connections=1, max_keepalive_connections=1, keepalive_expiry=30.0))
     fake = FakeKvm(FakeState(fingerbot=True)).start()
     try:
@@ -744,20 +755,245 @@ def test_a_press_that_never_reached_the_kvm_pressed_nothing_and_holds_nothing(tm
             asked = fake.state.asked.count("GET /api/streamer/snapshot")
             looking.start()
             wait_until(lambda: fake.state.asked.count("GET /api/streamer/snapshot") > asked, "the picture was never asked for")
-            _, first = press(client, device, "fingerbot_power")
-            assert (first.status_code, first.json()["code"]) == (502, "action_failed"), first.text
-            assert "Nothing was pressed" in first.json()["message"], first.text
-            assert fake.state.presses == []
+            _, reply = press(client, device, "fingerbot_power")
+            assert reply.status_code == 200, reply.text
+            assert looking.is_alive(), "the picture did not hold the connection for as long"
+            assert len(fake.state.presses) == 1
             del fake.state.slow["/api/streamer/snapshot"]
             looking.join(10)
-            assert press(client, device, "fingerbot_power")[1].status_code == 200  # held by nothing
-            assert len(fake.state.presses) == 1
-            wait_until(lambda: len(client.get(hist(device, what="events")).json()["rows"]) == 2, "the presses never reached the history")
-            events = client.get(hist(device, what="events")).json()["rows"]
-            assert [(row["what"], row["ok"]) for row in events] == [("fingerbot_power", False), ("fingerbot_power", True)]
+            assert [(row["what"], row["ok"]) for row in events_once_there(client, device)] == [("fingerbot_power", True)]
     finally:
         fake.state.slow.clear()
         fake.stop()
+
+
+async def a_fingerbot_seen(device: kvm.KvmDevice, box: Closer) -> None:
+    """The KVM looked at, a Fingerbot said to be paired with it, and several connections kept from the look."""
+    assert (await device._read_status())["state"] == "online"
+    device._fingerbot_said(True)
+    assert len(box.flows) >= 3, "the look's questions went out together, each on a connection kept from then on"
+
+
+@pytest.mark.parametrize("reset", [False, True], ids=["closed", "reset"])
+def test_a_press_does_not_go_out_on_a_connection_the_kvm_ends_in_that_moment(quick: dict[str, float], reset: bool) -> None:
+    # The KVM ends the connections kept to it once they have been idle for long enough. A press that went out on one of them in
+    # that moment was said "it may have pressed: look at the machine", and the Fingerbot was held for as long as a press can
+    # last, where the KVM had nothing of it (9 of 672 presses, five seconds after the last question to a KVM that keeps them
+    # so long). It goes out on a connection made for it, however many are kept and whichever of them is next.
+    async def test(device: kvm.KvmDevice, box: Closer) -> None:
+        await a_fingerbot_seen(device, box)
+        kept = len(box.flows)
+        box.close_kept()
+        await device.act("fingerbot_power")
+        assert (box.ended, len(box.flows)) == (0, kept + 1)
+        assert device._fingerbot_turn.held() == 0
+        await device.act("fingerbot_power")  # (and the next on one of its own again)
+        assert (box.ended, len(box.flows)) == (0, kept + 2)
+
+    fake = behind_a_closer(reset, test, FakeState(fingerbot=True))
+    assert fake.state.presses == [("500", "2")] * 2
+
+
+def test_whoever_may_no_longer_press_once_the_connection_is_there_presses_nothing(quick: dict[str, float]) -> None:
+    # A connection may take seconds to be made. Whoever lost the right to press meanwhile presses nothing: asked before, and
+    # once more when the connection is there, right before the press is written.
+    asked: list[int] = []
+
+    async def test(device: kvm.KvmDevice, box: Closer) -> None:
+        await a_fingerbot_seen(device, box)
+
+        def still() -> bool:
+            asked.append(len(asked))
+            return len(asked) == 1
+
+        with pytest.raises(kvm.KvmError) as refused:
+            await device.act("fingerbot_power", still=still)
+        assert refused.value.code == "stopped"
+        assert device._fingerbot_turn.held() == 0
+
+    fake = behind_a_closer(False, test, FakeState(fingerbot=True))
+    assert fake.state.presses == [] and len(asked) == 2
+
+
+def test_a_press_with_no_connection_to_be_had_pressed_nothing_and_holds_nothing(quick: dict[str, float]) -> None:
+    async def test(device: kvm.KvmDevice, box: Closer) -> None:
+        await a_fingerbot_seen(device, box)
+        port = box.server.sockets[0].getsockname()[1]
+        box.server.close()  # (whoever comes now is refused; what is kept stays)
+        with pytest.raises(kvm.KvmError) as failed:
+            await device.act("fingerbot_power")
+        assert failed.value.code == "action_failed" and failed.value.message.startswith("Nothing was pressed: "), failed.value.message
+        assert device._fingerbot_turn.held() == 0
+        box.server = await asyncio.start_server(box.flow, "127.0.0.1", port)
+        await device.act("fingerbot_power")
+
+    fake = behind_a_closer(False, test, FakeState(fingerbot=True))
+    assert fake.state.presses == [("500", "2")]
+
+
+@pytest.mark.parametrize("how", ["too long", "stopped", "retired"])
+def test_a_press_whose_connection_does_not_come_about_pressed_nothing_then_or_later(tmp_path: Path, quick: dict[str, float], monkeypatch: pytest.MonkeyPatch, how: str) -> None:
+    # The KVM takes the connection and does not answer its TLS handshake: for longer than is waited for one; or whoever asked
+    # is stopped meanwhile (qKVM stops); or the tile is edited. Nothing went out, so nothing is held, and nothing goes out
+    # afterwards either, when the KVM goes on.
+    async def test(device: kvm.KvmDevice, box: Closer) -> None:
+        await a_fingerbot_seen(device, box)
+        if how == "too long":
+            monkeypatch.setattr(kvm, "WAITS", httpx.Timeout(8.0, connect=0.5))
+        came = len(box.flows)
+        box.goes_on.clear()
+        pressing = asyncio.ensure_future(device.act("fingerbot_power"))
+        while len(box.flows) == came:
+            await asyncio.sleep(0.01)
+        if how == "stopped":
+            pressing.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pressing
+        else:
+            if how == "retired":
+                await device.close()
+            with pytest.raises(kvm.KvmError) as failed:
+                await pressing
+            assert failed.value.code == "action_failed" and failed.value.message.startswith("Nothing was pressed: "), failed.value.message
+        assert device._fingerbot_turn.held() == 0
+        box.goes_on.set()
+        await asyncio.sleep(0.5)
+
+    fake = behind_a_closer(False, test, FakeState(fingerbot=True), tls_dir=tmp_path / "certificate")
+    assert fake.state.presses == []
+
+
+def test_a_press_meets_another_certificate_than_the_kept_connections_showed(tmp_path: Path, quick: dict[str, float]) -> None:
+    # Another machine answers at the KVM's address by now, while the connections kept to the KVM live on. The press, on a
+    # connection made for it, is not sent to it.
+    other = FakeKvm(FakeState(fingerbot=True), tls_dir=tmp_path / "another").start()
+
+    async def test(device: kvm.KvmDevice, box: Closer) -> None:
+        await a_fingerbot_seen(device, box)
+        box.port = other.port
+        with pytest.raises(kvm.KvmError) as failed:
+            await device.act("fingerbot_power")
+        assert (failed.value.code, failed.value.message) == (
+            "action_failed", "Nothing was pressed: the press did not reach the KVM (Certificate does not match the one saved for this device)"
+        )  # fmt: skip
+        assert device._fingerbot_turn.held() == 0
+        box.close_kept()  # (the next look has to make its connections anew, as ever, and the tile says it)
+        assert (await device._read_status())["error"]["code"] == "cert_mismatch"
+
+    try:
+        fake = behind_a_closer(False, test, FakeState(fingerbot=True), tls_dir=tmp_path / "certificate")
+        assert fake.state.presses == [] and other.state.requests == 0
+    finally:
+        other.stop()
+
+
+@pytest.mark.parametrize("how", ["breaks off", "no answer", "stopped"])
+@pytest.mark.parametrize("library", ["another name", "nothing", "connecting only"])
+def test_a_press_that_went_out_may_have_pressed_whatever_the_http_library_tells(
+    quick: dict[str, float], monkeypatch: pytest.MonkeyPatch, library: str, how: str
+) -> None:
+    # That a press never went out is told by the HTTP library's word of each of its steps. A version of it that names them
+    # another way, or tells of none, must not have a press that went out said to be none: whoever reads "nothing was
+    # pressed" presses again.
+    told = kvm._GoesOut._said
+
+    async def said(self: Any, event: str, info: Any) -> None:
+        if library == "another name":
+            await told(self, event.replace("http11.send_request_headers", "wire.request"), info)
+        elif library == "connecting only" and event.startswith("connection."):
+            await told(self, event, info)
+
+    monkeypatch.setattr(kvm._GoesOut, "_said", said)
+    monkeypatch.setattr(kvm, "FINGERBOT_ANSWER", 0.5 if how == "no answer" else 30.0)
+    state = FakeState(fingerbot=True)
+    if how == "breaks off":
+        state.fingerbot_reply = (0, "")
+    else:
+        state.fingerbot_silent = True
+
+    async def test(device: kvm.KvmDevice, box: Closer) -> None:
+        await a_fingerbot_seen(device, box)
+        pressing = asyncio.ensure_future(device.act("fingerbot_power"))
+        if how == "stopped":
+            while not state.presses:
+                await asyncio.sleep(0.01)
+            pressing.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pressing
+        else:
+            with pytest.raises(kvm.KvmError) as failed:
+                await pressing
+            assert failed.value.code == ("dropped" if how == "breaks off" else "timeout") and "may have" in failed.value.message
+        assert device._fingerbot_turn.held() > 0
+        state.fingerbot_silent = False
+
+    assert behind_a_closer(False, test, state).state.presses == [("500", "2")]
+
+
+def test_a_press_said_to_be_none_does_not_go_out_afterwards() -> None:
+    # (The HTTP library may go on for a moment with a request it was told to stop.)
+    async def run() -> None:
+        goes = kvm._GoesOut(httpx.Request("POST", "http://desk/api/fingerbot/click"), None)
+        goes.given = True
+        await goes._said("connection.connect_tcp.started", {})
+        assert goes.may_be_out(asyncio.CancelledError()) is False
+        goes.over = True
+        await goes._said("connection.connect_tcp.complete", {})
+        with pytest.raises(kvm.KvmError):
+            await goes._said(kvm.GOES_OUT_NOW, {})
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("tls", [False, True], ids=["http", "https"])
+def test_the_http_library_says_that_it_writes_a_request_right_before_it_does(tmp_path: Path, tls: bool) -> None:
+    # The word by which `still` is asked for the last time (kvm.GOES_OUT_NOW), and what comes before it. Red here: read what
+    # the new version of httpcore says, and when, before it is taken (without that word `still` is asked once, before the
+    # connection is made, and nothing else changes: see the test above).
+    said: list[tuple[str, int]] = []
+
+    async def test(device: kvm.KvmDevice, box: Closer) -> None:
+        device._tls = await device._tls_context()
+        client = device._new_client(device._tls or await kvm.system_context(), httpx.Limits(max_connections=1, max_keepalive_connections=0))
+
+        async def trace(event: str, info: Any) -> None:
+            await asyncio.sleep(0.05)  # (what was written before is at the stand-in by now)
+            said.append((event, fake_state.requests))
+
+        try:
+            request = client.build_request("GET", "/api/auth/check")
+            request.extensions["trace"] = trace
+            await client.send(request)
+        finally:
+            await client.aclose()
+
+    fake_state = FakeState()
+    behind_a_closer(False, test, fake_state, tls_dir=tmp_path / "certificate" if tls else None)
+    before = ["connection.connect_tcp.started", "connection.connect_tcp.complete"]
+    before += ["connection.start_tls.started", "connection.start_tls.complete"] if tls else []
+    assert [event for event, _ in said[: len(before) + 1]] == [*before, kvm.GOES_OUT_NOW], said
+    assert said[len(before)][1] == 0 and said[-1][1] == 1, said
+
+
+def test_a_press_stopped_before_its_connection_is_begun_holds_nothing(quick: dict[str, float], monkeypatch: pytest.MonkeyPatch) -> None:
+    async def test(device: kvm.KvmDevice, box: Closer) -> None:
+        await a_fingerbot_seen(device, box)
+        came = asyncio.Event()
+
+        async def never() -> Any:
+            came.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(kvm, "system_context", never)
+        pressing = asyncio.ensure_future(device.act("fingerbot_power"))
+        await came.wait()
+        pressing.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pressing
+        assert device._fingerbot_turn.held() == 0
+
+    fake = behind_a_closer(False, test, FakeState(fingerbot=True))
+    assert fake.state.presses == []
 
 
 def test_a_press_never_answered_leaves_the_fingerbot_alone_from_the_504_on(tmp_path: Path, quick: dict[str, float], monkeypatch: pytest.MonkeyPatch) -> None:
@@ -765,20 +1001,23 @@ def test_a_press_never_answered_leaves_the_fingerbot_alone_from_the_504_on(tmp_p
     # time was all but over, and a script that tried again on 504 pressed a second time a second later. It is counted from
     # the moment the wall gives up: the Comet may take the press as late as that.
     monkeypatch.setattr(kvm, "FINGERBOT_ANSWER", 0.5, raising=False)
+    quick["fingerbot_power"] = 4.0
     fake = FakeKvm(FakeState(fingerbot=True, fingerbot_silent=True)).start()
     try:
         with wall(tmp_path) as client:
             device = add(client, fake.url)
             wait_until(lambda: offered(client, device), "the Fingerbot was never offered")
+            asked = time.monotonic()
             _, first = press(client, device, "fingerbot_power")
             assert first.json()["code"] == "timeout", first.text
-            gave_up = time.monotonic()
+            # The hold: the answer's time, the press's and the arm's (0.5 + 4 + 0 here), from when the wall gave up, which it did
+            # once the answer's time and the press's were over (4.5 more; less a tick of the clock).
+            (paced,) = kvm.PACED._by_address.values()
+            assert paced.held_until - asked >= 2 * (0.5 + 4.0) - 0.1, paced.held_until - asked
             fake.state.fingerbot_silent = False
-            for wait in (0.0, 0.6):  # (the hold: the answer's time, the press's and the arm's: 0.5 + 0.5 + 0 here)
-                time.sleep(max(0.0, gave_up + wait - time.monotonic()))
-                _, again = press(client, device, "fingerbot_power")
-                assert (again.status_code, again.json()["code"]) == (409, "busy"), (wait, again.text)
-            time.sleep(max(0.0, gave_up + 1.1 - time.monotonic()))
+            _, again = press(client, device, "fingerbot_power")
+            assert (again.status_code, again.json()["code"]) == (409, "busy"), again.text
+            quick["fingerbot_power"], paced.held_until = 0.5, time.monotonic()  # (the hold is over: its clock moved by hand)
             assert press(client, device, "fingerbot_power")[1].status_code == 200
             assert len(fake.state.presses) == 2
     finally:

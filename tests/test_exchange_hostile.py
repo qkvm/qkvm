@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -575,29 +576,25 @@ def test_a_devices_saved_password_does_not_open_as_a_file_and_the_other_way_roun
 # --- how long it holds everybody up ---------------------------------------------------------------------------
 
 
-def test_how_long_the_wall_stands_still_for_a_file_of_the_largest_kind(tmp_path: Path) -> None:
-    from tests.fake_kvm import make_device_certificate
+def stands_still_for(folder: Path, file: str) -> tuple[float, float]:
+    """How long a wall stands still for this file, as it is read or as it is taken in (the longer of the two), and how much
+    processor time the program had meanwhile."""
+    with wall(folder) as admin:
+        stop, stood, phase = threading.Event(), {"read": 0.0, "import": 0.0, "idle": 0.0}, ["idle"]
+        worked = {"read": 0.0, "import": 0.0, "idle": 0.0}
 
-    pem = make_device_certificate(tmp_path / "cert")[0].read_text(encoding="ascii")
-    file = plain(
-        # (One certificate on all of them, and each marked as "keep both": the most a file can bring, by weight.)
-        devices=[{"url": nowhere(1000 + i), "kind": "kvmd", "name": f"KVM {i}", "password": "p" * 30, "group": f"rack {i % 40}", "cert_pem": pem, "keep_both": True} for i in range(2000)],
-        actions=[{"name": f"action {i}", "kind": "text", "text": "t" * 200} for i in range(500)],
-    )
-    print(f"\nfile: {len(file)} characters")
-    with wall(tmp_path / "w") as admin:
-        stop, worst, phase = threading.Event(), {"read": 0.0, "import": 0.0, "wall": 0.0, "idle": 0.0}, ["idle"]
-
-        def pinger() -> None:
-            client = visitor(admin, 50070)
+        async def beat() -> None:
+            """On the wall's own loop: how long it stood still in all, by the stands of 50 ms and more, and the processor time
+            the program had in them. (Asked from outside instead, the wait of a busy computer's threads for each other was
+            counted with it, several times for each question.)"""
             while not stop.is_set():
-                started = time.perf_counter()
-                client.get("/healthz")
-                worst[phase[0]] = max(worst[phase[0]], time.perf_counter() - started)
-                time.sleep(0.002)
+                during, started, before = phase[0], time.perf_counter(), time.process_time()
+                await asyncio.sleep(0.002)
+                if (took := time.perf_counter() - started) >= 0.05:
+                    stood[during] += took
+                    worked[during] += time.process_time() - before
 
-        thread = threading.Thread(target=pinger)
-        thread.start()
+        beating = admin.portal.start_task_soon(beat)
         time.sleep(0.5)
         phase[0] = "read"
         started = time.perf_counter()
@@ -609,10 +606,71 @@ def test_how_long_the_wall_stands_still_for_a_file_of_the_largest_kind(tmp_path:
         import_took = time.perf_counter() - started
         time.sleep(0.2)
         stop.set()
-        thread.join()
+        beating.result(20)
         assert there.status_code == 200 and reply.status_code == 200 and reply.json()["devices"] == 2000
-        print(f"read: {read_took:.2f} s (everybody else waited up to {worst['read']:.2f} s) | take in: {import_took:.2f} s (up to {worst['import']:.2f} s) | idle: {worst['idle']:.3f} s")
-        assert max(worst["read"], worst["import"]) < 1.0, "a file holds every tile up for a second or more"
+        print(f"read: {read_took:.2f} s (the wall stood still for {stood['read']:.2f} s) | take in: {import_took:.2f} s ({stood['import']:.2f} s) | idle: {stood['idle']:.2f} s")
+        return max((stood[during], worked[during]) for during in ("read", "import"))
+
+
+def test_how_long_the_wall_stands_still_for_a_file_of_the_largest_kind(tmp_path: Path) -> None:
+    from tests.fake_kvm import make_device_certificate
+
+    pem = make_device_certificate(tmp_path / "cert")[0].read_text(encoding="ascii")
+    file = plain(
+        # (One certificate on all of them, and each marked as "keep both": the most a file can bring, by weight.)
+        devices=[{"url": nowhere(1000 + i), "kind": "kvmd", "name": f"KVM {i}", "password": "p" * 30, "group": f"rack {i % 40}", "cert_pem": pem, "keep_both": True} for i in range(2000)],
+        actions=[{"name": f"action {i}", "kind": "text", "text": "t" * 200} for i in range(500)],
+    )
+    print(f"\nfile: {len(file)} characters")
+    # (A tenth or two of a second on an idle computer, and about twice that with every core at work. Beside more than that the
+    # wall was over a second in waiting for a processor: taken in once more, by a new wall, where the program had less than three
+    # quarters of the time it stood still. That the file itself is read beside the wall is held by the test below, which goes by no clock.)
+    for attempt in range(6):
+        stood, worked = stands_still_for(tmp_path / f"w{attempt}", file)
+        if stood < 1.0 or worked >= 0.75 * stood:
+            break
+    assert stood < 1.0, f"a file holds every tile up for a second or more: {stood:.2f} s, the program at work for {worked:.2f} s of it"
+
+
+def test_the_wall_answers_while_a_plain_file_is_read_and_each_file_has_its_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Not by the clock: the reading of the first file does not end before the wall has answered somebody else meanwhile.
+
+    Two more that come while it is read wait for it, and none is told that the wall is busy; they are read one at a time.
+    """
+    reading, answered, at_once, most = threading.Event(), threading.Event(), [0], [0]
+    real = exchange.unpack
+
+    def unpack(text: str, passphrase: str) -> exchange.Content:
+        at_once[0] += 1
+        most[0] = max(most[0], at_once[0])
+        reading.set()
+        try:
+            assert answered.wait(20), "nobody was answered while a file was read"
+            return real(text, passphrase)
+        finally:
+            at_once[0] -= 1
+
+    monkeypatch.setattr(exchange, "unpack", unpack)
+    with wall(tmp_path) as admin:
+        replies: dict[int, Any] = {}
+
+        def take(number: int) -> None:
+            mine = TestClient(admin.app, headers=admin.headers, cookies=admin.cookies, client=("127.0.0.1", 50080 + number))
+            mine.portal = admin.portal
+            replies[number] = taken(mine, plain(devices=[{"url": nowhere(3000 + number), "kind": "kvmd", "name": f"KVM {number}"}]), ("devices",))
+
+        threads = [threading.Thread(target=take, args=(number,)) for number in range(3)]
+        for thread in threads:
+            thread.start()
+        assert reading.wait(20)
+        try:
+            assert visitor(admin, 50070).get("/healthz").status_code == 200
+        finally:
+            answered.set()
+            for thread in threads:
+                thread.join()
+        assert [replies[number].status_code for number in range(3)] == [200, 200, 200] and most[0] == 1
+        assert sorted(device["name"] for device in admin.get("/api/v1/wall").json()["devices"]) == ["KVM 0", "KVM 1", "KVM 2"]
 
 
 # --- what one file can do to the listing of the wall ------------------------------------------------------------

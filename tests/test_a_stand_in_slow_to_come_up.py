@@ -20,6 +20,7 @@ from typing import Any
 import pytest
 import uvicorn
 
+import tests
 from tests import ServerThread
 from tests.fake_amt import FakeAmt
 from tests.fake_redfish import FakeBmc
@@ -67,6 +68,31 @@ def test_the_stand_in_amt_machine_and_vnc_server_are_waited_for_past_ten_seconds
     finally:
         machine.stop()
         server.stop()
+
+
+def test_only_time_in_which_the_program_ran_is_counted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The wait for a web server went by the clock on the wall (30 s then), and one run on a busy Windows computer went past it
+    (test_hardening's later web server, 44 s in all where it takes 7) with nothing wrong: its process, held still for 35 s by
+    force, says the same. A look that comes a minute late is one look."""
+    clock, looks, up, over = [0.0], [0], threading.Event(), threading.Event()
+
+    def sleep(seconds: float) -> None:
+        looks[0] += 1
+        clock[0] += 70.0 if looks[0] == 2 else seconds
+        if looks[0] == 5:
+            up.set()
+
+    monkeypatch.setattr(tests, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
+    try:
+        ServerThread("a stand-in", over.wait, up.is_set).start()
+        assert looks[0] == 5 and clock[0] > 70
+        # One that never comes up is still given up after a minute, and it is said where it stood.
+        looks[0], clock[0] = 10, 0.0
+        with pytest.raises(RuntimeError, match=r"another did not start within a minute.*in wait") as failed:
+            ServerThread("another", over.wait, lambda: False).start()
+        assert 60 <= clock[0] < 61, (clock, failed.value)
+    finally:
+        over.set()
 
 
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")  # (the ends it makes on purpose)

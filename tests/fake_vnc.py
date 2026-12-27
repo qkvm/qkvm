@@ -392,6 +392,9 @@ class VncState:
     # Seconds after its ServerInit at which it ends every connection, as a server with a time limit of its own does
     # (TigerVNC's MaxConnectionTime); 0: never.
     ends_after: float = 0.0
+    hangs_up_at_a_letting_go: bool = False  # it ends every connection at the first key event that lets go
+    keeps_silent: bool = False  # it reads on, and answers no request for as long as this is set
+    hangs_up_after_keys: int = 0  # the connection on which this many key events have come (of all there were) ends right there, whatever came with the last (0: none)
     # What happened, for the tests to look at.
     connections: int = 0
     handshakes: int = 0  # completed, screen size and name sent
@@ -404,6 +407,7 @@ class VncState:
     requests: list[tuple[bool, int, int, int, int]] = field(default_factory=list)
     keys: list[tuple[int, bool]] = field(default_factory=list)
     pointers: list[tuple[int, int, int]] = field(default_factory=list)
+    events: list[tuple[str, tuple[int, ...]]] = field(default_factory=list)  # both, in the order they came: ("key", ...), ("pointer", ...)
     cut_texts: list[bytes] = field(default_factory=list)
     dirty: list[Region] = field(default_factory=list)  # changed since the last update: an incremental request is answered with these
     updates_sent: int = 0
@@ -517,6 +521,7 @@ class FakeVnc:
         self._started = threading.Event()
         self._serving = ServerThread("fake VNC server", self._run, self._started.is_set)
         self._connections: set[asyncio.Task[None]] = set()
+        self._deaf: set[asyncio.Task[None]] = set()  # connections whose line went dead (see `go_dead`)
 
     def start(self) -> FakeVnc:
         self._serving.start()  # (as every stand-in: a minute on a loaded computer, and why, where its thread ended)
@@ -533,6 +538,16 @@ class FakeVnc:
         """End every connection there is, as a server that restarts does."""
         if self._loop is not None:
             self._loop.call_soon_threadsafe(self._drop)
+
+    def go_dead(self) -> None:
+        """The line of every connection there is goes dead without a word, as where a cable is pulled: nothing said over it from
+        now on arrives, neither way, and neither end is told. (A connection made after this is as ever.)"""
+        self._deaf |= self._connections
+
+    async def _on_a_dead_line(self) -> None:
+        """Where the line went dead, nothing further is read or answered on it, for as long as it lasts."""
+        if asyncio.current_task() in self._deaf:
+            await asyncio.Event().wait()
 
     def _drop(self) -> None:
         for task in list(self._connections):
@@ -586,6 +601,7 @@ class FakeVnc:
         finally:
             self.state.open -= 1
             self._connections.discard(task)
+            self._deaf.discard(task)
             try:
                 await wire.close()
             except Exception:
@@ -737,11 +753,11 @@ class FakeVnc:
             while True:
                 if pending is not None and not state.pushes:
                     incremental, region = pending
-                    if not incremental:
+                    if not incremental and not state.keeps_silent:
                         pending = None
                         await send([region], True)
                         continue
-                    if state.dirty:
+                    if state.dirty and not state.keeps_silent:
                         regions, state.dirty = list(state.dirty), []
                         pending = None
                         await send(regions, False)
@@ -754,6 +770,7 @@ class FakeVnc:
                         continue
                 else:
                     kind = (await wire.read(1))[0]
+                await self._on_a_dead_line()
                 if kind == 0:  # SetPixelFormat
                     fmt = PixelFormat.read((await wire.read(19))[3:])
                     state.formats.append(fmt)
@@ -778,10 +795,14 @@ class FakeVnc:
                     down, keysym = struct.unpack(">BxxI", await wire.read(7))
                     if asyncio.get_running_loop().time() >= taking_keys_at:
                         state.keys.append((keysym, down != 0))
+                        state.events.append(("key", state.keys[-1]))
+                        if len(state.keys) == state.hangs_up_after_keys or (state.hangs_up_at_a_letting_go and not down):
+                            return
                 elif kind == 5:  # PointerEvent
                     buttons, x, y = struct.unpack(">BHH", await wire.read(5))
                     if asyncio.get_running_loop().time() >= taking_pointer_at:
                         state.pointers.append((x, y, buttons))
+                        state.events.append(("pointer", state.pointers[-1]))
                 elif kind == 6:  # ClientCutText
                     (length,) = struct.unpack(">3xI", await wire.read(7))
                     state.cut_texts.append(await wire.read(length))
@@ -896,6 +917,7 @@ class Behind(FakeVnc):
     def __init__(self, state: VncState) -> None:  # (FakeVnc's own makes a socket and a thread: neither is wanted here)
         self.state = state
         self._connections: set[asyncio.Task[None]] = set()
+        self._deaf: set[asyncio.Task[None]] = set()
 
     async def serve(self, websocket: Any, most: int = 2**20) -> None:
         """One session over a Starlette WebSocket that is accepted already, in binary frames of at most `most` bytes."""

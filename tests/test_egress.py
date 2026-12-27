@@ -104,6 +104,15 @@ def test_this_computer_only_with_the_switch_for_private_addresses(address: str) 
     assert egress.judge(address, private_ok=True, own=OWN, port=8080, own_ports=frozenset({8787})) is None
 
 
+@pytest.mark.parametrize(("address", "port"), [("10.0.0.1", 443), ("100.64.0.1", 443), ("fd00::1", 443), ("::ffff:192.168.1.20", 443), ("127.0.0.1", 443), ("8.8.4.4", 443)])
+def test_where_there_is_no_switch_none_is_named(address: str, port: int) -> None:
+    # (0.6.0: a service whose hosts are fixed, Microsoft's: no switch lets it lead into the network, and none is to be looked for.)
+    own = frozenset({"8.8.4.4"})
+    with_one, without = (egress.judge(address, private_ok=switch, own=own, port=port, own_ports=frozenset({8787})) for switch in (False, None))
+    assert with_one is not None and "May be a private address" in with_one
+    assert without is not None and "switch" not in without and "destination" not in without
+
+
 def run(job: Any) -> Any:
     return asyncio.run(job)
 

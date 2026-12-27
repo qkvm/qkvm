@@ -7,9 +7,11 @@ under a name that is no backup's until it is complete and reads back whole; the 
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
+import random
 import re
 import sqlite3
 import stat
@@ -275,6 +277,334 @@ def test_a_backup_named_later_than_now_never_makes_the_new_one_go(tmp_path: Path
     assert backup.verify(new, KEY).devices == 1
 
 
+# --- which are this wall's own (whoever may put files into the folder, and not remove any, had them removed by the wall) ---
+
+
+def made_at(folder: Path, when: float, key: bytes = KEY, **given: Any) -> Path:
+    """A backup as it was made at `when`."""
+    with pytest.MonkeyPatch.context() as then:
+        then.setattr(time, "time", lambda: when)
+        return made(folder, key, **given)
+
+
+NOW = 1_797_000_000.0  # (a time of these tests' own; a day later each)
+DAY = 86400.0
+
+
+def named(when: float, number: int = 0, key: bytes = KEY) -> str:
+    return f"qkvm-backup-{backup.key_id(key)}-{time.strftime('%Y%m%d-%H%M%S', time.gmtime(when))}{f'-{number}' if number else ''}{backup.SUFFIX}"
+
+
+def test_files_that_only_have_a_backups_name_push_none_of_the_walls_out(tmp_path: Path) -> None:
+    folder = tmp_path / "backups"
+    own = [made_at(folder, NOW + day * DAY) for day in range(3)]
+    planted = [folder / named(NOW + 2.5 * DAY, number) for number in range(8)]
+    for number, path in enumerate(planted):
+        # (Empty; no backup; a head as a real one has, which is in clear, with this key's mark and the time of its name, and a
+        # piece of the right length behind it, which nobody without the key can seal.)
+        forged = backup._head(KEY, __version__, NOW + 2.5 * DAY) + (backup.LAST | 5000).to_bytes(4, "big") + os.urandom(5000)
+        path.write_bytes([b"", b"not a backup", forged][number % 3])
+    new = made_at(folder, NOW + 3 * DAY, keep=4)
+    assert all(path.exists() for path in (*own, new)), "the wall's own were removed for files that are no backups"
+    # Counted among themselves they are pruned as ever, and what is none of them is left as it is.
+    newer = made_at(folder, NOW + 4 * DAY, keep=2)
+    assert [path.name for path in own if path.exists()] == [] and new.exists() and newer.exists()
+    assert all(path.exists() for path in planted)
+
+
+def test_a_copy_of_a_backup_counts_no_more_than_the_backup(tmp_path: Path) -> None:
+    """Who may read the folder can copy a real one: with a number behind its time, or under another time."""
+    folder = tmp_path / "backups"
+    own = [made_at(folder, NOW + day * DAY) for day in range(3)]
+    numbered = [folder / named(NOW + 2 * DAY, number) for number in range(1, 8)]
+    later = [folder / named(NOW + (2 + number / 10) * DAY) for number in range(1, 8)]
+    for path in (*numbered, *later):
+        path.write_bytes(own[2].read_bytes())
+    new = made_at(folder, NOW + 3 * DAY, keep=4)
+    assert all(path.exists() for path in (*own, new)), "the wall's own were removed for copies of one"
+    made_at(folder, NOW + 4 * DAY, keep=2)
+    assert not any(path.exists() for path in (*own, *numbered)) and new.exists()  # (its copies go with it)
+    assert all(path.exists() for path in later)  # (whose name is not its time: none of qKVM's)
+
+
+def test_an_old_one_put_back_goes_first_and_takes_no_good_one_with_it(tmp_path: Path) -> None:
+    """One pruned long ago, of which somebody kept a copy: it is a backup of the wall's, and the oldest, by its sealed time."""
+    folder = tmp_path / "backups"
+    old = made_at(folder, NOW - 100 * DAY)
+    kept = old.read_bytes()
+    old.unlink()
+    own = [made_at(folder, NOW + day * DAY) for day in range(2)]
+    for number in range(6):  # (put back as it was, and with numbers behind its time: one backup)
+        (folder / named(NOW - 100 * DAY, number)).write_bytes(kept)
+    new = made_at(folder, NOW + 2 * DAY, keep=3)
+    assert backup.listed(folder) == [new, *own[::-1]]
+
+
+def test_backups_made_while_the_clock_was_a_year_ahead_stay_until_that_time_comes(tmp_path: Path) -> None:
+    """They are later than any made since, which one that is made never removes; nor do they count against those since."""
+    folder = tmp_path / "backups"
+    before = [made_at(folder, NOW + day * DAY) for day in range(2)]
+    ahead = [made_at(folder, NOW + (365 + day) * DAY, keep=9) for day in range(2)]
+    since = [made_at(folder, NOW + day * DAY, keep=3) for day in range(2, 6)]
+    assert [path.exists() for path in (*before, *ahead, *since)] == [False, False, True, True, False, True, True, True]
+    # A year on they are what they say, and go in their turn.
+    later = [made_at(folder, NOW + (367 + day) * DAY, keep=3) for day in range(3)]
+    assert backup.listed(folder) == later[::-1]
+
+
+def test_two_backups_of_one_second_are_two(tmp_path: Path) -> None:
+    folder = tmp_path / "backups"
+    own = [made_at(folder, NOW) for _ in range(3)]
+    assert [path.name for path in own] == [named(NOW, number) for number in range(3)]
+    new = made_at(folder, NOW + DAY, keep=3)
+    assert [path.exists() for path in (*own, new)] == [False, True, True, True]
+
+
+def test_one_that_cannot_be_read_this_time_is_neither_counted_nor_removed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    folder = tmp_path / "backups"
+    own = [made_at(folder, NOW + day * DAY) for day in range(4)]
+    real = backup._in_the_folder
+
+    def hiccup(path: Path) -> Any:
+        if path == own[3]:
+            raise OSError(5, "the share does not answer")
+        return real(path)
+
+    monkeypatch.setattr(backup, "_in_the_folder", hiccup)
+    made_at(folder, NOW + 4 * DAY, keep=3)
+    assert [path.exists() for path in own] == [False, True, True, True]  # (two of those read are kept, and it)
+    monkeypatch.undo()
+    made_at(folder, NOW + 5 * DAY, keep=3)
+    assert [path.exists() for path in own] == [False, False, False, True]
+
+
+def test_what_is_no_backup_is_counted_for_the_log(tmp_path: Path) -> None:
+    folder = tmp_path / "backups"
+    own = [made_at(folder, NOW + day * DAY) for day in range(2)]
+    (folder / named(NOW + 1.5 * DAY)).write_bytes(b"")
+    (folder / named(NOW + 1.6 * DAY)).write_bytes(own[0].read_bytes())
+    for day in range(2):  # (another wall's, in the same folder: none of the files that are named as this one's)
+        made_at(folder, NOW + day * DAY, bytes(range(1, 33)))
+    said: dict[str, Any] = {"settings": SETTINGS, "data_key": DATA_KEY, "logs": [], "history": None, "program": __version__}
+    done = backup.make(folder, KEY, **said, keep=2)
+    assert (done.strange, done.left_alone) == ([named(NOW + 1.5 * DAY)], 1)  # (what opens may be a good one all the same: under another name)
+
+
+@pytest.mark.parametrize(
+    "said",
+    [
+        {"key": "\N{LATIN SMALL LETTER E WITH ACUTE}" * 16},
+        {"key": "\ud800"},
+        {"key": 1},
+        {"made": 10**400},
+        {"made": -(10**400)},
+        {"made": "never"},
+        {"salt": "\N{LATIN SMALL LETTER E WITH ACUTE}"},
+        {"salt": None},
+        {"program": "\ud800"},
+        {"version": 10**400},
+    ],
+    ids=lambda said: f"{next(iter(said))} {str(next(iter(said.values()))).encode('ascii', 'backslashreplace').decode()[:20]}",
+)
+def test_whatever_the_head_of_a_file_says_the_run_goes_through(tmp_path: Path, said: dict[str, Any]) -> None:
+    """Who may put files into the folder writes any head: a run that failed over one would fail each time, and prune nothing."""
+    folder = tmp_path / "backups"
+    own = [made_at(folder, NOW + day * DAY) for day in range(2)]
+    head = json.loads(own[0].read_bytes()[len(backup.MAGIC) :].split(b"\n")[0]) | said
+    planted = folder / named(NOW + 1.5 * DAY)
+    planted.write_bytes(backup.MAGIC + json.dumps(head).encode() + b"\n" + backup.TAG.to_bytes(4, "big") + bytes(backup.TAG))
+    new = made_at(folder, NOW + 2 * DAY, keep=2)
+    assert [path.exists() for path in (*own, new, planted)] == [False, True, True, True]
+    with pytest.raises(backup.BackupError):  # (nor does Verify or a restore of one)
+        backup.verify(planted, KEY)
+
+
+def test_whatever_head_is_read_it_is_a_backups_or_said_to_be_none(tmp_path: Path) -> None:
+    """Verify, a restore and the pruning read a head by one reader: BackupError is all that may come out of it."""
+    chance = random.Random(20261224)
+    whole = made_at(tmp_path, NOW).read_bytes()
+    line = whole.index(b"\n", len(backup.MAGIC))
+    good = json.loads(whole[len(backup.MAGIC) : line])
+    e_acute, digit = "\N{LATIN SMALL LETTER E WITH ACUTE}", "\N{ARABIC-INDIC DIGIT THREE}"
+    values = [
+        None, True, False, 0, -1, 1, 2, 1.5, -0.0, float("inf"), float("nan"), 10**15, 10**400, -(10**4000), "", " ", "1", "x" * 3000, e_acute, digit * 16, "\ud800", "\0" * 16, "0.5.0", "9" * 4000,
+        "9" * 1500 + ".1.1", "v1.2.3", "1.2.3rc4", f"{digit}.{digit}.{digit}", "A" * 43 + "=", "A" * 44, good["key"], good["key"].upper(), good["salt"], good["made"] + 1, [], [1], [[]] * 50, {}, {"a": 1},
+    ]  # fmt: skip
+    heads = []
+    for name in good:
+        heads += [json.dumps({**good, name: value}).encode() for value in values]
+        heads.append(json.dumps({other: value for other, value in good.items() if other != name}).encode())
+    for _ in range(3000):
+        heads.append(json.dumps({**good, **{name: chance.choice(values) for name in chance.sample(list(good), chance.randint(2, len(good)))}}).encode())
+    for _ in range(3000):
+        altered = bytearray(whole[len(backup.MAGIC) : line])
+        for _ in range(chance.randint(1, 4)):
+            altered[chance.randrange(len(altered))] = chance.randrange(256)
+        heads.append(bytes(altered))
+    heads += [chance.randbytes(chance.randrange(300)) for _ in range(500)]
+    heads += [b"", b"[" * 4000, b'{"a":' * 800, b"{" * 5000, b"[" + b"9" * 4090 + b"]", b"null", b'"a"', b"\xff\xfe"]
+    behind = [whole[line:], b"\n", b"", b"\n\0\0\0\0", b"\n\xff\xff\xff\xff", b"\n\0\0\0\x10" + bytes(16), b"\n\x80\0\0\x10" + bytes(16)]
+    opened = 0
+    for head in heads:
+        try:
+            one = backup._Opened(io.BytesIO(backup.MAGIC + head + chance.choice(behind)), KEY)
+            next(one._frames())
+        except backup.BackupError as ex:
+            assert ex.message.isprintable(), ascii(ex.message)
+        else:
+            opened += 1
+            assert json.loads(head) == good, head
+    assert opened < len(heads) / 10
+
+
+def test_a_later_version_s_backup_is_left_alone_and_not_said_to_be_none(tmp_path: Path) -> None:
+    """After going back to the version before: this one cannot tell how the later one writes them, but it is a good one."""
+    folder = tmp_path / "backups"
+    said: dict[str, Any] = {"settings": SETTINGS, "data_key": DATA_KEY, "logs": [], "history": None}
+    with pytest.MonkeyPatch.context() as then:
+        then.setattr(time, "time", lambda: NOW)
+        then.setattr(backup, "verify", lambda *args: None)  # (which reads what it has made, and this version cannot)
+        later = folder / backup.make(folder, KEY, **said, program="99.0.0", keep=7).name
+    own = [made_at(folder, NOW + day * DAY) for day in range(1, 4)]
+    done = backup.make(folder, KEY, **said, program=__version__, keep=2)
+    assert (done.strange, done.left_alone) == ([], 1) and [path.exists() for path in (later, *own)] == [True, False, False, True]
+
+
+def test_backups_damaged_where_they_begin_stay_and_are_said_to_be_none(tmp_path: Path) -> None:
+    """Nothing tells such a one from a file somebody put there; no restore reads it either. Whoever runs the wall may delete it."""
+    folder = tmp_path / "backups"
+    own = [made_at(folder, NOW + day * DAY, keep=9) for day in range(4)]
+    changed, cut = own[:2]
+    data = bytearray(changed.read_bytes())
+    data[data.index(b"\n", len(backup.MAGIC)) + 20] ^= 1
+    changed.write_bytes(data)
+    cut.write_bytes(cut.read_bytes()[:-30])
+    said: dict[str, Any] = {"settings": SETTINGS, "data_key": DATA_KEY, "logs": [], "history": None, "program": __version__}
+    done = backup.make(folder, KEY, **said, keep=2)
+    assert (done.strange, done.left_alone, done.pruned) == ([cut.name, changed.name], 0, [own[2].name])
+    assert changed.exists() and cut.exists() and own[3].exists()
+
+
+def test_another_key_s_backup_under_a_name_of_this_key_s_is_not_said_to_be_none(tmp_path: Path) -> None:
+    """Somebody renamed it: its own key opens it."""
+    folder, said = tmp_path / "backups", {"settings": SETTINGS, "data_key": DATA_KEY, "logs": [], "history": None, "program": __version__}
+    theirs = made_at(tmp_path / "theirs", NOW, bytes(range(1, 33)))
+    own = [made_at(folder, NOW + day * DAY) for day in range(1, 3)]
+    renamed = theirs.rename(folder / named(NOW))
+    done = backup.make(folder, KEY, **said, keep=1)
+    assert (done.strange, done.left_alone) == ([], 1) and [path.exists() for path in (renamed, *own)] == [True, False, False]
+
+
+def test_a_run_looks_into_so_many_files_at_the_most_the_newest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Somebody may put any number of files there: twenty thousand empty ones took a run some twenty seconds."""
+    assert backup.MOST_LOOKED_INTO > 2 * 365, "it does not reach as far as there are backups to keep"
+    monkeypatch.setattr(backup, "MOST_LOOKED_INTO", 5)
+    folder = tmp_path / "backups"
+    own = [made_at(folder, NOW + day * DAY) for day in range(4)]
+    planted = [folder / named(NOW - (1 + number) * DAY) for number in range(20)]
+    for path in planted:
+        path.write_bytes(b"")
+    read = []
+    real = backup._in_the_folder
+
+    def reading(path: Path) -> Any:
+        if path in (*own, *planted):
+            read.append(path)
+        return real(path)
+
+    monkeypatch.setattr(backup, "_in_the_folder", reading)
+    said: dict[str, Any] = {"settings": SETTINGS, "data_key": DATA_KEY, "logs": [], "history": None, "program": __version__}
+    done = backup.make(folder, KEY, **said, keep=2)
+    assert read == [*own[::-1], planted[0]]
+    assert done.pruned == [path.name for path in own[2::-1]]
+    assert (done.strange, done.left_alone) == ([planted[0].name], 19)  # (never what was not looked into: the wall's own may be there)
+
+
+def test_nothing_is_read_where_nothing_can_be_too_many(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Backups may lie on a share, and each look at one is up to a mebibyte."""
+    folder = tmp_path / "backups"
+    own = [made_at(folder, NOW + day * DAY) for day in range(3)]
+    read = []
+    real = backup._in_the_folder
+
+    def reading(path: Path) -> Any:
+        read.append(path.name)
+        return real(path)
+
+    monkeypatch.setattr(backup, "_in_the_folder", reading)
+    made_at(folder, NOW + 3 * DAY, keep=4)
+    assert len(read) == 1 and not {path.name for path in own}.intersection(read)  # (the new one, read back)
+
+
+def in_time(work: Any, pipe: Path) -> Any:
+    """What `work` gives back, or raises; red where it waits for whoever writes into `pipe`, and then freed of that."""
+    import threading
+
+    ended: list[Any] = []
+
+    def run() -> None:
+        try:
+            ended.append((work(), None))
+        except Exception as ex:  # (handed to the test's own thread)
+            ended.append((None, ex))
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(20)
+    waited = thread.is_alive()
+    if waited:
+        os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+        thread.join(20)
+    assert not waited, "it waits for somebody to write into a pipe"
+    given, raised = ended[0]
+    if raised is not None:
+        raise raised
+    return given
+
+
+def put_in_place_of(path: Path, what: str) -> None:
+    """In one step, as whoever owns a file in the folder can: a pipe, or a link to the file that was there."""
+    other = path.with_name("other")
+    if what == "a pipe":
+        os.mkfifo(other)
+    else:
+        elsewhere = path.parent.parent / "elsewhere"
+        elsewhere.write_bytes(path.read_bytes())
+        other.symlink_to(elsewhere)
+    os.replace(other, path)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes among the files here")
+@pytest.mark.parametrize("what", ["a pipe", "a link"])
+def test_a_file_swapped_for_something_else_after_the_look_at_the_folder_is_passed_over(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, what: str) -> None:
+    """Where others may write into the folder too: a pipe put there held the run until its bound, and every later one was
+    refused until qKVM was restarted."""
+    folder = tmp_path / "backups"
+    own = [made_at(folder, NOW + day * DAY) for day in range(3)]
+    looked = backup._backups
+
+    def swapped_after(where: Path) -> Any:
+        there = looked(where)
+        if own[2].is_file() and not own[2].is_symlink():
+            put_in_place_of(own[2], what)
+        return there
+
+    monkeypatch.setattr(backup, "_backups", swapped_after)
+    new = in_time(lambda: made_at(folder, NOW + 3 * DAY, keep=3), own[2])
+    assert new.is_file() and own[0].is_file() and own[1].is_file()  # (what is no file of the folder's pushes no backup out)
+    assert own[2].is_fifo() if what == "a pipe" else own[2].is_symlink()  # (nor is it taken away)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no named pipes among the files here")
+@pytest.mark.parametrize("what", ["a pipe", "a link"])
+def test_a_backup_swapped_for_something_else_is_not_verified_and_nothing_waits(tmp_path: Path, what: str) -> None:
+    path = made_at(tmp_path / "backups", NOW)
+    assert backup.verify(path, KEY).accounts >= 0
+    put_in_place_of(path, what)
+    with pytest.raises(OSError):
+        in_time(lambda: backup.verify(path, KEY), path)
+
+
 def test_a_thread_that_cannot_be_started_holds_no_place() -> None:
     # (The re-review of wave 3, a nit.) Counted before it was started, a thread the system would not start held its place for
     # good, and two such held the folder. It is busy now, said as busy, and nothing is held.
@@ -330,6 +660,106 @@ def test_a_late_end_is_told_before_its_place_is_given_back() -> None:
     while lane.held and time.monotonic() < deadline:
         time.sleep(0.01)
     assert lane.held == 0
+
+
+def slow_after_saying_an_end(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
+    """A thread of the backups that says how its work ended stands still for `seconds` right after (a computer under load)."""
+    import concurrent.futures
+    import threading
+
+    def slowed(said: Any) -> Any:
+        def saying(self: concurrent.futures.Future[Any], what: Any) -> None:
+            said(self, what)
+            if threading.current_thread().name == "backup-folder":
+                time.sleep(seconds)
+
+        return saying
+
+    for name in ("set_result", "set_exception"):
+        monkeypatch.setattr(concurrent.futures.Future, name, slowed(getattr(concurrent.futures.Future, name)))
+
+
+@pytest.mark.parametrize("first", ["made", "failed"])
+def test_a_folder_is_free_once_its_work_is_said_to_have_ended(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, first: str) -> None:
+    # (Beside a busy computer, 0.6.0.) The end was said before the folder's place was given back: work begun into it at once was
+    # refused, as if the work that had just ended were still at it.
+    import asyncio
+
+    slow_after_saying_an_end(monkeypatch, 0.5)
+
+    def work() -> str:
+        if first == "failed":
+            raise OSError("no space")
+        return "made"
+
+    async def both() -> None:
+        lane = backup.FolderThreads(3, "every place is held", same_folder="one folder, one at a time")
+        try:
+            assert await lane.run(20.0, work, folder=str(tmp_path / "folder")) == first
+        except OSError:
+            assert first == "failed"
+        assert lane.holding(str(tmp_path / "folder")) is None
+        assert await lane.run(20.0, lambda: "the next", folder=str(tmp_path / "folder")) == "the next"  # (at once: no wait before it)
+
+    asyncio.run(both())
+
+
+@pytest.mark.parametrize("ends", ["made", "failed"])
+@pytest.mark.parametrize("waiter", ["waits", "stopped", "cut off"])
+def test_a_folder_is_held_for_as_long_as_its_work_goes_on_and_until_a_late_end_is_told(tmp_path: Path, waiter: str, ends: str) -> None:
+    # (With the test above: what giving the place back sooner is not to change.) No other work is begun into the folder while
+    # the first goes on, whether anybody still waits for it or not; an end nobody waited for is told once, its place still held.
+    import asyncio
+    import threading
+
+    folder = str(tmp_path / "folder")
+    entered, let_go = threading.Event(), threading.Event()
+    begun: list[int] = []
+    told: list[tuple[Any, str, int]] = []
+
+    def work() -> str:
+        entered.set()
+        assert let_go.wait(30)
+        if ends == "failed":
+            raise OSError("no space")
+        return "made"
+
+    async def both() -> None:
+        lane = backup.FolderThreads(3, "every place is held", same_folder="one folder, one at a time")
+
+        async def refused() -> None:
+            with pytest.raises(backup.FolderHeld):
+                await lane.run(20.0, lambda: begun.append(1), folder=folder)
+            assert begun == [] and lane.held == 1
+
+        def late(result: Any, failure: BaseException | None) -> None:
+            told.append((result, str(failure or ""), lane.held))
+
+        first = asyncio.create_task(lane.run(0.5 if waiter == "cut off" else 20.0, work, late=late, folder=folder))
+        try:
+            assert await asyncio.to_thread(entered.wait, 20)
+            if waiter != "cut off":
+                await refused()
+            if waiter == "stopped":
+                first.cancel()
+            if waiter != "waits":
+                with pytest.raises(asyncio.CancelledError if waiter == "stopped" else backup.FolderTimeout):
+                    await first
+                await refused()
+        finally:
+            let_go.set()
+        if waiter == "waits":
+            with pytest.raises(OSError, match="no space") if ends == "failed" else contextlib.nullcontext():
+                assert await first == "made"
+        for _ in range(1000):
+            if not lane.held:
+                break
+            await asyncio.sleep(0.01)
+        assert lane.held == 0
+        assert told == ([] if waiter == "waits" else [("made", "", 1)] if ends == "made" else [(None, "no space", 1)])
+        assert await lane.run(20.0, lambda: "the next", folder=folder) == "the next"
+
+    asyncio.run(both())
 
 
 def another_name_for(folder: Path, alias: Path) -> None:

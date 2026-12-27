@@ -15,6 +15,7 @@ import asyncio
 import itertools
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,7 @@ import pytest
 
 from qkvm import kvm, video
 from tests.fake_kvm import FakeKvm, FakeState
+from tests.standstills import Standstills
 from tests.test_live import a_jpeg
 from tests.test_wall import add, wait_until, wall
 
@@ -33,15 +35,38 @@ def quick(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(kvm, "STATUS_TTL", 0)
     monkeypatch.setattr(kvm, "SEEN_WITHIN", 3.0)
     monkeypatch.setattr(kvm, "RESET_LOOK_EVERY", 0.1)
+    # (The program gives the picture before the press two seconds, and judges nothing without it. A busy computer took longer to
+    # make and read it, and the reset was said done: not what these are about, but for the one that sets a time of its own.)
+    monkeypatch.setattr(kvm, "RESET_BEFORE_WITHIN", 10.0)
 
 
 @pytest.fixture
 def seen_in_time(monkeypatch: pytest.MonkeyPatch) -> None:
-    """For a change that is to be seen: the program's own twenty seconds for it (they cost nothing: it is over at the change),
-    and ten for the screen before the press. The three above also hold the start of the video worker that compares the
-    pictures, which a busy computer does not make in every time; they are for what is to be said once they are over."""
+    """For a change that is to be seen: the program's own twenty seconds for it (they cost nothing: it is over at the change).
+    The three above are for what is to be said once they are over."""
     monkeypatch.setattr(kvm, "SEEN_WITHIN", 20.0)
-    monkeypatch.setattr(kvm, "RESET_BEFORE_WITHIN", 10.0)
+
+
+@pytest.fixture(autouse=True)
+def compared_by_a_worker_that_runs(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """The first video session a reset asks for has its worker running already. (The program starts one with the first picture,
+    within the time a reset is looked for, and where there is none by then nothing is looked for and nothing said. Of the three
+    seconds here a busy computer had none left, and the reset was said done: a loaded Windows took 2.6 to 5.6 s for it.) The
+    pictures of these tests are made by the program too, in a worker that is not that one: made without a session of their own,
+    the first of them took the one meant for the reset, and closed it."""
+    drawing, make = video.VideoSession(), video.encode_jpeg
+
+    def drawn(frame: Any, width: int | None, quantizer: int, session: video.VideoSession | None = None) -> bytes:
+        return make(frame, width, quantizer, drawing if session is None else session)
+
+    monkeypatch.setattr(video, "encode_jpeg", drawn)
+    session = video.VideoSession()
+    wait_until(lambda: kvm.squares_of(a_jpeg(BLUE), session) is not None, "a picture could not be read", timeout=300)
+    ready, another = [session], video.VideoSession
+    monkeypatch.setattr(video, "VideoSession", lambda: ready.pop() if ready else another())
+    yield
+    session.close()
+    drawing.close()
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -68,7 +93,7 @@ def after_the_press(fake: FakeKvm, then: Any) -> threading.Thread:
     """`then()` once the stand-in's board has been told to press reset."""
 
     def run() -> None:
-        wait_until(lambda: "atx reset" in fake.state.actions, "reset was never pressed")
+        wait_until(lambda: "atx reset" in fake.state.actions, "reset was never pressed", timeout=30)
         time.sleep(0.3)
         then()
 
@@ -249,7 +274,7 @@ def test_a_reset_is_not_judged_by_another_computers_screen(tmp_path: Path, after
 AT_THE_PRESS = {  # (how its switch is at the press, on a KVM of two inputs, and what is done after: the note)
     "its switch does not answer, then its own restart": ("bad_gateway", 0.0, None, True, SWITCH_UNSAID),
     "its switch says it has none, then its own restart": ("empty", 0.0, None, True, SWITCH_UNSAID),
-    "its switch is slow beside a slow picture, then its own restart": ("", 0.45, 1.6, True, SWITCH_UNSAID),
+    "its switch is slow beside a slow picture, then its own restart": ("", 3.5, 1.6, True, SWITCH_UNSAID),
     "its switch does not answer, and nothing changes": ("bad_gateway", 0.0, None, False, NOT_SEEN),
 }  # fmt: skip
 
@@ -260,8 +285,10 @@ def test_a_reset_whose_switch_does_not_say_at_the_press_is_still_judged(tmp_path
     # (no answer, its word that it has none, or late beside a slow picture) left the reset looked at by nothing, and said
     # done. The screen is judged all the same; a change of it is not taken for the restart, not knowing whose it is.
     reply_said, holds, picture_holds, changes, note = AT_THE_PRESS[case]
-    if changes:  # (see `seen_in_time`; the time for the screen before the press is what the slow one of these is about)
+    if changes:  # (see `seen_in_time`)
         monkeypatch.setattr(kvm, "SEEN_WITHIN", 20.0)
+    if holds:  # (the time for the screen before the press is what this one is about: enough for one answer of the switch, not two)
+        monkeypatch.setattr(kvm, "RESET_BEFORE_WITHIN", 6.0)
     fake = a_comet(ports=[BLUE, BLACK])
     try:
         with wall(tmp_path) as client:
@@ -307,43 +334,54 @@ def test_the_input_at_a_resets_press_is_known_only_where_both_reads_of_its_switc
     assert asyncio.run(run()) == kvm.Screen(True, (640, 480), picture, known, several=True)
 
 
-def test_another_viewers_picture_from_before_the_press_is_no_look_after_it(tmp_path: Path) -> None:
+def test_another_viewers_picture_from_before_the_press_is_no_look_after_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # F7: a viewer asked for a picture of the same size as a reset reads, before the press; the screen changed after that
     # (still before the press); the viewer's picture, of the screen as it was, comes back after the press. It is no look at
     # the screen after the press: the screen stays as it was at the press, and the restart is said not seen.
+    # (The viewer waits for its picture however long the press takes. Told to ask again after the wall's second and a half, or
+    # given its picture just before that: which of the two it was decided what a second question at the end got.)
+    monkeypatch.setattr(kvm, "PICTURE_PATIENCE", 60.0)
     fake = a_comet()
     try:
         with wall(tmp_path) as client:
             device = add(client, fake.url)
             wait_until(lambda: status(client, device)["state"] == "online", "it was never seen")
-            before, hold = fake.state.picture, 2.0
-            fake.state.snapshot_holds = [hold]
+            before, comes = fake.state.picture, threading.Event()
+            fake.state.snapshot_holds = [comes]
             asked = len(fake.state.snapshots_at)
-            viewer = threading.Thread(target=lambda: client.get(f"/api/v1/devices/{device}/snapshot", params={"w": int(kvm.RESET_TIER)}), daemon=True)
+            shown: list[bytes] = []
+
+            def looks() -> None:
+                shown.append(client.get(f"/api/v1/devices/{device}/snapshot", params={"w": int(kvm.RESET_TIER)}).content)
+
+            viewer = threading.Thread(target=looks, daemon=True)
             viewer.start()
             wait_until(lambda: len(fake.state.snapshots_at) > asked, "the viewer's picture was never asked for")
             fake.state.picture = a_jpeg(BLACK)  # (the screen as it is from now on, through the press and after it)
             pressed: list[float] = []
+            came: list[float] = []
 
             def seen_pressed() -> None:
-                wait_until(lambda: "atx reset" in fake.state.actions, "reset was never pressed")
+                wait_until(lambda: "atx reset" in fake.state.actions, "reset was never pressed", timeout=30)
                 pressed.append(time.monotonic())
+                time.sleep(0.3)
+                came.append(time.monotonic())
+                comes.set()
 
             watching = threading.Thread(target=seen_pressed, daemon=True)
             watching.start()
             _, reply = press(client, device)
             answered = time.monotonic()
-            viewer.join(10)
-            watching.join(10)
+            viewer.join(30)
+            watching.join(30)
             assert reply.status_code == 200, reply.text
             assert reply.json()["note"] == (
                 "pressed; its screen was not seen to change within 3 seconds, and some machines keep their picture a while "
                 "through a restart: look at it before pressing again"
             ), reply.json()
             # (It was so: the viewer's picture came back after the press and before its answer, and it was of the screen before.)
-            came = fake.state.snapshots_at[asked] + hold
-            assert pressed and pressed[0] < came < answered, (pressed, came, answered)
-            assert client.get(f"/api/v1/devices/{device}/snapshot", params={"w": int(kvm.RESET_TIER)}).content == before
+            assert pressed and came and pressed[0] < came[0] < answered, (pressed, came, answered)
+            assert shown == [before]  # (what that viewer was shown)
     finally:
         fake.stop()
 
@@ -355,21 +393,21 @@ def test_a_resets_looks_go_at_their_pace_however_long_each_takes(tmp_path: Path,
     slow, every = 1.6, 1.0
     monkeypatch.setattr(kvm, "RESET_LOOK_EVERY", every)
     monkeypatch.setattr(kvm, "SEEN_WITHIN", 8.0)  # (room for three looks or more, after a video worker that is slow to start)
-    monkeypatch.setattr(kvm, "RESET_BEFORE_WITHIN", 5.0)  # (the picture before the press is as slow as the others: it is waited for)
     fake = a_comet(slow_snapshot=slow)
     try:
         with wall(tmp_path) as client:
             device = add(client, fake.url)
             wait_until(lambda: status(client, device)["state"] == "online", "it was never seen")
             asked = len(fake.state.snapshots_at)  # (the next is the picture before the press; the looks after it follow)
-            _, reply = press(client, device)
+            with Standstills() as stood:
+                _, reply = press(client, device)
             assert reply.status_code == 200, reply.text
             assert reply.json()["note"] == (
                 "pressed; its screen was not seen to change within 8 seconds, and some machines keep their picture a while "
                 "through a restart: look at it before pressing again"
             ), reply.json()
             looks = fake.state.snapshots_at[asked + 1 :]
-            gaps = [round(later - earlier, 2) for earlier, later in itertools.pairwise(looks)]
+            gaps = [round(later - earlier - stood.between(earlier, later), 2) for earlier, later in itertools.pairwise(looks)]  # (less what the computer stood still)
             # Paced from the end of each look, two are at least slow + every apart (less a tick of a coarse clock); a quarter of
             # a second below that leaves the rest of a look (its streamer's word, the picture read in the video worker) three
             # quarters of a second on a slow machine.

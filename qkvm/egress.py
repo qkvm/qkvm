@@ -124,7 +124,15 @@ class Own(NamedTuple):
     ports: frozenset[int]
 
 
-def _judge(ip: IP, private_ok: bool, own: set[IP], wall_port: bool) -> str | None:
+def _with_the_switch(private_ok: bool | None, why: str, it: str) -> str | None:
+    """Of an address of this computer or of a network of one's own: None where the destination's switch lets it through; else
+    why it does not go there, with the switch named where there is one (private_ok None: `judge`)."""
+    if private_ok:
+        return None
+    return why if private_ok is None else f'{why}, and this destination is not allowed {it} (its switch "May be a private address")'
+
+
+def _judge(ip: IP, private_ok: bool | None, own: set[IP], wall_port: bool) -> str | None:
     if ip in own and wall_port:
         return "it is this wall itself (its own address and port)"
     mine = ip in own
@@ -141,7 +149,7 @@ def _judge(ip: IP, private_ok: bool, own: set[IP], wall_port: bool) -> str | Non
         # decision of 2026-11-17); the wall itself, never.
         if wall_port:
             return "it is this wall itself (this computer, at the port the wall listens on)"
-        return None if private_ok else "it is this computer (loopback), and this destination is not allowed it (its switch \"May be a private address\")"
+        return _with_the_switch(private_ok, "it is this computer (loopback)", "it")
     if ip.is_link_local:
         return "it is link-local (a cloud's metadata service is one)"
     if ip.is_unspecified:
@@ -151,17 +159,19 @@ def _judge(ip: IP, private_ok: bool, own: set[IP], wall_port: bool) -> str | Non
     if mine:
         # An address of this computer's own, at another port than the wall's: as loopback is (the owner's rule: the switch
         # is what lets this computer through; the second review, L5).
-        return None if private_ok else "it is this computer (an address of its own), and this destination is not allowed it (its switch \"May be a private address\")"
+        return _with_the_switch(private_ok, "it is this computer (an address of its own)", "it")
     if any(ip in network for network in PRIVATE):
-        return None if private_ok else "it is a private address, and this destination is not allowed one (its switch \"May be a private address\")"
+        return _with_the_switch(private_ok, "it is a private address" + (" on this network" if private_ok is None else ""), "one")
     if not ip.is_global or ip.is_reserved or (isinstance(ip, ipaddress.IPv6Address) and ip.is_site_local):
         return "it is not an address of the internet"
     return None
 
 
-def judge(address: str, *, private_ok: bool, own: Collection[str], port: int = 0, own_ports: Collection[int] = ()) -> str | None:
-    """Why an alert may not go to this address (at this port), in words ("it is ..."); None where it may. `own`: the wall's
-    addresses, `own_ports`: the ports it listens on, which are never sent to there or on this computer's loopback."""
+def judge(address: str, *, private_ok: bool | None, own: Collection[str], port: int = 0, own_ports: Collection[int] = ()) -> str | None:
+    """Why an alert may not go to this address (at this port), in words ("it is ..."); None where it may. `private_ok`: the
+    destination's switch "May be a private address"; None where it has no such switch, as its hosts are a service's own
+    (Microsoft's, m365.py): judged as with it off, and no switch is named. `own`: the wall's addresses, `own_ports`: the
+    ports it listens on, which are never sent to there or on this computer's loopback."""
     try:
         ip = ipaddress.ip_address(address)
     except ValueError:
@@ -239,7 +249,7 @@ async def resolve(host: str, port: int) -> list[str]:
     return list(dict.fromkeys(str(entry[4][0]) for entry in found))
 
 
-async def vetted(host: str, port: int, *, private_ok: bool, own: Collection[str], own_ports: Collection[int] = ()) -> tuple[list[str], int]:
+async def vetted(host: str, port: int, *, private_ok: bool | None, own: Collection[str], own_ports: Collection[int] = ()) -> tuple[list[str], int]:
     """Where to connect for this name: every address it leads to, in the order to try them, where every one of them may be
     sent to (judged all before any is connected to: no address comes in between), and the port.
 
@@ -664,7 +674,7 @@ async def post(
 
 
 async def request(
-    method: str, url: str, body: bytes | None, headers: Mapping[str, str], *, private_ok: bool, own: Collection[str], own_ports: Collection[int] = (),
+    method: str, url: str, body: bytes | None, headers: Mapping[str, str], *, private_ok: bool | None, own: Collection[str], own_ports: Collection[int] = (),
     most: int = MOST_READ, https_only: bool = False, still: Callable[[], bool] | None = None,
 ) -> Reply:
     """`method` to `url` by the wall's rules (see the module's description), with `body` (None: none, as a GET has), and

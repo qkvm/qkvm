@@ -17,7 +17,6 @@ import json
 import logging
 import socket
 import sys
-import threading
 import time
 import types
 from typing import Any
@@ -27,6 +26,8 @@ import uvicorn.protocols.http
 import uvicorn.protocols.websockets.websockets_sansio_impl  # (the web server's own, which a version that moved ServerState imports from where it is)
 import uvicorn.server
 from uvicorn.protocols.http import h11_impl
+
+from tests import ServerThread
 
 RENAMED = {
     "_unset_keepalive_if_required": ("_unset_keepalive_if_required", "_cancel_keep_alive"),
@@ -112,12 +113,8 @@ def main(what: str) -> None:
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
     server = uvicorn.Server(uvicorn.Config(app, **cli.SERVER_OPTIONS))
-    serving = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+    serving = ServerThread("the web server", lambda: server.run(sockets=[sock]), lambda: server.started)
     serving.start()
-    began = time.monotonic()
-    while not server.started:
-        assert serving.is_alive() and time.monotonic() - began < 30, "the web server did not start"
-        time.sleep(0.02)
     connections = [socket.create_connection(("127.0.0.1", port), timeout=10) for _ in range(4)]
     try:
         first = [asked(connection) for connection in connections]

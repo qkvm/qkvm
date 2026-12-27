@@ -26,9 +26,10 @@ and their passwords, the identity provider as it was set up, the activity log th
 
 What is written goes to a name that is no backup's (".qkvm-backup-<key id>-...partial") until it is whole, on the disk,
 and has been read back whole with the key; only then does it take a backup's name ("qkvm-backup-<key id>-<time>"), and
-only then do the oldest of this key's beyond those to keep go, never the new one. Another key's backups (another wall's
-in the same folder, or this wall's under a key made before) and anything else in the folder are never touched. Every file
-and folder it makes is the wall's account's alone.
+only then do the oldest of this key's beyond those to keep go, never the new one. Which files those are is told by their
+seal and not by their names (`_own_before`): whoever may put files into the folder, and not remove any, could have good
+backups removed by names. Another key's backups (another wall's in the same folder, or this wall's under a key made
+before) and anything else in the folder are never touched. Every file and folder it makes is the wall's account's alone.
 """
 
 from __future__ import annotations
@@ -77,6 +78,9 @@ CHUNK = 1 << 20  # bytes of the compressed content a frame seals; the last may h
 LAST = 1 << 31  # the bit of a frame's length that says it is the last
 TAG = 16
 MOST_HEAD = 4096  # bytes of a head, at the most
+MOST_LOOKED_INTO = 2000  # files with the name of a backup that a run looks into, the newest (365 are kept at the most)
+KEY_ID = re.compile(r"[0-9a-f]{16}")  # what key_id gives
+MADE_BEFORE = 253_402_300_800  # a backup is made before the year 10000: later has no name (NAME), nor a time everywhere
 MOST_SETTINGS = 64 * 1024 * 1024  # bytes of the settings in a backup, at the most (as vault_storage.MAX_BYTES)
 MOST_PART = 1 << 40  # bytes of any other part, at the most (a part says its size before it, and is read up to that)
 BLOCK = 1 << 20  # bytes read and written at a time
@@ -387,16 +391,22 @@ class FolderThreads:
                 result = work(*given)
             except BaseException as ex:  # (handed to whoever waits, where anybody still does)
                 failure = ex
-            if failure is None:
-                done.set_result(result)  # type: ignore[arg-type]
-            else:
-                done.set_exception(failure)
             with self._lock:
-                ended_late = mine.left and not mine.told
-                mine.told = mine.told or ended_late
+                ended_late = mine.left
+                mine.told = ended_late
+                if not ended_late:
+                    # Its waiter hears of it only with its place given back, both in one hold of the lock: said first, "Back up
+                    # now" right after a backup found the folder held still by the one that had just ended, and was refused.
+                    self._working.remove(mine)
+                if failure is None:
+                    done.set_result(result)  # type: ignore[arg-type]
+                else:
+                    done.set_exception(failure)
+            if not ended_late:
+                return
             # Told before its place is given back: given back first, another run could begin into the folder, and this late end
             # then be kept over what that one made (the last look of wave 3, 4).
-            if ended_late and late is not None:
+            if late is not None:
                 try:
                     late(result, failure)
                 except Exception:  # (telling it must not end the thread with a traceback for nobody)
@@ -717,13 +727,9 @@ class Made:
     made: float
     held: Held
     pruned: list[str] = field(default_factory=list)
+    strange: list[str] = field(default_factory=list)  # files named as this key's backups are that are surely none (_own_before)
+    left_alone: int = 0  # how many more have the name of one and were left alone: there may be good backups among them
     folder: str = ""  # the folder it was made in, as it was given: a late end is the latest only of that folder
-
-
-def _place(name: str) -> tuple[str, int] | None:
-    """Where a backup's name puts it in time: (when, its number within that second); None for what is no backup's name."""
-    named = NAME.fullmatch(name)
-    return (named.group(2), int(named.group(3) or 0)) if named else None
 
 
 def _backups(folder: Path) -> list[tuple[str, tuple[str, int], Path]]:
@@ -768,6 +774,52 @@ def others(folder: Path, key: str) -> int:
     """How many backups in the folder were made with another key than `key`: another wall's, or this wall's before its key
     was made new. They are never touched here; Settings says they are there."""
     return sum(1 for mark, _, _ in _backups(folder) if mark != key)
+
+
+def _in_the_folder(path: Path) -> BinaryIO:
+    """Open a file in the folder backups go to, for reading. Others may write into that folder too, and put something else in
+    a file's place after it was looked at: so never through a link, never waiting (for a pipe to be written to: a run waited
+    so until its bound, and every later one was refused), and only a file. OSError for anything else, and for nothing there."""
+    from .store import _to_read
+
+    return os.fdopen(_to_read(path), "rb")
+
+
+def _own_before(folder: Path, key: bytes, before: tuple[str, int], keep: int) -> tuple[list[list[Path]], list[str], int]:
+    """The backups in the folder that were made with `key` before `before`; the files that are named as such and are surely
+    none (damaged, or no backup), which a person may be told to delete; and how many more were left alone, which nobody is to
+    be told that of: not looked into, or a later version's, another key's or of another time than its name says. The newest
+    first. Each backup is all the files it is in: a copy of one is that one, whatever number is behind its time. Nothing is
+    read, and none given, where there are no more than `keep` of the name; and no more than the newest MOST_LOOKED_INTO are
+    read, since somebody may put any number there.
+
+    Told by what is in a file: its first frame opens with the key, which binds the head to it, the time and the random bytes
+    in it, and its name says that time. A name alone anybody may give a file. What cannot be read now is left out: neither
+    counted nor taken away this time."""
+    named = sorted(((place, path) for mark, place, path in _backups(folder) if mark == key_id(key) and place < before), reverse=True)
+    if len(named) <= keep:
+        return [], [], 0
+    found: dict[bytes, list[tuple[tuple[str, int], Path]]] = {}
+    strange = []
+    left_alone = len(named[MOST_LOOKED_INTO:])
+    for place, path in named[:MOST_LOOKED_INTO]:
+        try:
+            with _in_the_folder(path) as file:
+                opened = _Opened(file, key)
+                next(opened._frames())
+        except OSError:
+            continue
+        except BackupError as ex:
+            if ex.code in ("not_a_backup", "damaged"):
+                strange.append(path.name)
+            else:
+                left_alone += 1
+            continue
+        if time.strftime("%Y%m%d-%H%M%S", time.gmtime(opened.made)) == place[0]:
+            found.setdefault(opened.bound, []).append((place, path))
+        else:
+            left_alone += 1
+    return [[path for _, path in sorted(copies)] for copies in sorted(found.values(), key=min, reverse=True)], strange, left_alone
 
 
 def _settle(folder: Path) -> None:
@@ -908,19 +960,19 @@ def _make(
         raise
     _settle(folder)
     size = final.stat().st_size
-    # Of this key's backups, those older than the new one (by the time in their names) beyond those to keep, the new one
-    # counted: never the new one, never one named later than it (made while the clock was ahead, or put there), and never
-    # another key's (another wall's, or this wall's before its key was made new).
+    # Of this key's backups, those older than the new one beyond those to keep, the new one counted: never the new one, never
+    # one later than it (made while the clock was ahead), never another key's (another wall's, or this wall's before its key
+    # was made new), and nothing that has only the name of one (_own_before).
     pruned = []
-    now = (stamp, number)
-    older = [path for path in listed(folder, mine) if (_place(path.name) or now) < now]
-    for old in older[max(0, keep - 1) :]:
+    keep = max(0, keep - 1)
+    older, strange, left_alone = _own_before(folder, key, (stamp, number), keep)
+    for old in (path for copies in older[keep:] for path in copies):
         try:
             os.unlink(old)
             pruned.append(old.name)
         except OSError:
             continue  # (tried again at the next run)
-    return Made(final.name, size, made, held, pruned, folder=str(folder))
+    return Made(final.name, size, made, held, pruned, strange, left_alone, folder=str(folder))
 
 
 # --- reading ---------------------------------------------------------------------------------------------------------
@@ -985,26 +1037,28 @@ class _Opened:
         if not isinstance(said, dict) or said.get("format") != FORMAT:
             raise BackupError("not_a_backup", "This is not a backup of qKVM's")
         version, program, made, mark = said.get("version"), said.get("program"), said.get("made"), said.get("key")
-        if not (isinstance(version, int) and not isinstance(version, bool) and version >= 1 and isinstance(program, str) and isinstance(mark, str)):
+        if not (isinstance(version, int) and not isinstance(version, bool) and version >= 1 and isinstance(program, str) and program.isprintable()):
             raise _damaged("its head is not as qKVM writes one")
         if version > VERSION:
             raise BackupError("newer", f"This backup was made by a later version of qKVM ({program[:20]}) in a form this version cannot read. Restore it with that version or a later one.")
         mine, theirs = _newer(__version__), _newer(program)
         if mine is not None and theirs is not None and theirs > mine:
             raise BackupError("newer", f"This backup was made by qKVM {program[:20]}, a later version than this one ({__version__}). Restore it with {program[:20]} or a later one.")
-        if not hmac.compare_digest(mark, key_id(key)):
-            raise BackupError("wrong_key", f"This backup was made with another backup key (known as {mark[:16]}), not this one ({key_id(key)}). Use the kit of the key it names.")
+        # The rest is as this version of the file has it (_head), or it is no head of qKVM's: whoever may write into the folder
+        # writes any, and this is all that looks at it before its seal does.
         try:
             salt = base64.b64decode(str(said.get("salt")), validate=True)
         except ValueError:
             salt = b""
-        if len(salt) != 32:
+        if not (isinstance(mark, str) and KEY_ID.fullmatch(mark) and type(made) is int and 0 <= made < MADE_BEFORE and len(salt) == 32):
             raise _damaged("its head is not as qKVM writes one")
-        self.made = float(made) if isinstance(made, (int, float)) and not isinstance(made, bool) else 0.0
+        if not hmac.compare_digest(mark, key_id(key)):
+            raise BackupError("wrong_key", f"This backup was made with another backup key (known as {mark}), not this one ({key_id(key)}). Use the kit of the key it names.")
+        self.made = float(made)
         self.program, self.mark = program[:20], mark
         self._file = file
         self._aead = AESGCM(_file_key(key, salt))
-        self._bound = hashlib.sha256(start + line).digest()
+        self.bound = hashlib.sha256(start + line).digest()  # (what every frame is bound to: its head, no other backup's)
 
     def _frames(self) -> Iterator[bytes]:
         number = 0
@@ -1020,7 +1074,7 @@ class _Opened:
             if len(sealed) < length:
                 raise _damaged("it ends before its last part (cut short)")
             try:
-                yield self._aead.decrypt(_nonce(number, last), sealed, self._bound)
+                yield self._aead.decrypt(_nonce(number, last), sealed, self.bound)
             except InvalidTag:
                 raise _damaged("part of it does not open with its key") from None
             number += 1
@@ -1076,14 +1130,19 @@ class _Plain:
         return not self.read(1)
 
 
-def read(path: Path, key: bytes, begin: Callable[[str], Any], take: Callable[[str, bytes], Any]) -> tuple[dict[str, Any], bytes, tuple[float, str]]:
+def read(
+    path: Path, key: bytes, begin: Callable[[str], Any], take: Callable[[str, bytes], Any], *, in_the_folder: bool = False
+) -> tuple[dict[str, Any], bytes, tuple[float, str]]:
     """Read a backup whole: its settings and data key, and when it was made and by which version (from the head this very
     reading checked every frame against: never from a look at the head apart from it, which could be another file's by
     then), given back; and every other part, handed over as it opens (`begin(name)`
     before each, `take(name, data)` for each piece of it). BackupError where it is not one, cannot be opened with this key,
     is of a later version, or is damaged in any way: what was handed over is then not to be used (the restore takes back
-    what it wrote), since a change is found where it lies, which may be at the end. OSError where it cannot be read."""
-    with path.open("rb") as file:
+    what it wrote), since a change is found where it lies, which may be at the end. OSError where it cannot be read.
+
+    `in_the_folder`: qKVM itself names the file, in the folder backups go to (_in_the_folder). Else a person does, who may
+    name a link."""
+    with _in_the_folder(path) if in_the_folder else path.open("rb") as file:
         opened = _Opened(file, key)
         plain = _Plain(opened.blocks())
         seen: set[str] = set()
@@ -1139,7 +1198,9 @@ def verify(path: Path, key: bytes) -> Held:
     """Read a backup whole with its key, without restoring anything, and say what it holds. Waits for the disk: for a worker
     thread. BackupError as `read` says."""
     sizes: dict[str, int] = {}
-    settings, data_key, (made, program) = read(path, key, lambda name: sizes.setdefault(name, 0), lambda name, data: sizes.__setitem__(name, sizes[name] + len(data)))
+    settings, data_key, (made, program) = read(
+        path, key, lambda name: sizes.setdefault(name, 0), lambda name, data: sizes.__setitem__(name, sizes[name] + len(data)), in_the_folder=True
+    )
     return _held(settings, data_key, made, program, key, path.stat().st_size, sizes)
 
 

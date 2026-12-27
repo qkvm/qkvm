@@ -316,6 +316,7 @@ def test_a_release_whose_package_comes_too_slowly_is_not_judged_and_holds_nothin
     # whole: on a slow line the check went on as long as the package dripped in, and meanwhile a check and an installation
     # were refused as "under way". It has a deadline: run out, the release is not judged (nothing is offered, and the page
     # says why), and it is asked again at the next check.
+    within = update_module.JUDGE_WITHIN
     monkeypatch.setattr(update_module, "JUDGE_WITHIN", 1.0)
     github.publish("9.9.9", make_wheel("9.9.9", extra={"qkvm/padding.bin": os.urandom(200_000)}))
     github.drip = 0.5  # a few kilobytes every half second: half a minute for the package
@@ -329,6 +330,7 @@ def test_a_release_whose_package_comes_too_slowly_is_not_judged_and_holds_nothin
     assert view["state"] == "idle" and view["available"] is True and view["in_place"] is None
     assert view["error"] == "Version 9.9.9 could not be checked against this copy: its package did not come within 1 s (it is asked for again at the next check)"
     github.drip = 0.0
+    monkeypatch.setattr(update_module, "JUDGE_WITHIN", within)
     run(update.check())
     assert update.view()["in_place"] is True and update.view()["error"] is None
 

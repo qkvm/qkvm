@@ -429,7 +429,8 @@ class Check:
             if response.status_code != 200 or wrong is not None or not isinstance(words, dict):
                 self.report.say(FAIL, what, wrong or f"answered {response.status_code}")
                 continue
-            found = [(FAIL, f"holds no `{part}`") for part in file["holds"] if not isinstance(words.get(part), dict)]
+            newer = {part for part, since in file.get("holds_since", {}).items() if self.reading.later(since)}
+            found = [(FAIL, f"holds no `{part}`") for part in file["holds"] if part not in newer and not isinstance(words.get(part), dict)]
             refusals: dict[str, Any] = words["refusals"] if isinstance(words.get("refusals"), dict) else {}
             listed = promise.the_list()
             named: dict[str, set[int]] = {}

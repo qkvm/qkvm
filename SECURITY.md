@@ -46,9 +46,31 @@ and what happened. A way to reproduce it helps most.
   write, and installs none into one: it looks at every start, and at an install before anything
   is downloaded and again before what it unpacked is loaded. A folder opened to others while
   qKVM runs is noticed at the next of these. A data folder it finds open to others is never
-  changed: every start says so, and so does a refused install, with what to do. The folders above
-  it have to be the account's or the system's own as well: whoever may rename the data folder can
-  put another in its place, and qKVM does not judge those.
+  changed: every start says so, and so does a refused install, with what to do.
+- The folders above the data folder count too, and those above a link on the way to it: whoever
+  may write one of them can put another folder in the data folder's place, with other settings
+  and other code. On Windows most folders on a drive other than the system's are open so, and
+  qKVM judges none of them. It holds an installed update instead: a start opens it, judges the
+  folder it truly lies in, runs it from there and keeps it open, and no folder above an open
+  file can be renamed (on a network share one may be all the same). Where the update cannot be
+  opened, or what was opened is not what the way to the data folder leads to when that is
+  judged, it tries again, three times in all, and then runs the version that was installed with
+  the program and says so. It runs that one too where a link or a mapped drive leads to the data
+  folder and the folder's own path is too long for Windows to load the update by; none is
+  installed there either. Only on a drive whose paths Windows does not tell (some that a program
+  makes) does an update run by the path as it was given. The part that does all this is the one
+  an update from inside the app does not replace: it comes with pip or a new installation of
+  0.6.0 or later. Until then a moment at each start is left open, and where a link leads to the
+  data folder, all the time qKVM runs. (A folder put there while qKVM is stopped is another
+  account's: a start says so and runs no update from it.) Installing an update from inside the
+  app loads it, to try it, by the folder's own path, with no link on it; that part is in every
+  0.6.0. On Linux and macOS an open file holds no folder, so there it is more than a moment:
+  such a folder counts for as long as qKVM runs. Every folder above has to be root's or your
+  own, and written by nobody else, or have the sticky bit as `/tmp` has it, or lie in one that
+  lets nobody else through (a home of mode 0700). A link on the way that lies in a folder
+  like `/tmp` has to be root's or your own too: whoever owns it can lead it elsewhere. A start
+  names those that are not, with what to do, and refuses nothing for it; it goes by their owner and
+  mode (rights an ACL gives to one account it does not see).
 - The network between qKVM and a KVM may be hostile; that is why certificates are remembered.
   The network between a browser and qKVM should be trusted, or HTTPS switched on.
 - A VNC server at a plain `vnc://` address is spoken to without encryption: the answer to its
@@ -238,7 +260,9 @@ the change was meant.
   libraries an update brings that this computer has not, `files.pythonhosted.org` (PyPI's file
   host), at the addresses the release's signed list names, over HTTPS only. A daily check
   downloads no library.
-- The address alerts are sent to, if one was given.
+- The destinations alerts are sent to, where some were added: each one's service or address. For mail
+  through Microsoft 365 that is Microsoft's sign-in (`login.microsoftonline.com`) and Microsoft Graph
+  (`graph.microsoft.com`), or those of the national cloud that was chosen.
 - The push service of each browser turned on for alerts (*Settings > Alerts > This browser*):
   Apple's, Google's, Mozilla's or Microsoft's, at the address that browser was given there. Only
   over HTTPS on port 443 to a name, and only where every address the name leads to is a public
@@ -249,6 +273,10 @@ the change was meant.
   `https://qkvm.com`, never its address), and cannot
   read what it carries: a machine's name and what happened, never a password, a token, a machine's
   address or a picture.
+- The identity provider, where people sign in through one (*Settings > Accounts*): its published
+  settings and keys, and its token address at each sign-in.
+- NetBird's management API, where an admin gave its address and a token (*Settings > Network >
+  NetBird*): for the machines it lists.
 - The syslog collector given with `--audit-syslog`, if one was: each entry of the activity
   log, in clear (UDP or TCP).
 
@@ -329,7 +357,10 @@ that closes idle revoked connections and releases their held keys.
 Data already sent to a client cannot be recalled. A device operation already in flight
 may finish after revocation; qKVM releases keys and buttons it put down, including
 late deliveries, and waits for cleanup during controller handover. Cleanup releases
-are allowed after revocation so a machine is not left with keys held down.
+are allowed after revocation so a machine is not left with keys held down. Over a VNC,
+Intel AMT, Proxmox or OpenBMC console that is cut off at that moment, the next
+connection releases them before it sends anything else. A server that hangs up at
+that three times in a row is not told again, and a line in the log says so.
 
 
 ## Native video isolation
@@ -411,7 +442,10 @@ a bundle once nothing in it is open (a running qKVM keeps a file in its own bund
 open, so another wall's bundle is left alone), and only one that its own account made
 and in which nobody else may write: in a temporary folder that accounts share, any
 other folder of that name is left as it is, and no link is followed. The log says how
-many were left. qKVM does not sweep such
+many were left. On a FAT or exFAT drive of this computer (not a share) no folder has an
+owner or rights, and no link can lie there: whatever has the name of such a bundle and is
+not open is removed there, and whoever uses the computer can change a bundle, whose code
+then runs in the sandbox. Keep the temporary folder on an NTFS drive. qKVM does not sweep such
 profiles when it starts: another qKVM on the same computer may own them.
 
 Only the explicit input, output and null-error handles are inherited: they are

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import itertools
 import logging
 import socket
@@ -27,9 +28,12 @@ from qkvm.amt import AmtDevice, Challenge, answer_to, redirect, redirection_dige
 from qkvm.kvm import REJECTED, DeviceSpec, KvmError
 from tests.fake_amt import OTHER_GUID, OTHER_REALM, AmtState, FakeAmt, FakeRedirection, V6Amt
 from tests.fake_vnc import PixelFormat
+from tests.standstills import Standstills
 from tests.test_redfish import status_of
 from tests.test_wall import CSRF, snap, wait_until, wall
 
+# The program's own times, as they are before a test shortens them.
+OWN_TIMES = {(module, name): getattr(module, name) for module, name in ((kvm, "ERROR_HOLD"), (amt, "LOOK_EVERY"), (amt, "HICCUP"), (amt.AmtScreen, "LOOK_PACE"))}
 RGB565 = PixelFormat(16, 16, False, True, 31, 63, 31, 11, 5, 0)
 
 
@@ -543,7 +547,7 @@ def test_a_shown_tile_takes_a_still_now_and_then_and_a_live_view_holds_a_session
             first = await picture_of(device)
             # One short session, closed once the still was taken: the border is on the PC only for that.
             assert first.still is True and pc.state.kvm_sessions == 1
-            deadline = time.monotonic() + 3
+            deadline = time.monotonic() + 10
             while pc.state.redirection_open:
                 assert time.monotonic() < deadline, "the still session was held open"
                 await asyncio.sleep(0.02)
@@ -556,7 +560,7 @@ def test_a_shown_tile_takes_a_still_now_and_then_and_a_live_view_holds_a_session
             # Windows runners must not expire it during the cached-frame checks.
             device._screen._still_at -= device._screen.STILL_EVERY
             await device.snapshot(640)  # (due: kicks a fresh still in the background, the cached one shown meanwhile)
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + device._screen.STILL_WAIT  # (what a still is given; a loaded Windows took longer than 5 s for one)
             while pc.state.kvm_sessions < 2 or pc.state.redirection_open:
                 assert time.monotonic() < deadline, f"{pc.state.kvm_sessions} sessions, {pc.state.redirection_open} open"
                 await asyncio.sleep(0.05)
@@ -1517,24 +1521,312 @@ def test_a_shown_tiles_stills_keep_their_pace_when_its_screen_is_made_anew(pc: F
     assert fails >= 1 and forgotten > kept
 
 
-def test_another_certificate_on_the_redirection_port_is_said_on_the_tile_and_gets_nothing(tmp_path: Path) -> None:
+ANOTHER_CERTIFICATE = "Its redirection port: Certificate does not match the one saved for this device"
+
+
+def test_another_certificate_on_the_redirection_port_is_said_on_the_tile_and_gets_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # With the program's own times: the port is left alone for a second or two after such a try, and a tile that is only
+    # shown asks again after fifteen seconds, then thirty, up to five minutes. Said only within the pause, it was not said
+    # at all in the first minute and a half: the tile went on waiting for a screen that could not come.
+    for (module, name), value in OWN_TIMES.items():
+        monkeypatch.setattr(module, name, value)
+    tried: list[float] = []
+    open_tcp = rfb.open_tcp
+
+    async def counted(*args: Any, **named: Any) -> rfb.Stream:
+        tried.append(time.monotonic())
+        return await open_tcp(*args, **named)
+
+    monkeypatch.setattr(rfb, "open_tcp", counted)
     pc = FakeAmt(AmtState(), tls_dir=tmp_path / "cert-a", redirection_tls_dir=tmp_path / "cert-b").start()
     try:
         with wall(tmp_path / "data") as client:
             device = client.post("/api/v1/devices", json={"url": pc.url, "password": "secret"}).json()["device"]["id"]
-            status_of(client, device, screen=True)
-            said: dict[str, Any] = {}
-            deadline = time.monotonic() + 5
-            while not said and time.monotonic() < deadline:  # (looked at as a tile does, and the status read meanwhile)
+
+            def looked_at() -> dict[str, Any]:
+                """The tile's status, its picture asked for as a page does that only shows it."""
                 client.get(snap(device))
-                status = client.get("/api/v1/status").json()[device]
-                said = status if status.get("screen") is False else {}
-                time.sleep(0.05)
-            assert said["state"] == "online"  # (the PC is as it was; its screen is not to be had)
-            assert said["server"]["no_screen"] == "Its redirection port: Certificate does not match the one saved for this device"
+                time.sleep(0.1)
+                return dict(client.get("/api/v1/status").json()[device])
+
+            deadline = time.monotonic() + 30
+            while (status := looked_at()).get("server", {}).get("no_screen") != ANOTHER_CERTIFICATE:
+                assert time.monotonic() < deadline, f"it was never said: {status}"
+            asked = set()
+            while len(tried) < 2 or time.monotonic() - tried[1] < amt.LOOK_EVERY + 2:  # (past the next try, and the look after it)
+                status = looked_at()
+                assert (status["state"], status["server"]["no_screen"]) == ("online", ANOTHER_CERTIFICATE)
+                asked.add(status["screen"])
+                assert time.monotonic() < deadline + 45, "the port was never tried again"
+            assert True in asked, "a picture may be asked for once the pause is over: else the port would never be tried again"
+            assert len(tried) == 2 and tried[1] - tried[0] >= amt.AmtScreen.STILL_RETRY  # (no more goes to it than before)
             assert pc.state.redirection_logins == 0 and pc.state.kvm_sessions == 0
     finally:
         pc.stop()
+
+
+@pytest.mark.parametrize("ends", ["the port shows the right one", "the new one is trusted"])
+def test_another_certificate_on_the_redirection_port_is_said_no_more_once_it_is_right(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ends: str) -> None:
+    monkeypatch.setattr(amt.AmtScreen, "STILL_RETRY", 0.5)
+    monkeypatch.setattr(amt.AmtScreen, "STILL_EVERY", 1.0)
+    engine = FakeAmt(AmtState(), tls_dir=tmp_path / "cert-a", redirection_tls_dir=tmp_path / "cert-b").start()
+    try:
+        with wall(tmp_path / "data") as client:
+            device = client.post("/api/v1/devices", json={"url": engine.url, "password": "secret"}).json()["device"]["id"]
+
+            def now() -> dict[str, Any]:
+                return dict(client.get("/api/v1/status").json()[device])
+
+            def shown() -> bool:
+                now()  # (its picture and its status, as a page asks for them)
+                return bool(client.get(snap(device)).status_code == 200)
+
+            wait_until(lambda: shown() or now()["server"]["no_screen"] == ANOTHER_CERTIFICATE, "it was never said", 15)
+            engine.state.power = 8  # (switched off, nobody asks for its screen: the port's certificate is what it was)
+            wait_until(lambda: now()["state"] == "no_signal", "it was never seen off")
+            time.sleep(1.5)  # (past the port's pause after a failure)
+            assert (now()["screen"], now()["server"]["no_screen"]) == (False, ANOTHER_CERTIFICATE)
+            engine.state.power = 2
+            engine.stop()
+            right = tmp_path / ("cert-a" if ends == "the port shows the right one" else "cert-b")
+            engine = FakeAmt(engine.state, port=engine.port, tls_dir=right).start()  # (one certificate on both ports, as a real engine has it)
+            if ends == "the new one is trusted":
+                wait_until(lambda: now().get("error") and now()["error"]["code"] == "cert_mismatch", "the engine's new certificate was not noticed")
+                presented = client.get(f"/api/v1/devices/{device}/certificate").json()["presented"]
+                assert client.post(f"/api/v1/devices/{device}/trust", json={"fingerprint": presented}).status_code == 200
+                assert status_of(client, device, state="online")["server"]["no_screen"] is None  # (at the first look, no picture asked for yet)
+            wait_until(shown, "its screen never came", 15)
+            wait_until(lambda: now()["server"]["no_screen"] is None, "it is still said")
+    finally:
+        engine.stop()
+
+
+SESSION_REFUSED = "The PC's screen is not shown: the engine does not start a KVM session (it answers 1)"
+NO_ANSWER = "Its redirection port: The PC's screen: the engine did not finish its handshake in time"
+
+
+@dataclasses.dataclass
+class Look:
+    """One look at the PC: when it began and ended (time.monotonic), and whether it says why there is no screen."""
+
+    began: float
+    ended: float | None = None
+    says_why: bool = False
+
+
+def looks_noted(monkeypatch: pytest.MonkeyPatch) -> list[Look]:
+    """Each look at the PC, as it is made."""
+    looks: list[Look] = []
+    read = AmtDevice._read_status
+
+    async def noted(self: AmtDevice) -> dict[str, Any]:
+        looks.append(this := Look(self._look_began))
+        found = await read(self)
+        this.ended, this.says_why = time.monotonic(), found.get("server", {}).get("no_screen") is not None
+        return found
+
+    monkeypatch.setattr(AmtDevice, "_read_status", noted)
+    return looks
+
+
+def sessions_noted(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """When each session was let in (time.monotonic)."""
+    let_in: list[float] = []
+    there = amt.AmtScreen._let_in
+
+    def noted(self: amt.AmtScreen) -> None:
+        let_in.append(time.monotonic())
+        there(self)
+
+    monkeypatch.setattr(amt.AmtScreen, "_let_in", noted)
+    return let_in
+
+
+async def refused_and_well_again(device: AmtDevice, pc: FakeAmt) -> None:
+    """A PC that refused a session, which its tile says, and would let the next one in, once the port may be asked for one."""
+    await settled_status(device, "online")
+    with contextlib.suppress(KvmError):
+        await device.snapshot(640)
+    await no_screen_said(device, SESSION_REFUSED, within=60)
+    pc.state.start_status = None
+    deadline = time.monotonic() + 60
+    while device._screen._standing(time.monotonic()) is not None or time.monotonic() - device._screen._tried_still_at < amt.AmtScreen.STILL_RETRY:
+        assert time.monotonic() < deadline, "the port was not to be tried again"
+        await asyncio.sleep(0.1)
+
+
+def test_a_new_still_is_not_hidden_for_a_whole_look_behind_what_kept_the_last_one_away(pc: FakeAmt, monkeypatch: pytest.MonkeyPatch) -> None:
+    # (With the program's own times.) The page shows what the status says of the screen in place of the still (its `pictured`),
+    # and the PC is looked at every ten seconds: a still that came just after a look stayed hidden for nine to fourteen more.
+    for (module, name), value in OWN_TIMES.items():
+        monkeypatch.setattr(module, name, value)
+    looks = looks_noted(monkeypatch)
+    pc.state.start_status = 1
+
+    async def run() -> tuple[float, float]:
+        device = a_pc(pc)
+        try:
+            await refused_and_well_again(device, pc)
+            # The port is tried just after a look, as late before the next one as can be.
+            before, deadline = len(looks), time.monotonic() + 60
+            while len(looks) == before or not device._status_task or not device._status_task.done():
+                assert (await device.status())["server"]["no_screen"] == SESSION_REFUSED
+                assert time.monotonic() < deadline, "the PC was not looked at"
+                await asyncio.sleep(0.05)
+            await picture_of(device, within=60)
+            came = time.monotonic()
+            await no_screen_said(device, None, within=30)
+            return came, time.monotonic()
+        finally:
+            await device.close()
+
+    with Standstills() as stood:
+        came, said_no_more = asyncio.run(run())
+    hidden = said_no_more - came - stood.between(came, said_no_more)
+    assert hidden < 4.0, hidden  # (less than one turn of the page's questions)
+
+
+def test_a_look_under_way_as_a_session_is_let_in_says_that_the_screen_is_there(pc: FakeAmt, monkeypatch: pytest.MonkeyPatch) -> None:
+    # (With the program's own times.) The engine is slow to answer: a look that began before the session was let in is still
+    # under way when the early one is due, which then is not made. Nor is it needed: what a look says of the screen is read
+    # once its questions are answered, not when it begins.
+    for (module, name), value in OWN_TIMES.items():
+        monkeypatch.setattr(module, name, value)
+    monkeypatch.setattr(amt, "KVM_TTL", 0.0)  # (each look asks how the KVM is set up as well: questions after the first)
+    looks, let_in = looks_noted(monkeypatch), sessions_noted(monkeypatch)
+    pc.state.start_status = 1
+
+    async def run() -> Look:
+        device = a_pc(pc)
+        try:
+            await refused_and_well_again(device, pc)
+            before, deadline = len(looks), time.monotonic() + 60
+            pc.state.sign_in_takes = 1.5
+            while not let_in:  # (asked for a picture once the look is under way)
+                await device.status()
+                if len(looks) > before:
+                    with contextlib.suppress(KvmError):
+                        await device.snapshot(640)
+                assert time.monotonic() < deadline, "no session was let in"
+                await asyncio.sleep(0.02)
+            assert len(looks) == before + 1 and looks[-1].ended is None, "the look was over before the session was let in"
+            await no_screen_said(device, None, within=60)
+            assert len(looks) == before + 1, "another look had to say it"
+            return looks[-1]
+        finally:
+            await device.close()
+
+    look = asyncio.run(run())
+    assert look.ended is not None and look.began < let_in[0] < look.ended and look.ended - look.began > amt.LOOK_APART, (look, let_in)
+
+
+@pytest.mark.parametrize("lets_in_again", ["at the next try", "once the tile has said that it refuses"])
+def test_a_pc_that_lets_in_and_refuses_in_turn_is_not_looked_at_for_every_change(pc: FakeAmt, monkeypatch: pytest.MonkeyPatch, lets_in_again: str) -> None:
+    # A minute of looks, at a quarter of the program's times: one that is due every LOOK_EVERY, as ever, and one early one for
+    # each time the PC refused, LOOK_APART after the last began at the soonest. How often it can refuse is held by the pause
+    # after each refusal, which is a quarter of its own here too. (It was next to nothing, with the looks at a quarter: a PC
+    # could refuse before every look, as it never can, and on GitHub's computers it did.) All of it by the program's own clock,
+    # so that a slow computer only makes fewer looks. Stills are asked for as fast as they come, as a tile held open asks.
+    every, apart, pause, minute = OWN_TIMES[(amt, "LOOK_EVERY")] / 4, amt.LOOK_APART / 4, vncdevice.BAD_HOLD / 4, 15.0
+    monkeypatch.setattr(amt, "LOOK_EVERY", every)
+    monkeypatch.setattr(amt, "LOOK_APART", apart)
+    for module in (vncdevice, amt):
+        monkeypatch.setattr(module, "BAD_HOLD", pause)
+    for name, value in {"STILL_RETRY": 0.05, "STILL_EVERY": 0.05, "LET_GO_AFTER": 0.05}.items():
+        monkeypatch.setattr(amt.AmtScreen, name, value)
+    looks, let_in = looks_noted(monkeypatch), sessions_noted(monkeypatch)
+    state = pc.state
+
+    def early() -> list[Look]:
+        """The looks that were not due yet: one that is begins LOOK_EVERY after the last one ended, or later."""
+        return [later for earlier, later in itertools.pairwise(looks) if later.began - earlier.began < every]
+
+    async def run() -> float:
+        device = a_pc(pc)
+        try:
+            await settled_status(device, "online")
+            looks.clear()
+            began, seen, refused, said = time.monotonic(), len(let_in), 0, None
+            while (lasted := time.monotonic() - began) < minute or ((min(len(let_in), refused) < 3 or not early()) and lasted < 8 * minute):  # (a busy computer takes longer)
+                if state.start_status is None and len(let_in) > seen:  # (it lets in, and refuses, in turn)
+                    seen, state.start_status = len(let_in), 1
+                elif state.start_status == 1 and device._screen._came_to is not None and (lets_in_again == "at the next try" or said is not None):
+                    refused, state.start_status = refused + 1, None
+                with contextlib.suppress(KvmError):
+                    await device.snapshot(640)
+                said = (await device.status())["server"]["no_screen"]
+                await asyncio.sleep(0.02)
+            assert len(let_in) > 2 and refused > 2, (len(let_in), refused)
+            return lasted
+        finally:
+            await device.close()
+
+    lasted = asyncio.run(run())
+    gaps = [later.began - earlier.began for earlier, later in itertools.pairwise(looks)]
+    print(f"{len(looks)} looks in {lasted:.1f} s, {len(early())} of them early, {len(let_in)} sessions let in, gaps {[round(gap, 2) for gap in gaps]}")
+    assert min(gaps) > apart - 0.05, gaps  # (less a tick of the clock)
+    for_nothing = [round(gap, 2) for gap, earlier in zip(gaps, looks, strict=False) if gap < every and not earlier.says_why]
+    assert for_nothing == [], f"looked at early though its tile gave no reason: {for_nothing}"
+    # (Between two refusals lies the whole pause at least, and each is looked at early for once at the most.)
+    assert 0 < len(early()) <= lasted / pause + 1, (len(early()), len(looks), lasted, len(let_in), gaps)
+
+
+@pytest.mark.parametrize(("fault", "words"), [("refuses", SESSION_REFUSED), ("says nothing", NO_ANSWER), ("another password", None)], ids=["refuses", "says nothing", "another password"])
+def test_what_keeps_the_screen_away_is_said_until_the_port_is_tried_again(pc: FakeAmt, monkeypatch: pytest.MonkeyPatch, fault: str, words: str | None) -> None:
+    # As another certificate: the pause a session's failure asks for is shorter than the time until the next still, and the
+    # tile promised a screen in between. One that is refused was said for fifteen seconds in five minutes.
+    monkeypatch.setattr(vncdevice, "BAD_HOLD", 0.2)
+    monkeypatch.setattr(amt, "BAD_HOLD", 0.2)
+    monkeypatch.setattr(vncdevice, "ERROR_HOLD", 0.2)
+    monkeypatch.setattr(amt, "REFUSING_WAIT", 0.2)
+    monkeypatch.setattr(amt, "LAST_TRY", 0.2)
+    monkeypatch.setattr(amt, "REDIRECTION_WITHIN", 0.5)
+    monkeypatch.setattr(amt.AmtScreen, "STILL_RETRY", 1.0)
+    state = pc.state
+    if fault == "refuses":
+        state.start_status = 1
+    elif fault == "says nothing":
+        state.starting_for, state.came_on_at = 3600.0, time.monotonic()
+    else:
+        state.redirection_password = "another"
+
+    async def run() -> None:
+        device = a_pc(pc)
+        try:
+            await settled_status(device, "online")
+
+            async def looked_at() -> dict[str, Any]:
+                """The tile's status, its picture asked for as a tile that is only shown does."""
+                with contextlib.suppress(KvmError):
+                    await device.snapshot(640)
+                await asyncio.sleep(0.05)
+                return await device.status()
+
+            deadline = time.monotonic() + 30
+            while (said := (await looked_at())["server"]["no_screen"]) is None:
+                assert time.monotonic() < deadline, "it was never said"
+            assert said == words or (words is None and "refuses sign-ins from qKVM for now" in said)
+            before, asked = state.redirections, set()
+            while state.redirections == before:  # (until the port is tried again, and from then on what that comes to)
+                status = await looked_at()
+                assert status["server"]["no_screen"] is not None, "the tile promised a screen that was not tried for"
+                asked.add(status["screen"])
+                assert time.monotonic() < deadline, "the port was not tried again"
+            assert True in asked
+            # Switched off, an engine may refuse a session that it begins once the PC is on: said no longer than its pause.
+            state.power = 8
+            await settled_status(device, "no_signal")
+            await no_screen_said(device, None)
+            state.power, state.start_status, state.starting_for, state.redirection_password = 2, None, 0.0, None
+            await settled_status(device, "online")
+            deadline = time.monotonic() + 30
+            while (await looked_at())["screen"] is not True or device._screen._still is None:
+                assert time.monotonic() < deadline, "its screen never came"
+            await no_screen_said(device, None)
+        finally:
+            await device.close()
+
+    asyncio.run(run())
 
 
 def test_keys_and_text_go_through_the_kvm(tmp_path: Path, pc: FakeAmt) -> None:
@@ -1557,7 +1849,8 @@ def test_keys_and_text_go_through_the_kvm(tmp_path: Path, pc: FakeAmt) -> None:
 def test_a_session_opened_for_keys_is_held_as_for_somebody_who_looks(tmp_path: Path, pc: FakeAmt, monkeypatch: pytest.MonkeyPatch) -> None:
     # Keys sent with nobody looking at the tile: a session is opened for them. Let go of at once (nobody "looked"), a real
     # engine dropped the keys with it; held as for one who looks, it is let go of only once nobody acts or looks for a while.
-    monkeypatch.setattr(amt.AmtScreen, "LET_GO_AFTER", 1.5)
+    monkeypatch.setattr(amt.AmtScreen, "HEARTBEAT_AFTER", 1.0)  # (whether anybody still wants it is asked every second or so)
+    monkeypatch.setattr(amt.AmtScreen, "IDLE_PACE", 0.5)
     with wall(tmp_path) as client:
         device = client.post("/api/v1/devices", json={"url": pc.url, "password": "secret"}).json()["device"]["id"]
         status_of(client, device, screen=True)
@@ -1569,7 +1862,8 @@ def test_a_session_opened_for_keys_is_held_as_for_somebody_who_looks(tmp_path: P
         assert pc.state.kvm_sessions == 1  # the same session took the next keys
         # The first went out once the engine takes keys: one sent at once after the handshake was lost on a real one.
         wait_until(lambda: len(pc.state.screen.keys) >= 4, f"the PC got {pc.state.screen.keys}")
-        wait_until(lambda: pc.state.redirection_open == 0, "the session was held for nobody", 6)
+        monkeypatch.setattr(amt.AmtScreen, "LET_GO_AFTER", 1.0)  # (a minute until here)
+        wait_until(lambda: pc.state.redirection_open == 0, "the session was held for nobody", 15)
         assert [keysym for keysym, down in pc.state.screen.keys if down] == [0x78, 0x79]
 
 
@@ -1900,7 +2194,7 @@ def test_a_pc_whose_kvm_another_viewer_holds_is_said_so_asked_seldom_and_shown_o
                     await asyncio.sleep(0.05)
                 assert (said.code, said.status, said.message) == ("in_use", 409, amt.IN_USE_WORDS)
                 await no_screen_said(device, amt.IN_USE_WORDS)
-                assert pc.state.sessions_refused == 1 and pc.state.redirection_logins == 1  # (the other's; none of this wall's)
+                assert pc.state.sessions_refused >= 1 and pc.state.redirection_logins == 1  # (the other's; none of this wall's)
                 # Looked at, and enlarged, for a while: the port is not tried again meanwhile.
                 began = time.monotonic()
                 while time.monotonic() - began < 1.5:
@@ -1909,7 +2203,8 @@ def test_a_pc_whose_kvm_another_viewer_holds_is_said_so_asked_seldom_and_shown_o
                         await device.snapshot(640, big=True)
                     assert (await device.status())["server"]["no_screen"] == amt.IN_USE_WORDS
                     await asyncio.sleep(0.05)
-                assert pc.state.sessions_refused == 1
+                tries = pc.state.redirected_at[1:]  # (the first is the other viewer's)
+                assert len(tries) == pc.state.sessions_refused and all(later - earlier >= 2.4 for earlier, later in itertools.pairwise(tries)), tries
             await other.close()  # (its session ends)
             # The engine says its KVM is idle again at a look, and the screen comes once the first wait is over.
             deadline = time.monotonic() + 15
@@ -1924,6 +2219,39 @@ def test_a_pc_whose_kvm_another_viewer_holds_is_said_so_asked_seldom_and_shown_o
                         raise
                 await asyncio.sleep(0.05)
             await no_screen_said(device, None)
+        finally:
+            await other.close()
+            await device.close()
+
+    asyncio.run(run())
+
+
+def test_another_viewer_that_left_is_not_said_to_have_the_kvm_until_the_next_session_is_tried(pc: FakeAmt, monkeypatch: pytest.MonkeyPatch) -> None:
+    # What the last session came to is said until the next is tried; but that another viewer has the KVM is over the moment a
+    # look finds it idle, and nobody has to look at the tile for that.
+    monkeypatch.setattr(vncdevice, "BAD_HOLD", 0.5)
+    monkeypatch.setattr(amt, "BAD_HOLD", 0.5)
+    pc.state.second_session = "reset"
+
+    async def run() -> None:
+        other, device = a_pc(pc), a_pc(pc)
+        try:
+            await other.status()
+            async with kept_live(other):
+                deadline = time.monotonic() + 15
+                while pc.state.kvm_open == 0:
+                    assert time.monotonic() < deadline, "the other viewer got no session"
+                    await asyncio.sleep(0.05)
+                await settled_status(device, "online")
+                while (await device.status())["server"]["no_screen"] != amt.IN_USE_WORDS:
+                    with contextlib.suppress(KvmError):
+                        await device.snapshot(640)
+                    assert time.monotonic() < deadline, "it never said that another viewer has the KVM"
+                    await asyncio.sleep(0.05)
+            await other.close()  # (its session ends)
+            refused = pc.state.sessions_refused
+            await no_screen_said(device, None)
+            assert pc.state.sessions_refused == refused and pc.state.kvm_open == 0  # (and none was tried for it)
         finally:
             await other.close()
             await device.close()

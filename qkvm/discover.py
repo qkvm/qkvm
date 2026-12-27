@@ -34,6 +34,9 @@ CONNECT_WITHIN = 3.0
 # silence may be this computer's own, not the address's, and the address is asked once more.
 LISTENED = 1.5
 LOOK_EVERY = 0.1  # seconds between two looks at whether this program stood still
+# How late a look must come to count as that, and it then counts whole. Windows ends every sleep some milliseconds late, which
+# Python's clock shows there from 3.13 on: counted, they made 0.3 s of standing still in 4 s of a computer with nothing to do.
+STOOD_STILL_FROM = 0.05
 MOST_SAID = 10  # addresses a line of the log or a note names; of the others, how many
 # What the system says where it has no connection to give: files, buffers, memory or ports of its own used up. Nothing was asked.
 NONE_TO_GIVE = {
@@ -126,7 +129,8 @@ class _HeldUp:
 
     def so_far(self) -> float:
         """With what the task has not come to see yet: a question that ran out of time is told of it at the same moment."""
-        return self._before + max(0.0, time.monotonic() - self._looked - LOOK_EVERY)
+        late = time.monotonic() - self._looked - LOOK_EVERY
+        return self._before + (late if late >= STOOD_STILL_FROM else 0.0)
 
     async def watch(self) -> None:
         while True:
@@ -161,12 +165,22 @@ class _Asked:
     async def greeted(self, host: str, port: int) -> bool:
         """Whether a VNC server greets whoever connects there."""
         began, held = time.monotonic(), self._held.so_far()
-        if await greeting(host, port, ANSWER_WITHIN) is not None:
+        failed: list[OSError] = []
+        if await greeting(host, port, ANSWER_WITHIN, failed=failed.append) is not None:
             return True
         waited, stood_still = time.monotonic() - began, self._held.so_far() - held
+        if why := self._none_given(failed[0] if failed else None):
+            log.debug("a search asked for a VNC server at %s, port %d: %s", host, port, why)
         # (Out of time, not refused: a moment less, as a loop's clock may be a tick ahead.)
         self.unheard |= waited > ANSWER_WITHIN - 0.1 and waited - stood_still < LISTENED
         return False
+
+    def _none_given(self, error: OSError | None) -> str:
+        """Why the system had no connection to give for a question, in words, and kept for the search; "" where that is not it."""
+        if error is None or error.errno not in NONE_TO_GIVE:
+            return ""
+        self.none_to_give = errno.errorcode[error.errno]
+        return f"this computer had no connection to give ({self.none_to_give})"
 
     def _failed(self, url: str, ex: httpx.HTTPError | KvmError, waited: float, stood_still: float) -> None:
         out_of_time = isinstance(ex, httpx.TimeoutException) or (isinstance(ex, KvmError) and ex.code == "timeout")
@@ -176,9 +190,8 @@ class _Asked:
         elif out_of_time:
             why = "a connection, and no answer in time"
             self.dawdled = True
-        elif cause is not None and cause.errno in NONE_TO_GIVE:
-            self.none_to_give = errno.errorcode[cause.errno]
-            why = f"this computer had no connection to give ({self.none_to_give})"
+        elif none := self._none_given(cause):
+            why = none
         elif isinstance(ex, httpx.ConnectError):
             why = f"no connection ({type(cause or ex).__name__})"
         else:

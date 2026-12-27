@@ -9,7 +9,9 @@ Where the kind is found by asking (an add, an edit to another address), that is 
 
 from __future__ import annotations
 
+import ast
 import asyncio
+import ssl
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -17,7 +19,7 @@ from typing import Any
 import pytest
 from starlette.responses import JSONResponse
 
-from qkvm import kvm, update, vault
+from qkvm import kvm, server, update, vault
 from qkvm.kvm import DeviceSpec
 from tests.fake_kvm import FakeKvm, FakeState
 from tests.test_wall import add, wait_until, wall
@@ -199,3 +201,47 @@ def test_an_add_whose_kvm_sends_only_its_api_on_to_https_is_said_so_before_the_p
             assert LOGIN not in front.state.asked and secure.state.logins == 0
     finally:
         front.stop()
+
+
+def test_no_list_of_authorities_is_read_on_the_event_loop_as_a_kvm_is_added_or_saved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Reading one takes a quarter of a second on Windows (0.7 s on a busy computer), and every picture and key of the wall waits
+    # for whatever is done on the event loop. The question whether a plain address sends on to HTTPS read one at every add and
+    # every save, for a client that never uses it.
+    read, on_the_loop = [0], [0]
+    make = ssl.create_default_context
+
+    def reads(*args: Any, **kwargs: Any) -> ssl.SSLContext:
+        read[0] += 1
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:  # (in a thread of its own)
+            pass
+        else:
+            on_the_loop[0] += 1
+        return make(*args, **kwargs)
+
+    monkeypatch.setattr(ssl, "create_default_context", reads)
+    own = kvm._once(reads)  # (made anew here: another test may have had it made already)
+    monkeypatch.setattr(kvm, "system_context", own)
+    monkeypatch.setattr(server, "system_context", own)
+    plain = FakeKvm(FakeState()).start()
+    try:
+        with wall(tmp_path / "wall") as admin:
+            device = add(admin, plain.url)
+            for name in ("One", "Two"):
+                assert admin.put(f"/api/v1/devices/{device}", json={"url": plain.url, "username": "admin", "name": name}).status_code == 200
+        assert on_the_loop == [0] and read == [1]  # (one list, read once, beside the loop)
+    finally:
+        plain.stop()
+
+
+def test_every_http_client_of_the_program_is_told_what_to_check_certificates_against() -> None:
+    # (Not told, the HTTP library reads a list of its own as the client is made, wherever that is: see the test above.)
+    untold = []
+    for path in sorted(Path(kvm.__file__).parent.glob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == "httpx":
+                makes = node.func.attr in ("AsyncClient", "Client", "AsyncHTTPTransport", "HTTPTransport", "get", "post", "put", "request", "stream")
+                if makes and not any(word.arg in ("verify", None) for word in node.keywords):
+                    untold.append(f"{path.name}:{node.lineno}")
+    assert untold == []

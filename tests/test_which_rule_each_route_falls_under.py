@@ -64,6 +64,7 @@ ROUTES: dict[tuple[str, str], tuple[str, str]] = {
     ("POST", "/api/v1/devices/{device_id}/actions"): ("operator", ""),  # done on the device; nothing of the wall's is saved
     ("POST", "/api/v1/devices/{device_id}/live"): ("viewer", ""),  # a pass for a live line, in memory (live.py)
     ("POST", "/api/v1/devices/{device_id}/console"): ("operator", ""),  # asks the device for a way in
+    ("POST", "/api/v1/devices/{device_id}/code"): ("operator", ""),  # a KVM's two-factor code (0.6.0): sent on, and not saved
     ("POST", "/api/v1/devices/{device_id}/kvm"): ("admin", ""),  # a setting of the PC's, changed on its engine; nothing of the wall's is saved
     # Virtual media (0.3.0): the media right's (server.MEDIA_ROLE, an admin's); done on the machine, nothing of the wall's is saved.
     ("GET", "/api/v1/devices/{device_id}/media"): ("admin", ""),
@@ -205,7 +206,7 @@ def test_every_route_falls_under_the_rule_it_is_meant_to(app: object) -> None:
     assert lines == LINES
     # Everything of the wall's own is under the one version, and nothing without one.
     api = [path for _, path in found if path.startswith("/api/")]
-    assert len(api) == 105 and all(path.startswith("/api/v1/") for path in api) and all(path.startswith("/api/v1/") for path in lines)
+    assert len(api) == 106 and all(path.startswith("/api/v1/") for path in api) and all(path.startswith("/api/v1/") for path in lines)
     # What was public before a sign-in, and no more than that: the paths of PUBLIC, and what is below PUBLIC_UNDER, which is
     # the page's files and a mounted image, nothing else.
     assert {path for (_, path), (role, _) in ROUTES.items() if role == "nobody" and not path.startswith(server.PUBLIC_UNDER)} == server.PUBLIC

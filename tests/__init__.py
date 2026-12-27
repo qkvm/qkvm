@@ -5,9 +5,16 @@ from __future__ import annotations
 import logging
 import os
 import socket
+import sys
 import threading
 import time
+import traceback
+import weakref
 from collections.abc import Callable
+
+# Seconds the setup and a sign-in are given where they only prepare a test, over a real connection: a minute, as a stand-in's
+# start is. (GitHub's computers stand still for ten seconds and more now and then.) What a test measures has its own time.
+PREPARING = 60.0
 
 
 def local_socket(port: int = 0) -> socket.socket:
@@ -19,6 +26,14 @@ def local_socket(port: int = 0) -> socket.socket:
         # means something else (two programs on one port), and nothing there needs it.
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind(("127.0.0.1", port))
+    if sys.platform == "linux":
+        # And the port stays its own for as long as the stand-in is known, also while it is away: another socket on it that
+        # never listens. (Who asks is refused, as with nobody there.) Else the system gave the number to a stand-in of the test
+        # process beside this one meanwhile, and of the two on one port the second to listen was refused.
+        kept = socket.socket()
+        kept.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        kept.bind(sock.getsockname())
+        weakref.finalize(sock, os.close, kept.detach())
     return sock
 
 
@@ -36,12 +51,16 @@ class ServerThread:
     why, with what ended the thread and the errors its server logged from it. (The web server the
     stand-ins use ends its thread with SystemExit when it cannot start, after logging the reason: an
     `except Exception` sees neither.) A loaded machine is given a minute: ten seconds were once not
-    enough on one core shared with other work. A thread that ended for want of buffer space for a socket
+    enough on one core shared with other work. It is a minute in which this program ran: it looks fifty
+    times a second, and a look that comes later than LATE counts for no more, since a computer that
+    stands still, or gives this program no processor, holds the server and this wait alike. One that is
+    given up is said with where its thread stood. A thread that ended for want of buffer space for a socket
     (Windows' WSAENOBUFS, 10055: after an hour and a half of tests on GitHub's runner, as its event loop
     made its own pair of sockets) is started again, up to three times, after a pause that grows.
     """
 
     AGAIN_AFTER = (2.0, 5.0, 10.0)  # seconds before each new start, where a thread ended for want of buffer space
+    LATE = 0.1  # seconds one look counts for at the most
 
     def __init__(self, name: str, serve: Callable[[], object], up: Callable[[], bool]) -> None:
         self._name, self._serve, self._up = name, serve, up
@@ -84,7 +103,7 @@ class ServerThread:
         again = list(self.AGAIN_AFTER)
         try:
             thread.start()
-            deadline = time.monotonic() + 60
+            waited, looked = 0.0, time.monotonic()
             while not self._up():
                 if not thread.is_alive() and again and no_buffer_space(self._ended_by):
                     time.sleep(again.pop(0))
@@ -92,14 +111,17 @@ class ServerThread:
                     said.clear()
                     thread = self.thread = threading.Thread(target=self._run, daemon=True)
                     thread.start()
-                    deadline = time.monotonic() + 60
+                    waited, looked = 0.0, time.monotonic()
                     continue
                 if not thread.is_alive():
                     how = f" with {self._ended_by!r}" if self._ended_by is not None else ""
                     why = f": {'; '.join(said)}" if said else " (and its server logged no error)"
                     raise RuntimeError(f"{self._name} did not start: its server thread ended{how}{why}")
-                if time.monotonic() > deadline:
-                    raise RuntimeError(f"{self._name} did not start within a minute")
+                if waited > 60:
+                    stood = "".join(traceback.format_stack(sys._current_frames().get(thread.ident or 0))[-6:]) if thread.is_alive() else ""
+                    raise RuntimeError(f"{self._name} did not start within a minute; its server thread stood at: {' '.join(stood.split())}")
                 time.sleep(0.02)
+                now = time.monotonic()
+                waited, looked = waited + min(now - looked, self.LATE), now
         finally:
             logger.removeHandler(errors)

@@ -473,11 +473,11 @@ def test_a_stream_held_back_up_to_a_key_frame_is_told_from_one_that_stopped(aior
         await send(3, 9000, OTHER)  # (the packet before it was lost: held for it)
         now[0] += 1.1
         await send(4, 108_000, OTHER)  # (a second later it is given up on, and what comes is let go of up to a key frame)
-        assert len(units.units) == 1 and video.held_back(receiver)
+        assert len(units.units) == 1 and video.held_back(receiver) and video.newest_packet(receiver) == now[0]
         now[0] += video.STILL_COMES + 0.1
-        assert not video.held_back(receiver)  # (nothing comes any more: it stopped)
+        assert video.held_back(receiver) and now[0] - video.newest_packet(receiver) > video.STILL_COMES  # (nothing comes any more: it stopped)
         await send(5, 400_000, OTHER)
-        assert video.held_back(receiver)
+        assert video.held_back(receiver) and video.newest_packet(receiver) == now[0]
         await send(6, 403_000, KEY)
         assert len(units.units) == 2 and not video.held_back(receiver)
         monkeypatch.undo()

@@ -212,6 +212,10 @@ select { height: 32px; padding: 0 8px; cursor: pointer; }
 .note.bad { border-left-color: var(--bad); }
 .note.good { border-left-color: var(--ok); }
 .note code { display: block; white-space: pre-wrap; word-break: break-word; }
+.note.firmware p { margin-bottom: 8px; }
+.holes { list-style: none; margin: 0; padding: 0; }
+.holes li + li { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+.holes p { margin-bottom: 6px; }
 .fingerprint { display: block; margin: 6px 0; word-break: break-all; user-select: all; }
 
 /* Password box with its show/hide button */
@@ -321,6 +325,7 @@ select { height: 32px; padding: 0 8px; cursor: pointer; }
   border-radius: 6px;
   box-shadow: var(--shadow-lg);
   overflow: hidden;
+  overflow: clip;  /* (cut at its corners as before, and as high as what is in it: beside "hidden" alone a card higher than the window stood out over its top, where nothing scrolls to) */
   animation: rise .4s var(--ease) both;
 }
 .hero {
@@ -640,6 +645,8 @@ pre.wrap { white-space: pre-wrap; word-break: break-all; margin: 0 0 14px; }
 [data-state="offline"] > .dot, [data-state="offline"] footer .dot,
 [data-state="auth"] > .dot, [data-state="auth"] footer .dot,
 [data-state="error"] > .dot, [data-state="error"] footer .dot { background: var(--bad); }
+/* A KVM that needs a two-factor code waits for a person, and nothing is wrong with it: as one in use elsewhere. */
+[data-state="auth"][data-waits] > .dot, [data-state="auth"][data-waits] footer .dot { background: var(--warn); }
 
 /* --- wall ------------------------------------------------------------------ */
 
@@ -716,6 +723,7 @@ pre.wrap { white-space: pre-wrap; word-break: break-all; margin: 0 0 14px; }
 }
 .tile[data-state="no_signal"]::before, .tile[data-state="busy"]::before { background: var(--warn); }
 .tile[data-state="offline"]::before, .tile[data-state="auth"]::before, .tile[data-state="error"]::before { background: var(--bad); }
+.tile[data-state="auth"][data-waits]::before { background: var(--warn); }
 .tile[data-state="connecting"]::before {
   width: 40%;
   background: linear-gradient(90deg, transparent, var(--accent-text), transparent);
@@ -779,12 +787,22 @@ pre.wrap { white-space: pre-wrap; word-break: break-all; margin: 0 0 14px; }
 .veil-icon .icon { width: 18px; height: 18px; }
 [data-state="no_signal"] .veil-icon, [data-state="busy"] .veil-icon { color: #f59e0b; }
 [data-state="offline"] .veil-icon, [data-state="auth"] .veil-icon, [data-state="error"] .veil-icon { color: #f87171; }
+[data-state="auth"][data-waits] .veil-icon { color: #f59e0b; }
 .veil button { height: 28px; margin-top: 8px; color: #f8fafc; background: #1e293b; border-color: rgba(203, 213, 225, .3); }
 .veil button:hover { background: #334155; }
 @keyframes pop { from { opacity: 0; transform: scale(.7); } }
+/* On a tile the sign and the button are whole, and the sentence gives way where there is not the room for all (`fitVeil` in app.js
+   measures it). It is in the large view then, and still read out here. */
+.tile .veil > * { flex-shrink: 0; }
+.veil.wordless > span:not(.veil-icon) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+/* Where a code is needed, its button matters more than the sentence, and a small tile has not the room for both. */
+@container (max-width: 390px) {
+  .tile[data-waits] .veil > span:not(.veil-icon) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+}
 /* Small tiles (a wall of many KVMs) keep just the heading. */
 @container (max-width: 250px) {
-  .veil-icon, .veil > span:not(.veil-icon), .veil button { display: none; }
+  .veil-icon, .veil button { display: none; }
+  .veil > span:not(.veil-icon) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 }
 
 /* A server seen through its management controller gives no picture. Where a KVM's tile shows the
@@ -1169,6 +1187,7 @@ dialog.media .dialog-body > .media-list { flex: 1 1 0; min-height: 80px; overflo
 }
 .media-said { min-height: 3em; max-height: 3em; overflow-y: auto; line-height: 1.5; color: var(--muted); }
 .media-said.error { color: var(--bad); }
+.dialog-body .code-said { height: calc(4 * 1.55em); overflow-y: auto; }  /* (what the KVM said stands here too: the box holds still) */
 /* Under way: a spinner before what it says, and the seconds after it (the line keeps its height: nothing moves). */
 .media-said.working { color: var(--text); }
 .media-said.working::before {
@@ -1194,6 +1213,7 @@ dialog.destination .dialog-body { display: flex; flex-direction: column; flex: 1
 .destination-form { display: flex; flex-direction: column; flex: 1; min-height: 0; }
 .destination-fields { flex: 1 1 0; min-height: 0; overflow-y: auto; padding-right: 4px; }
 .destination-fields > .field, .destination-fields > .check, .destination-fields > div { margin-bottom: 10px; }
+.destination-fields > .field > input[type="date"] { height: 34px; padding: 0 10px; }  /* (as high as the text fields beside it) */
 .destination-form > .error { flex: none; margin: 10px 0 0; }
 .destination-form > .actions { flex: none; margin-top: 14px; }
 dialog.destination .dialog-body > .lines, dialog.destination .destination-log { flex: 1 1 0; min-height: 0; overflow-y: auto; }

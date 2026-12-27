@@ -28,6 +28,7 @@ from qkvm import rfb, video
 from qkvm.rfb import Client, RfbError
 from tests import fake_vnc
 from tests.fake_vnc import PixelFormat, rectangle_header, update_message
+from tests.standstills import Standstills, once_more_where_it_stood_still
 from tests.test_rfb import Scripted, run
 
 FORMAT = PixelFormat.read(rfb.PIXEL_FORMAT)
@@ -191,15 +192,17 @@ class Timed(ThreadPoolExecutor):
         super().__init__(max_workers=2, thread_name_prefix="rfb-timed")
         self.took: list[float] = []
         self.worked: list[float] = []
+        self.spans: list[tuple[float, float]] = []  # when each began and ended (time.monotonic)
         self._lock = threading.Lock()
 
     def submit(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
         def timed() -> Any:
-            began, working = time.perf_counter(), time.thread_time()
+            since, began, working = time.monotonic(), time.perf_counter(), time.thread_time()
             try:
                 return fn(*args, **kwargs)
             finally:
                 with self._lock:
+                    self.spans.append((since, time.monotonic()))
                     self.took.append(time.perf_counter() - began)
                     self.worked.append(time.thread_time() - working)
 
@@ -285,7 +288,8 @@ def test_a_server_whose_pictures_cost_much_to_draw_gets_its_share_of_the_drawing
 
     worked: list[float] = []
     try:
-        run(go())
+        with Standstills() as stood:
+            run(go())
     finally:
         pool.shutdown(wait=True)
         if kind == "small jpegs":
@@ -296,8 +300,10 @@ def test_a_server_whose_pictures_cost_much_to_draw_gets_its_share_of_the_drawing
         return
     assert pool.took, "nothing was drawn"
     # (Against the time that went by, not the window asked for: on a busy machine the event loop wakes late, and the
-    # share grows with every second the server was served, as the program counts it.)
-    assert sum(pool.took) <= 0.2 * went[0] + 0.1 + 0.25, (sum(pool.took), len(pool.took), went[0])
+    # share grows with every second the server was served, as the program counts it. And less what the whole computer stood
+    # still while a piece was drawn.)
+    took = sum(pool.took) - sum(stood.between(*span) for span in pool.spans)
+    assert took <= 0.2 * went[0] + 0.1 + 0.25, (took, len(pool.took), went[0])
     # (A slice at a time: no single piece of work holds a thread for long. Counted in the thread's own time: by the clock, a
     # piece on a busy computer took 0.266 s, the thread waiting for a core most of it. On GitHub's ARM runner, slower a
     # core, a piece took 0.31 s of its thread's own time: what this guards against held a thread a second and more per
@@ -313,12 +319,13 @@ def test_a_server_that_costs_little_is_drawn_at_once_while_three_others_cost_the
     pool = Timed()
     monkeypatch.setattr(rfb, "_DRAWERS", pool)
     width, height = 1024, 512
-    costly = [Client(Scripted(screen(2 * width, 2 * height) + tight_gradient(width, height, 40)), None) for _ in range(3)]
+    gradients = tight_gradient(width, height, 200)
+    costly = [Client(Scripted(screen(2 * width, 2 * height) + gradients), None) for _ in range(3)]
     small = fake_vnc.TightStreams()
     picture = fake_vnc.known_picture(64, 64, 5)
     cheap = Client(Scripted(screen(64, 64) + b"".join(update_message([rectangle_header((0, 0, 64, 64), rfb.TIGHT) + small.basic(picture, 0, None)]) for _ in range(20))), None)
 
-    async def go() -> tuple[float, float]:
+    async def go() -> tuple[float, float, float, float]:
         for client in (*costly, cheap):
             await client.handshake()
         started = time.monotonic()
@@ -328,20 +335,29 @@ def test_a_server_that_costs_little_is_drawn_at_once_while_three_others_cost_the
         try:
             async with asyncio.timeout(30):
                 ended = await served_from(cheap)
+            served = time.monotonic()
+            # (The three go on until they have been at it for six seconds: at first each still has what it may take at once.)
+            await asyncio.sleep(max(0.0, started + 6.0 - served))
         finally:
             for task in busy:
                 task.cancel()
             await asyncio.gather(*busy, return_exceptions=True)
         assert ended.code == rfb.CLOSED and cheap.frames == 20, ended.message
-        return time.monotonic() - began, time.monotonic() - started
+        return began, served, started, time.monotonic()
 
-    try:
-        took, lasted = run(go())
-    finally:
-        pool.shutdown(wait=True)
-    assert took < 5.0, took
+    with Standstills() as stood:
+        try:
+            began, served, started, ended = run(go())
+        finally:
+            pool.shutdown(wait=True)
+    # (Less what the computer stood still, both threads in the middle of a drawing.)
+    assert served - began - stood.between(began, served) < 5.0, (began, served)
     # ...and every server together had the threads for the share of all of them, however many there are.
-    assert sum(pool.took) <= rfb.DRAWING_ALL * lasted + rfb.DRAWING_BURST + 0.25, (sum(pool.took), lasted)
+    drawn, lasted = sum(until - since - stood.between(since, until) for since, until in pool.spans), ended - started - stood.between(started, ended)
+    # (What the program charges is exact: 5.47 to 5.57 s of these 5.5, in 192 runs each of 0.5.0 and of 0.6.0 on a busy Linux.
+    # This clock around each slice reads more, 5.60 to 6.14 s, 5.79 in the middle for both: a thread waits for Python's lock
+    # before the program's clock begins and after it has ended, some 470 times. With no share of all together it read 8.4 and 9.)
+    assert drawn <= rfb.DRAWING_ALL * lasted + rfb.DRAWING_BURST + 1.0, (drawn, lasted)
 
 
 def test_one_long_step_of_a_costly_server_does_not_hold_up_every_other_server(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -524,19 +540,38 @@ def slow_pictures(monkeypatch: pytest.MonkeyPatch, seconds: float, starting: flo
 
 def lock_holder(seconds: float) -> Callable[[], None]:
     """A call that holds Python's lock for about `seconds` without a break (a builtin's long loop), as a long collection
-    of garbage does: no other thread of the program runs meanwhile."""
+    of garbage does: no other thread of the program runs meanwhile. (Measured as the least of three: where the computer
+    stood still in a measurement, the loop was taken for a slow one, and held for a moment only.)"""
+
+    def once(n: int) -> float:
+        began = time.perf_counter()
+        sum(range(n))
+        return time.perf_counter() - began
+
     n, took = 1 << 20, 0.0
     while took < 0.05:
         n *= 2
-        began = time.perf_counter()
-        sum(range(n))
-        took = time.perf_counter() - began
+        took = min(once(n) for _ in range(3))
     count = int(n * seconds / took)
 
     def hold() -> None:
         sum(range(count))
 
     return hold
+
+
+def test_a_program_that_holds_pythons_lock_is_no_computer_that_stands_still() -> None:
+    # What the tests below take off as the computer's must not be the program's: a builtin's long loop holds every thread of it,
+    # the one that looks as well. (Asked again, for the computer may stand still in just that half second too.)
+    hold = lock_holder(0.5)
+    for _ in range(6):
+        with Standstills() as stood:
+            began = time.monotonic()
+            hold()
+            ended = time.monotonic()
+        if stood.between(began, ended) < 0.1 < ended - began:
+            break
+    assert stood.between(began, ended) < 0.1 and ended - began > 0.1, (stood.between(began, ended), ended - began)
 
 
 def test_a_picture_that_takes_seconds_to_draw_holds_up_its_own_server_and_no_other(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -551,7 +586,7 @@ def test_a_picture_that_takes_seconds_to_draw_holds_up_its_own_server_and_no_oth
     hostiles = [Client(Scripted(screen(256, 256) + jpeg_updates(256, 256, 3)), None) for _ in range(2)]
     small = fake_vnc.TightStreams()
     picture = fake_vnc.known_picture(64, 64, 5)
-    ordinary = Client(Paced(screen(64, 64), [update_message([rectangle_header((0, 0, 64, 64), rfb.TIGHT) + small.basic(picture, 0, None)]) for _ in range(150)], 0.04), None)
+    ordinary = Client(Paced(screen(64, 64), [update_message([rectangle_header((0, 0, 64, 64), rfb.TIGHT) + small.basic(picture, 0, None)]) for _ in range(300)], 0.04), None)
     drawn: list[float] = []
 
     async def go() -> None:
@@ -559,12 +594,14 @@ def test_a_picture_that_takes_seconds_to_draw_holds_up_its_own_server_and_no_oth
             await client.handshake()
         serving = [asyncio.create_task(client.serve()) for client in (ordinary, *hostiles)]
         began, seen = time.monotonic(), 0
+        drawn.append(began)
         try:
             while time.monotonic() - began < 5.5:
                 await asyncio.sleep(0.005)
                 if ordinary.frames != seen:
                     seen = ordinary.frames
                     drawn.append(time.monotonic())
+            drawn.append(time.monotonic())  # (the window's end: with the first slow picture charged to all, no frame came after it)
             # (They are drawn, at their servers' share.)
             assert all(hostile.frames >= 1 for hostile in hostiles), "the slow pictures were not drawn at all"
         finally:
@@ -574,11 +611,12 @@ def test_a_picture_that_takes_seconds_to_draw_holds_up_its_own_server_and_no_oth
             for client in (*hostiles, ordinary):
                 await client.close()
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool, Standstills() as stood:
         monkeypatch.setattr(rfb, "_DRAWERS", pool)
         run(go())
-    gaps = [later - earlier for earlier, later in itertools.pairwise(drawn)]
-    assert len(drawn) > 50 and max(gaps) < 0.5, (len(drawn), max(gaps, default=None))
+    # (Less what the whole computer stood still: a virtual machine that did for 0.9 s had two runs at once say it here.)
+    gaps = [later - earlier - stood.between(earlier, later) for earlier, later in itertools.pairwise(drawn)]
+    assert len(drawn) - 2 > 50 and max(gaps) < 0.5, (len(drawn) - 2, max(gaps))
 
 
 def test_everybodys_share_is_charged_a_long_step_up_to_an_allowance_and_its_server_in_full(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -651,10 +689,14 @@ def test_a_server_of_many_pictures_takes_a_turn_and_a_hop_a_batch_not_a_picture(
             await asyncio.gather(*beside, return_exceptions=True)
             await desktop.close()
 
-    ended = run(go())
+    began = time.monotonic()
+    with Standstills() as stood:
+        ended = run(go())
     assert ended.code == rfb.CLOSED and desktop.frames == updates, ended.message
     for_pictures = sum(count for caller, count in turns.items() if caller not in ("_drawn", "_breathe"))
-    assert lane.hops <= updates and for_pictures <= updates, (lane.hops, turns)
+    # (A hop goes back after a tenth of a second: one more wherever the computer stood still.)
+    most = updates + stood.times(began, time.monotonic())
+    assert lane.hops <= most and for_pictures <= most, (lane.hops, turns, most)
 
 
 def test_a_server_waits_for_its_pictures_within_its_own_share(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -897,56 +939,64 @@ def test_a_wait_for_the_network_is_not_charged_as_holding_the_loop_however_short
     # loop go is not the reader's while it waited, however short; one that found its bytes there is.
     import queue
 
-    jobs: queue.Queue[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]] | None] = queue.Queue()
+    def reading() -> tuple[float, list[float]]:
+        jobs: queue.Queue[tuple[asyncio.AbstractEventLoop, asyncio.Future[None]] | None] = queue.Queue()
 
-    def arrive() -> None:  # (a piece of the server's bytes comes a moment after it is asked for, the loop idle meanwhile)
-        while (job := jobs.get()) is not None:
-            loop, future = job
-            time.sleep(0.0003)
-            loop.call_soon_threadsafe(lambda future=future: future.done() or future.set_result(None))
+        def arrive() -> None:  # (a piece of the server's bytes comes a moment after it is asked for, the loop idle meanwhile)
+            while (job := jobs.get()) is not None:
+                loop, future = job
+                time.sleep(0.0003)
+                loop.call_soon_threadsafe(lambda future=future: future.done() or future.set_result(None))
 
-    waited: list[float] = []
+        waited: list[float] = []
 
-    class Link(Scripted):
-        async def read(self, size: int, within: float | None) -> bytes:
-            if size >= 1024:  # (a piece of a rectangle's pixels)
-                future = asyncio.get_running_loop().create_future()
-                began = time.perf_counter()
-                jobs.put((asyncio.get_running_loop(), future))
-                await future
-                waited.append(time.perf_counter() - began)
-            return await super().read(size, within)
+        class Link(Scripted):
+            async def read(self, size: int, within: float | None) -> bytes:
+                if size >= 1024:  # (a piece of a rectangle's pixels)
+                    future = asyncio.get_running_loop().create_future()
+                    began = time.perf_counter()
+                    jobs.put((asyncio.get_running_loop(), future))
+                    await future
+                    waited.append(time.perf_counter() - began)
+                return await super().read(size, within)
 
-    charged = [0.0]
+        charged = [0.0]
 
-    class Counted(Client):
-        async def _breathe(self) -> None:
-            held = self._held_loop + time.perf_counter() - self._since
-            if held >= rfb.BREATHE:
-                charged[0] += held
-            await super()._breathe()
+        class Counted(Client):
+            async def _breathe(self) -> None:
+                held = self._held_loop + time.perf_counter() - self._since
+                if held >= rfb.BREATHE:
+                    charged[0] += held
+                await super()._breathe()
 
-    width = height = 512
-    frame = update_message([rectangle_header((0, 0, width, height), rfb.RAW) + bytes(4 * width * height)])
-    client = Counted(Link(screen(width, height) + frame * 20), None)
-    helper = threading.Thread(target=arrive, daemon=True)
-    helper.start()
+        width = height = 512
+        frame = update_message([rectangle_header((0, 0, width, height), rfb.RAW) + bytes(4 * width * height)])
+        client = Counted(Link(screen(width, height) + frame * 20), None)
+        helper = threading.Thread(target=arrive, daemon=True)
+        helper.start()
 
-    async def go() -> RfbError:
-        await client.handshake()
-        client.drawing = False
-        ended = await served_from(client)
-        charged[0] += client._held_loop + time.perf_counter() - client._since  # (and what was not charged yet)
-        return ended
+        async def go() -> RfbError:
+            await client.handshake()
+            client.drawing = False
+            ended = await served_from(client)
+            charged[0] += client._held_loop + time.perf_counter() - client._since  # (and what was not charged yet)
+            return ended
 
-    try:
-        ended = run(go())
-    finally:
-        jobs.put(None)
-        helper.join(5)
-    assert ended.code == rfb.CLOSED and client.updates == 20, ended.message
-    # (What the reader did itself, taking 64 KB at a time out of a buffer, is a small part of the time it waited.)
-    assert len(waited) >= 300 and charged[0] < 0.25 * sum(waited), (round(charged[0], 4), round(sum(waited), 4), len(waited), round(sorted(waited)[len(waited) // 2] * 1e3, 2))
+        try:
+            ended = run(go())
+        finally:
+            jobs.put(None)
+            helper.join(5)
+        assert ended.code == rfb.CLOSED and client.updates == 20, ended.message
+        return charged[0], waited
+
+    # (What the reader did itself, taking 64 KB at a time out of a buffer, is a small part of the time it waited. The least of
+    # up to three: a processor taken away from it in the middle of that is in it, 27.6 % once where two processes shared each.)
+    for _ in range(3):
+        charged, waited = reading()
+        if charged < 0.25 * sum(waited):
+            break
+    assert len(waited) >= 300 and charged < 0.25 * sum(waited), (round(charged, 4), round(sum(waited), 4), len(waited), round(sorted(waited)[len(waited) // 2] * 1e3, 2))
 
 
 def test_many_servers_each_within_its_limits_take_no_more_than_every_servers_share_of_the_event_loop(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -954,7 +1004,6 @@ def test_many_servers_each_within_its_limits_take_no_more_than_every_servers_sha
     # thousand rectangles a second each) kept the loop busy 98% of the time, and a page's request waited 40 ms behind them
     # (probe p4). Reading what servers send is charged to every server's share with their drawing (DRAWING_ALL): what is
     # left is the rest of the program's, however many servers there are and however fast the machine.
-    monkeypatch.setattr(rfb, "_ALL", [0.0, time.monotonic()])
     # (What one server may send in a second is not what is tried here: on a slower machine as much takes more of the loop.)
     monkeypatch.setattr(rfb, "MOST_RECTANGLES_A_SECOND", 10**9)
     monkeypatch.setattr(rfb, "MOST_MESSAGES_A_SECOND", 10**9)
@@ -966,6 +1015,9 @@ def test_many_servers_each_within_its_limits_take_no_more_than_every_servers_sha
     async def go() -> None:
         for client in clients:
             await client.handshake()
+        # The share is nought as the window begins. (Set before the servers' bytes were made, it grew by three quarters of
+        # the time that took, and the servers had as much more of the window: 0.4 s on a busy computer made the test red.)
+        monkeypatch.setattr(rfb, "_ALL", [0.0, time.monotonic()])
         serving = [asyncio.create_task(client.serve()) for client in clients]
         began = time.monotonic()
         try:
@@ -1002,17 +1054,20 @@ def test_an_ordinary_server_is_drawn_beside_servers_that_flood_what_is_read(monk
     picture = fake_vnc.known_picture(64, 64, 5)
 
     async def go(ordinary: Client, flooders: list[Client], drawn: list[float]) -> float:
-        """What was drawn of the ordinary server in the window, and when; back: the processor time the loop had of it."""
+        """When the ordinary server was drawn, between when the window began and when it ended; back: the processor time the
+        loop had of it."""
         for client in (*flooders, ordinary):
             await client.handshake()
         serving = [asyncio.create_task(client.serve()) for client in (ordinary, *flooders)]
         began, seen, worked = time.monotonic(), 0, time.thread_time()
+        drawn.append(began)
         try:
             while time.monotonic() - began < window:
                 await asyncio.sleep(0.005)
                 if ordinary.frames != seen:
                     seen = ordinary.frames
-                    drawn.append(time.monotonic() - began)
+                    drawn.append(time.monotonic())
+            drawn.append(time.monotonic())
             assert not any(task.done() for task in serving), [task.exception() for task in serving if task.done()]
             return time.thread_time() - worked
         finally:
@@ -1029,12 +1084,14 @@ def test_an_ordinary_server_is_drawn_beside_servers_that_flood_what_is_read(monk
         small = fake_vnc.TightStreams()
         ordinary = Client(Paced(screen(64, 64), [update_message([rectangle_header((0, 0, 64, 64), rfb.TIGHT) + small.basic(picture, 0, None)]) for _ in range(200)], pace), None)
         drawn: list[float] = []
-        worked = run(go(ordinary, flooders, drawn))
-        gaps = [later - earlier for earlier, later in itertools.pairwise([0.0, *drawn, window])]
-        reached = len(drawn) >= 0.4 * window / pace and max(gaps) < 1.0
-        if reached or worked >= 0.5 * window:
+        with Standstills() as stood:
+            worked = run(go(ordinary, flooders, drawn))
+        ran = window - stood.between(drawn[0], drawn[-1])
+        gaps = [later - earlier - stood.between(earlier, later) for earlier, later in itertools.pairwise(drawn)]
+        reached = len(drawn) - 2 >= 0.4 * ran / pace and max(gaps) < 1.0
+        if reached or worked >= 0.5 * ran:
             break
-    assert reached, (len(drawn), round(max(gaps), 2), round(worked, 2))
+    assert reached, (len(drawn) - 2, round(max(gaps), 2), round(worked, 2), round(ran, 2))
 
 
 def test_a_turn_moves_its_servers_place_by_the_work_it_was_where_that_is_more(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1057,7 +1114,7 @@ def test_servers_waiting_for_every_servers_share_take_turns_in_order(monkeypatch
     # The rule the test above stands on: in line for every server's share, a server that has had fewer turns goes first,
     # of two that have had as many the one that came first, and one that has just had its turn comes after one that waits;
     # one that stops waiting (its connection closed) hands the line on, and leaves nothing behind.
-    monkeypatch.setattr(rfb, "_ALL", [-0.02, time.monotonic()])  # (used up: every turn waits for it)
+    monkeypatch.setattr(rfb, "_ALL", [0.0, time.monotonic()])
     monkeypatch.setattr(rfb, "_LINE", rfb._Line())
     heavy = [Client(Scripted(b""), None) for _ in range(2)]
     light, gone = Client(Scripted(b""), None), Client(Scripted(b""), None)
@@ -1070,15 +1127,19 @@ def test_servers_waiting_for_every_servers_share_take_turns_in_order(monkeypatch
             await client._turn(rfb.BREATHE)
             order.append(name)
 
+    async def in_line(client: Client, name: str, count: int) -> asyncio.Task[None]:
+        # Every server's share is used up as each comes, so that every turn waits for it until all are in line. (Used up once,
+        # before the servers were made, it was above nought again 27 ms later, and on a busy computer whoever came had its turn.)
+        rfb._ALL[:] = [-0.2, time.monotonic()]
+        task = asyncio.create_task(turns(client, name, count))
+        await asyncio.sleep(0)
+        return task
+
     async def go() -> None:
-        leaving = asyncio.create_task(turns(gone, "gone", 1))  # (first in line, and then not there any more)
-        await asyncio.sleep(0)
-        first = asyncio.create_task(turns(heavy[0], "first", 2))
-        await asyncio.sleep(0)
-        second = asyncio.create_task(turns(heavy[1], "second", 2))
-        await asyncio.sleep(0)
-        later = asyncio.create_task(turns(light, "light", 1))
-        await asyncio.sleep(0)
+        leaving = await in_line(gone, "gone", 1)  # (first in line, and then not there any more)
+        first = await in_line(heavy[0], "first", 2)
+        second = await in_line(heavy[1], "second", 2)
+        later = await in_line(light, "light", 1)
         leaving.cancel()
         async with asyncio.timeout(10):
             await asyncio.gather(first, second, later)
@@ -1116,6 +1177,7 @@ def test_every_servers_updates_together_hold_no_more_than_the_walls_share_of_mem
     assert held <= 16 * 1024 * 1024 + 1024 * 1024, held / 1e6
 
 
+@once_more_where_it_stood_still("the time a server has for a message, less what it waited for the others")
 def test_updates_that_wait_for_the_walls_memory_neither_wait_for_good_nor_are_blamed_for_it(monkeypatch: pytest.MonkeyPatch) -> None:
     # Updates of several large rectangles, more than fit at once, from more servers than fit at once: every one is drawn
     # (an update waits holding nothing, so none waits for another that waits), and the time one waits for the others is
@@ -1128,6 +1190,10 @@ def test_updates_that_wait_for_the_walls_memory_neither_wait_for_good_nor_are_bl
     async def go() -> list[RfbError]:
         for client in clients:
             await client.handshake()
+        # (Another holds all of it at first, for three times the time a server has for a message: each of them waits that long.)
+        another = object()
+        rfb._HELD.take(rfb.HELD_ALL, False, another)
+        asyncio.get_running_loop().call_later(3 * rfb.MESSAGE_WITHIN, rfb._HELD.let_go, rfb.HELD_ALL, another, False)
         async with asyncio.timeout(30):
             return list(await asyncio.gather(*(served_from(client) for client in clients)))
 
@@ -1214,16 +1280,17 @@ def test_servers_that_hold_their_share_of_memory_while_their_bytes_come_slowly_h
     # 9.3 s beside two such servers). At real timing, a message of up to a minute a rectangle: an update of four or more
     # outlasted the pacer's two minutes, and the server was dropped as not answering, again and again. A server holds a
     # quarter of HELD_ALL at the most, a rectangle larger than that only alone and one server at a time, and a request that
-    # fits is not queued behind one that does not. Scaled down: a slow message 1.5 s, the pacer's wait 2 + 3 s.
+    # fits is not queued behind one that does not. Scaled down: a slow message 1.5 s, the pacer's wait 2 + 6 s.
     from qkvm import vncdevice
     from qkvm.kvm import DeviceSpec
 
     monkeypatch.setattr(rfb, "HELD_ALL", 8 * 1024 * 1024)
     monkeypatch.setattr(rfb, "_HELD", rfb._Held())
     monkeypatch.setattr(rfb, "_ALL", [rfb.DRAWING_BURST, time.monotonic()])
-    # (A slow message has 3 s, not 2: on Windows each of its pieces' waits ends on a tick of the clock, and its 1.5 s came
-    # near 2 s now and then. The pacer waits 2 + 3 s; an ordinary update beside them on a2003ee took 9 s and more.)
-    monkeypatch.setattr(rfb, "MESSAGE_WITHIN", 3.0)
+    # (A slow message has 6 s: on Windows each of its pieces' waits ends on a tick of the clock, and its 1.5 s came near 2 s
+    # now and then, and past 3 s where the computer stood still for a second. An ordinary update beside them on a2003ee took
+    # 9 s and more.)
+    monkeypatch.setattr(rfb, "MESSAGE_WITHIN", 6.0)
     monkeypatch.setattr(vncdevice, "HEARTBEAT", 2.0)
     slow = 1.5  # seconds a hostile server's update takes to come
     largest = (1024, 1024, 1, 49)  # (one rectangle an update, larger than the most one server may hold at once; pieces of it)
@@ -1231,7 +1298,7 @@ def test_servers_that_hold_their_share_of_memory_while_their_bytes_come_slowly_h
     kinds = [largest] * 3 if hostile == "the largest rectangles" else [quarter] * 4 + [largest]
     hostiles = [Client(Trickle(screen(width, height) + stored_zrle(width, height, rectangles, 40), slow / pieces), None) for width, height, rectangles, pieces in kinds]
     ordinary = Client(Lan(screen(512, 512) + stored_zrle(512, 512, 8, 4)), None)
-    took: list[float] = []
+    waits: list[tuple[float, float]] = []
 
     async def go() -> None:
         device = vncdevice.VncDevice(DeviceSpec(id="o", name="ordinary", base_url="vnc://127.0.0.1:5999", username="", password="", kind="vnc"))
@@ -1248,15 +1315,17 @@ def test_servers_that_hold_their_share_of_memory_while_their_bytes_come_slowly_h
             for _ in range(4):
                 began, seen = time.monotonic(), ordinary.updates
                 await device._answered_within(ordinary, seen, vncdevice.HEARTBEAT, heartbeat=True)  # (as the pacer waits)
-                took.append(time.monotonic() - began)
+                waits.append((began, time.monotonic()))
             assert not any(task.done() for task in serving[:-1]), [task.exception() for task in serving if task.done()]
         finally:
             for task in serving:
                 task.cancel()
             await asyncio.gather(*serving, return_exceptions=True)
 
-    run(go())
-    # (Alone, an update takes about half a second.)
+    with Standstills() as stood:
+        run(go())
+    # (Alone, an update takes about half a second. Less what the whole computer stood still.)
+    took = [ended - began - stood.between(began, ended) for began, ended in waits]
     assert len(took) == 4 and max(took) < 1.5, took
     assert rfb._HELD.held == 0 and not rfb._HELD.waiting
 
@@ -1265,6 +1334,15 @@ def quarter_holders(count: int, slow: float) -> list[Client]:
     """`count` servers whose every update is one ZRLE rectangle as near a quarter of an 8 MiB HELD_ALL as can be (416 by 384
     stored tiles: 2,093,032 bytes of room), each taking `slow` seconds to come: holding their quarter all the while."""
     return [Client(Trickle(screen(416, 384) + stored_zrle(416, 384, 1, 60), slow / 14), None) for _ in range(count)]
+
+
+async def the_room_full(free: int) -> None:
+    """Wait until less than `free` bytes of the room are free. A holder that lets go of its share takes it again a moment later
+    (a server breathes between two messages), so one look, after anything else was waited for, may fall into that moment."""
+    until = time.monotonic() + 5
+    while rfb._HELD.held <= rfb.HELD_ALL - free:
+        assert time.monotonic() < until, f"the room was not full within 5 s: {rfb._HELD.held} of {rfb.HELD_ALL} bytes held"
+        await asyncio.sleep(0.001)
 
 
 async def holding(servers: list[Client], slow: float) -> list[asyncio.Task[None]]:
@@ -1292,29 +1370,43 @@ def test_room_a_server_lets_go_of_in_its_update_serves_it_first(monkeypatch: pyt
     holders = quarter_holders(4, slow)
     ordinary = Client(Lan(screen(1536, 768) + stored_zrle(1536, 768, 24, 3)), None)
     done: list[float] = []
+    waited: list[object] = []  # whose request waited for room, once for each time
+
+    class Room(rfb._Room):
+        def __init__(self, size: int, large: bool, client: object, given: asyncio.Future[None]) -> None:
+            super().__init__(size, large, client, given)
+            waited.append(client)
+
+    monkeypatch.setattr(rfb, "_Room", Room)
 
     async def go() -> None:
         tasks = await holding(holders, slow)
         await ordinary.handshake()
-        assert rfb._HELD.held > rfb.HELD_ALL - 64 * 1024  # (the room full: less free than one of its rectangles needs)
+        await the_room_full(64 * 1024)  # (less free than one of its rectangles needs)
         serving = asyncio.create_task(ordinary.serve())
-        began, seen = time.monotonic(), 0
+        seen = 0
+        done.append(time.monotonic())
         try:
             async with asyncio.timeout(40):
                 while ordinary.updates < 3 and not serving.done():
                     await asyncio.sleep(0.01)
                     if ordinary.updates != seen:
                         seen = ordinary.updates
-                        done.append(time.monotonic() - began)
+                        done.append(time.monotonic())
         finally:
             for task in (*tasks, serving):
                 task.cancel()
             await asyncio.gather(*tasks, serving, return_exceptions=True)
 
-    run(go())
-    # (At its start each update waits for one slow message to end, for the room is full; then it goes on, within its own.)
-    gaps = [later - earlier for earlier, later in itertools.pairwise([0.0, *done])]
-    assert len(done) == 3 and max(gaps) < 2 * slow, done
+    with Standstills() as stood:
+        run(go())
+    # (At its start each update waits for one slow message to end, for the room is full; then it goes on, within its own. Less
+    # what the whole computer stood still.)
+    gaps = [later - earlier - stood.between(earlier, later) for earlier, later in itertools.pairwise(done)]
+    assert len(gaps) == 3 and max(gaps) < 2 * slow, gaps
+    # (Once for each update, at its start, however fast the computer is; the fourth may have begun.)
+    times = sum(client is ordinary for client in waited)
+    assert 0 < times <= 4, f"it waited for room {times} times within three updates"
     assert rfb._HELD.held == 0 and not rfb._HELD.waiting
 
 

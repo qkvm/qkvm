@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from collections.abc import Iterator
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
-from qkvm import discover, jetkvm, kvm, server, update, vault
+from qkvm import discover, jetkvm, kvm, server, update, vault, video
 from qkvm.kvm import DeviceSpec, KvmError
 from tests.test_discover import searched
 from tests import local_socket
@@ -37,8 +39,39 @@ def jet() -> Iterator[FakeJetKvm]:
 A_LOOK_OR_TWO = 120.0
 
 
+@contextlib.contextmanager
+def worker_starts() -> Iterator[list[tuple[float, str]]]:
+    """How long each video worker took to start, or not to, of those the wall starts meanwhile."""
+    starts: list[tuple[float, str]] = []
+    begin = video.Worker.__init__
+
+    def started(worker: video.Worker, *args: object, **kwargs: object) -> None:
+        began, how = time.monotonic(), "did not start"
+        try:
+            begin(worker, *args, **kwargs)  # type: ignore[arg-type]
+            how = "started"
+        finally:
+            took = time.monotonic() - began
+            starts.append((took, f"{how} in {took:.1f} s"))
+
+    with mock.patch.object(video.Worker, "__init__", started):
+        yield starts
+
+
+def pressed(client: object, device: str, **asked: object) -> object:
+    """Press a button of the tile, and again where the wall says that no connection came about in time: its video worker can take
+    longer to start on a busy computer, nothing was sent then, and whoever presses again is served."""
+    began = time.monotonic()
+    while True:
+        reply = client.post(f"/api/v1/devices/{device}/actions", json=asked)  # type: ignore[attr-defined]
+        no_connection = any(word in reply.text for word in ("nothing was sent to it", "taking too long to connect", "Video is slow to start"))
+        if not no_connection or time.monotonic() - began > A_LOOK_OR_TWO:
+            return reply
+
+
 def picture(client: object, device: str) -> object:
-    """Ask for the tile's picture until the video connection has delivered one."""
+    """Ask for the tile's picture until the video connection has delivered one. Where none comes, it is said how long each video
+    worker took that was started meanwhile, and what the wall answered last."""
     reply = None
 
     def arrived() -> bool:
@@ -46,11 +79,70 @@ def picture(client: object, device: str) -> object:
         reply = client.get(snap(device))  # type: ignore[attr-defined]
         return bool(reply.status_code == 200)
 
-    wait_until(arrived, "the JetKVM never produced a picture", timeout=20)
+    # (Twenty seconds were too short where the video worker did not start within the wall's fifteen, on a busy computer, and
+    # the wall made another.)
+    began = time.monotonic()
+    with worker_starts() as starts:
+        try:
+            wait_until(arrived, "the JetKVM never produced a picture", timeout=A_LOOK_OR_TWO)
+        except AssertionError:
+            said = None if reply is None else (reply.status_code, reply.text[:200])
+            raise AssertionError(f"the JetKVM never produced a picture in {time.monotonic() - began:.0f} s; video workers: {[how for _, how in starts]}; the wall's last answer: {said}") from None
     return reply
 
 
-def test_jetkvm_is_recognised_and_shows_its_screen(tmp_path: Path, jet: FakeJetKvm) -> None:
+@pytest.mark.parametrize(("sku", "model"), [
+    (None, "JetKVM"), ("jetkvm-v2", "JetKVM"), ("jetkvm-mini-ethernet", "JetKVM Mini"), ("jetkvm-mini-wireless", "JetKVM Mini"),
+    ("jetkvm-minimal", "JetKVM"), (["jetkvm-mini-ethernet"], "JetKVM"), ("", "JetKVM"), ("jetkvm-mini-" + "x" * 3000, "JetKVM"),
+])  # fmt: skip
+def test_a_jetkvm_mini_is_known_by_its_own_word_and_judged_by_its_own_numbers(tmp_path: Path, sku: object, model: str) -> None:
+    # Its numbers are its own: 0.5.25 is a Mini with a hole, and will be a JetKVM without it one day. It says which of the two it
+    # is to anybody, at /device/status, and is asked that once a connection.
+    jet = FakeJetKvm(JetState(sku=sku, app_version="0.5.25")).start()
+    try:
+        with wall(tmp_path) as client:
+            reply = client.post("/api/v1/devices", json={"url": jet.url, "password": "secret"})
+            assert reply.status_code == 201 and reply.json()["about"] == {"model": model, "version": "0.5.25", "hostname": None}, reply.text
+            device = reply.json()["device"]["id"]
+            picture(client, device)
+            wait_until(lambda: client.get("/api/v1/status").json()[device]["state"] == "online", "never online", timeout=20)
+            asked = jet.state.status_asked
+            for _ in range(5):
+                status = client.get("/api/v1/status").json()[device]
+                assert status["about"] == {"model": model, "version": "0.5.25"}
+            assert jet.state.status_asked == asked
+            assert (status["firmware"] and status["firmware"]["update_to"]) == ("0.5.26" if model == "JetKVM Mini" else None)
+    finally:
+        jet.stop()
+
+
+@pytest.mark.parametrize("missed", [0, 503])
+def test_a_mini_that_missed_the_question_once_is_asked_again_and_not_at_every_look(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missed: int) -> None:
+    monkeypatch.setattr(jetkvm, "WHICH_TIME", 0.3)
+    jet = FakeJetKvm(JetState(sku="jetkvm-mini-ethernet", app_version="0.5.25")).start()
+    try:
+        with wall(tmp_path) as client:
+            device = client.post("/api/v1/devices", json={"url": jet.url, "password": "secret"}).json()["device"]["id"]
+            jet.state.status_next = [missed]
+            picture(client, device)
+            wait_until(lambda: client.get("/api/v1/status").json()[device]["state"] == "online", "never online", timeout=20)
+            assert jet.state.status_next == []
+            asked = jet.state.status_asked
+            for _ in range(5):
+                status = client.get("/api/v1/status").json()[device]
+                assert status["about"] == {"model": "JetKVM", "version": "0.5.25"}
+            assert jet.state.status_asked == asked  # (each such question may hold a look up)
+            monkeypatch.setattr(jetkvm, "WHICH_AGAIN", 0.0)
+            wait_until(lambda: client.get("/api/v1/status").json()[device]["about"]["model"] == "JetKVM Mini", "it was not asked again", timeout=10)
+            status = client.get("/api/v1/status").json()[device]
+            assert status["firmware"]["update_to"] == "0.5.26" and jet.state.status_asked == asked + 1  # (the one answer is kept)
+    finally:
+        jet.stop()
+
+
+def test_jetkvm_is_recognised_and_shows_its_screen(tmp_path: Path, jet: FakeJetKvm, a_video_worker_first: None) -> None:
+    # (The file's first picture, and with it the process's first video worker, whose start alone took up to 19 s of the 20
+    # allowed here where sixteen test processes began at once on a busy Windows machine: made before, see conftest.)
     with wall(tmp_path) as client:
         reply = client.post("/api/v1/devices", json={"url": jet.url, "password": "secret"})
         assert reply.status_code == 201, reply.text
@@ -105,7 +197,7 @@ def test_jetkvm_actions(tmp_path: Path, jet: FakeJetKvm) -> None:
     with wall(tmp_path) as client:
         device = add(client, jet.url)
         act = f"/api/v1/devices/{device}/actions"
-        assert client.post(act, json={"action": "ctrl_alt_del"}).status_code == 200
+        assert pressed(client, device, action="ctrl_alt_del").status_code == 200  # type: ignore[attr-defined]
         assert client.post(act, json={"action": "keys", "keys": "MetaLeft,KeyL"}).status_code == 200
         assert client.post(act, json={"action": "text", "text": "Hi!", "enter": True}).status_code == 200
         assert client.post(act, json={"action": "text", "text": "café"}).status_code == 422  # not on a US keyboard
@@ -132,7 +224,14 @@ def test_the_wall_steps_aside_for_someone_using_the_console(tmp_path: Path, jet:
     async def open_console() -> None:
         """Someone signs in at the JetKVM's own page and looks at the screen."""
         other = jetkvm.JetKvmDevice(DeviceSpec("x", "console", jet.url, "", "secret", kind="jetkvm"))
-        await other._connected()
+        began = time.monotonic()
+        while True:
+            try:
+                await other._connected()
+                break
+            except KvmError as not_yet:  # (its video worker, on a busy computer)
+                if not_yet.code not in ("timeout", "no_stream") or time.monotonic() - began > A_LOOK_OR_TWO:
+                    raise
         await asyncio.sleep(1.0)  # long enough for the device to drop the previous viewer
         await other.close()
 
@@ -153,7 +252,7 @@ def test_the_wall_steps_aside_for_someone_using_the_console(tmp_path: Path, jet:
         assert jet.state.sessions == 2
 
         # "Show here": the login made at the console replaced the wall's token, so it signs in again.
-        assert client.post(f"/api/v1/devices/{device}/actions", json={"action": "resume"}).status_code == 200
+        assert pressed(client, device, action="resume").status_code == 200  # type: ignore[attr-defined]
         picture(client, device)
         assert client.get("/api/v1/status").json()[device]["state"] == "online"
     assert jet.state.sessions == 3 and jet.state.logins == 3
@@ -258,12 +357,13 @@ def test_a_jetkvm_whose_https_mode_is_switched_on_later_is_followed(tmp_path: Pa
             other_ways(monkeypatch, {plain.url: secure.url})
             wait_until(lambda: (client.get("/api/v1/status"), saved(client, device)["url"])[1] == secure.url, "it went on being talked to over plain HTTP")
             # (Its certificate is remembered at the first contact over HTTPS, which is a moment after the move.)
-            wait_until(lambda: (client.get("/api/v1/status"), saved(client, device)["fingerprint"])[1], "its certificate was never remembered", timeout=15)
+            wait_until(lambda: (client.get("/api/v1/status"), saved(client, device)["fingerprint"])[1], "its certificate was never remembered", timeout=A_LOOK_OR_TWO)
             # A new record in the old one's place, as an edit makes one: somebody who was editing the old one
             # at that moment is told that it changed under them, and does not put the plain address back.
             assert client.core.store.device(device) is not before and before.url == plain.url
             picture(client, device)
-            assert client.get("/api/v1/status").json()[device]["state"] == "online"
+            # (What is said is the last look's: one taken while the new connection's video worker was slow to start said "connecting".)
+            wait_until(lambda: client.get("/api/v1/status").json()[device]["state"] == "online", "it was not said to be online")
             # The activity log says what the wall did by itself. (Written once the old connection is closed, which
             # on a slow machine is a moment after the tile is on its new address: waited for, not looked for once.)
             said = lambda: [entry for entry in client.get("/api/v1/audit").json()["entries"] if entry["event"] == "device_moved"]  # noqa: E731
@@ -291,8 +391,8 @@ def test_https_and_a_password_switched_on_after_it_was_added_plain(tmp_path: Pat
             other_ways(monkeypatch, {plain.url: secure.url})
             state.password = "secret"
             # The tile moves to HTTPS by itself, and there it asks for the password it now needs.
-            wait_until(lambda: (client.get("/api/v1/status"), saved(client, device)["url"])[1] == secure.url, "it was not followed to HTTPS", timeout=15)
-            wait_until(lambda: client.get("/api/v1/status").json()[device].get("error", {}) is not None and (client.get("/api/v1/status").json()[device].get("error") or {}).get("code") == "no_password", "it never asked for its password", timeout=15)
+            wait_until(lambda: (client.get("/api/v1/status"), saved(client, device)["url"])[1] == secure.url, "it was not followed to HTTPS", timeout=A_LOOK_OR_TWO)
+            wait_until(lambda: client.get("/api/v1/status").json()[device].get("error", {}) is not None and (client.get("/api/v1/status").json()[device].get("error") or {}).get("code") == "no_password", "it never asked for its password", timeout=A_LOOK_OR_TWO)
             assert client.get("/api/v1/status").json()[device]["state"] == "auth"
             changed = client.put(f"/api/v1/devices/{device}", json={"url": secure.url, "password": "secret"})
             assert changed.status_code == 200, changed.text
@@ -606,13 +706,13 @@ def watched_by_the_alerts(jet: FakeJetKvm, look: object) -> None:
     async def run() -> None:
         device = jetkvm.JetKvmDevice(DeviceSpec("x", "wall", jet.url, "", "secret", kind="jetkvm"))
         try:
-            deadline = time.monotonic() + 20
+            deadline = time.monotonic() + A_LOOK_OR_TWO
             while True:  # somebody looks at the wall
                 try:
                     await device.snapshot(640)
                     break
-                except KvmError:
-                    assert time.monotonic() < deadline, "the JetKVM never produced a picture"
+                except KvmError as said:
+                    assert time.monotonic() < deadline, f"the JetKVM never produced a picture; the last word: {said}"
                     await asyncio.sleep(0.2)
             await device.status()
             await look(device)  # type: ignore[operator]
@@ -707,10 +807,14 @@ def test_jetkvm_does_not_fall_back_to_other_decoders(tmp_path: Path, jet: FakeJe
 
     async def go() -> None:
         device = jetkvm.JetKvmDevice(DeviceSpec("x", "console", jet.url, "", "secret", kind="jetkvm"))
-        session = jetkvm._Session()
+        session, began = jetkvm._Session(), time.monotonic()
         try:
-            with pytest.raises(KvmError) as ended:
-                await device._hold(session)
+            while True:
+                with pytest.raises(KvmError) as ended:
+                    await device._hold(session)
+                if ended.value is not session.not_yet or time.monotonic() - began > A_LOOK_OR_TWO:
+                    break
+                session = jetkvm._Session()  # (its video worker started too slowly, on a busy computer: again, as the wall does)
             assert ended.value.code == jetkvm.MISSING_DRIVER.code
             assert jet.state.video_offers == []
         finally:

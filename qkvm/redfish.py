@@ -85,6 +85,7 @@ from .kvm import (
     ws_connect as _to_a_device,
     ws_error,
 )
+from .netbind import sent_at_once
 from .served import LEND_GRACE, SERVED_PATH, SUFFIX, FolderImage, Lending, Served, Superseded, addresses_of, scrubbed
 
 if TYPE_CHECKING:
@@ -2052,6 +2053,7 @@ class RedfishDevice(Device):
             raise ws_error(ex, self.spec.tls) from None
         from .rfb import _keep_alive
 
+        sent_at_once(plain)
         if (sock := plain.get_extra_info("socket")) is not None:
             _keep_alive(sock)  # (the system notices a connection that went away without a word: see LINE_IDLE_KEPT)
         if self._tls is not None:

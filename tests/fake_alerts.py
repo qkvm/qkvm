@@ -5,9 +5,10 @@ registers a name here with its port; for the tests, egress.vetted leads such a n
 127.0.0.1 (conftest.alert_stand_ins). Every other address is judged by the real rules, in the tests too: a test that posts
 to http://127.0.0.1 sees it refused.
 
-`FakeService` stands in for the HTTPS services (Slack, Teams, Telegram, Discord, PagerDuty, Resend, ntfy) under their own
-names, with a certificate for them from an authority the test trusts in place of the public ones; it keeps every request
-as it came, and answers each name as it is told to.
+`FakeService` stands in for the HTTPS services (Slack, Teams, Telegram, Discord, PagerDuty, Resend, ntfy, Google Chat,
+Pushover, a Gotify, a Matrix homeserver) under their own names, with a certificate for them from an authority the test
+trusts in place of the public ones; it keeps every request as it came, and answers each name as it is told to (the three
+whose answer says that they took the alert, as they say it: TOOK).
 """
 
 from __future__ import annotations
@@ -42,7 +43,17 @@ PAGERDUTY = "events.pagerduty.com"
 RESEND = "api.resend.com"
 NTFY = "ntfy.example.org"
 HOOKS = "hooks.example.com"
-SERVICES = (SLACK, TEAMS, TELEGRAM, DISCORD, PAGERDUTY, RESEND, NTFY, HOOKS)
+GOOGLE_CHAT = "chat.googleapis.com"
+PUSHOVER = "api.pushover.net"
+GOTIFY = "push.example.org"
+MATRIX = "matrix.example.org"
+SERVICES = (SLACK, TEAMS, TELEGRAM, DISCORD, PAGERDUTY, RESEND, NTFY, HOOKS, GOOGLE_CHAT, PUSHOVER, GOTIFY, MATRIX)
+# What a service answers that says in its answer that it took the alert (by its documentation; anything else is no delivery).
+TOOK = {
+    PUSHOVER: b'{"status":1,"request":"647d2300-702c-4b38-8b2f-d56326ae460b"}',
+    GOTIFY: b'{"id":25,"appid":5,"message":"taken","title":"taken","priority":5,"date":"2026-12-22T09:00:00Z"}',
+    MATRIX: b'{"event_id":"$taken-by-the-stand-in"}',
+}
 
 
 @dataclass
@@ -52,6 +63,7 @@ class Arrived:
     headers: dict[str, str]
     body: bytes
     sni: str | None
+    method: str = "POST"
 
 
 @dataclass
@@ -65,7 +77,8 @@ class Answer:
 class FakeService:
     """The HTTPS services alerts go to, on loopback. `answers[name]`: what that name answers, in turn (the last for good)."""
 
-    def __init__(self, folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def __init__(self, folder: Path, monkeypatch: pytest.MonkeyPatch, names: tuple[str, ...] = SERVICES) -> None:
+        self.names = names  # (a stand-in of other services has its own: fake_m365.py)
         self.arrived: list[Arrived] = []
         self.answers: dict[str, list[Answer]] = {}
         self.authority = an_authority()
@@ -83,14 +96,16 @@ class FakeService:
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
 
+            def do_PUT(self) -> None:  # (Matrix's way)
+                self.do_POST()
+
             def do_POST(self) -> None:
                 body = self.rfile.read(int(self.headers.get("content-length", "0")))
                 host = (self.headers.get("Host") or "").split(":")[0]
-                arrived = Arrived(host, self.path, dict(self.headers), body, named.get(id(self.connection)))
+                arrived = Arrived(host, self.path, dict(self.headers), body, named.get(id(self.connection)), self.command)
                 with fake._lock:
                     fake.arrived.append(arrived)
-                    said = fake.answers.get(host) or [Answer()]
-                    answer = said.pop(0) if len(said) > 1 else said[0]
+                    answer = fake.answer_to(arrived)
                 sent = answer.echo(arrived) if answer.echo is not None else answer.body
                 self.send_response(answer.status)
                 for name, value in answer.headers.items():
@@ -107,7 +122,7 @@ class FakeService:
         self._server.socket = context.wrap_socket(self._server.socket, server_side=True)
         self.port = self._server.server_address[1]
         threading.Thread(target=self._server.serve_forever, daemon=True).start()
-        for name in SERVICES:
+        for name in names:
             STAND_INS[name] = self.port
         # Trusted in place of the public authorities: this stand-in's, and whatever a test adds (a stand-in mail server's).
         self.trusted = ssl.create_default_context(cadata=self.authority[1].public_bytes(serialization.Encoding.PEM).decode())
@@ -119,14 +134,14 @@ class FakeService:
         now = datetime.datetime.now(datetime.timezone.utc)
         cert = (
             x509.CertificateBuilder()
-            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, SERVICES[0])]))
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, self.names[0])]))
             .issuer_name(signer_cert.subject)
             .public_key(key.public_key())
             .serial_number(x509.random_serial_number())
             .not_valid_before(now - datetime.timedelta(days=1))
             .not_valid_after(now + datetime.timedelta(days=20))
             .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
-            .add_extension(x509.SubjectAlternativeName([x509.DNSName(name) for name in SERVICES]), critical=False)
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName(name) for name in self.names]), critical=False)
             .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(signer.public_key()), critical=False)
             .add_extension(usage(digital_signature=True), critical=True)
             .add_extension(x509.ExtendedKeyUsage([x509.oid.ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
@@ -137,6 +152,10 @@ class FakeService:
         cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
         key_path.write_bytes(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption()))
         return cert_path, key_path
+
+    def answer_to(self, arrived: Arrived) -> Answer:
+        said = self.answers.get(arrived.host) or [Answer(body=TOOK.get(arrived.host, b"ok"))]
+        return said.pop(0) if len(said) > 1 else said[0]
 
     async def public_context(self) -> ssl.SSLContext:
         return self.trusted

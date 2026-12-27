@@ -22,6 +22,7 @@ import pytest
 from qkvm import kvm
 from qkvm.kvm import DeviceSpec, KvmDevice, KvmError
 from tests.fake_kvm import FakeKvm, FakeState
+from tests.test_a_kvm_that_closes_its_idle_connections_together import Closer, behind_a_closer
 from tests.test_history import hist
 from tests.test_wall import add, wait_until, wall
 
@@ -29,6 +30,9 @@ from tests.test_wall import add, wait_until, wall
 @pytest.fixture(autouse=True)
 def looked_at_often(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(kvm, "STATUS_TTL", 0)
+
+
+OWN_BOARD_ANSWER = kvm.BOARD_ANSWER  # as the program has it
 
 
 @pytest.fixture
@@ -87,6 +91,7 @@ def test_a_press_answered_with_a_5xx_may_have_pressed_and_is_not_pressed_again_u
             # progress normally again for the successful press and its status polling.
             offset = now + 0.5 + quick["power"] + 0.2 - time.monotonic()
             monkeypatch.setattr(kvm, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + offset, time=time.time))
+            monkeypatch.setattr(kvm, "BOARD_ANSWER", OWN_BOARD_ANSWER)  # (this one is answered, and may take its time)
             _, after = press(client, device, "atx_power")
             assert (after.status_code, after.json()) == (200, {"ok": True, "note": None}), after.text
             assert fake.state.actions == ["atx power", "atx power"]
@@ -169,9 +174,11 @@ def test_a_press_that_never_went_out_says_nothing_was_pressed_and_holds_nothing(
     # Register row 4 of 0.2.1 (fx-a N2, w16c): a press refused before its click reached the KVM was said "may have pressed"
     # and held the board (and a Fingerbot on the same machine) for seconds, though nothing had gone out: the tile saved anew
     # (or the wall letting go of the KVM) before it was sent, or no connection to the KVM to be had in time (all of them in
-    # use, httpx's PoolTimeout). Now it says nothing was pressed, and the next press goes out at once.
-    monkeypatch.setattr(kvm, "WAITS", kvm.httpx.Timeout(8.0, connect=4.0, pool=0.5))  # (a question waits half a second for a connection)
+    # use, httpx's PoolTimeout). Then it said that nothing was pressed, and the next press went out at once. It waits for none
+    # of those connections now (0.6.0): it goes out on one of its own.
+    monkeypatch.setattr(kvm, "WAITS", kvm.httpx.Timeout(60.0, connect=4.0, pool=0.5))  # (a question waits half a second for a connection)
     monkeypatch.setattr(kvm.KvmDevice, "LIMITS", kvm.httpx.Limits(max_connections=1, max_keepalive_connections=1, keepalive_expiry=30.0))
+    monkeypatch.setattr(kvm, "PICTURE_PATIENCE", 60.0)  # (the picture below is waited for until the test lets it go)
     fake = a_board()
 
     async def run() -> None:
@@ -188,20 +195,17 @@ def test_a_press_that_never_went_out_says_nothing_was_pressed_and_holds_nothing(
             await new.status()
             await new.act("atx_power")  # held by nothing: pressed at once
             assert fake.state.actions == ["atx power"]
-            # Every connection to the KVM in use (a picture that takes long): the click waits for one, and gets none.
-            fake.state.slow["/api/streamer/snapshot"] = 3.0
+            # Every connection to the KVM in use (a picture that takes until it is let go): the click needs none of them.
+            fake.state.slow["/api/streamer/snapshot"] = 60.0
             picture = asyncio.ensure_future(new.snapshot(640))
             while "GET /api/streamer/snapshot" not in fake.state.asked:
                 await asyncio.sleep(0.02)
-            with pytest.raises(KvmError) as no_connection:
+            with contextlib.suppress(kvm.AlreadySo):
                 await new.act("atx_reset")
-            assert no_connection.value.code == "action_failed" and "Nothing was pressed" in no_connection.value.message, no_connection.value.message
-            assert fake.state.actions == ["atx power"]
+            assert fake.state.actions == ["atx power", "atx reset"] and not picture.done()
             del fake.state.slow["/api/streamer/snapshot"]
             with contextlib.suppress(KvmError):
                 await picture
-            await new.act("atx_reset")  # held by nothing
-            assert fake.state.actions == ["atx power", "atx reset"]
         finally:
             await new.close()
 
@@ -335,3 +339,118 @@ def test_a_tile_edited_to_a_kvm_not_known_for_the_one_that_may_be_pressing_start
         fake.stop()
         if another is not None:
             another.stop()
+
+
+def right_before_the_press(device: KvmDevice, action: str, monkeypatch: pytest.MonkeyPatch, happens: Any) -> None:
+    """`happens()` once the KVM was asked all that is asked before a press, and the press comes next."""
+    name = "_screen_before" if action == "atx_reset" else "_board_now"
+    asks = getattr(device, name)
+
+    async def asked(*args: Any, **kwargs: Any) -> Any:
+        said = await asks(*args, **kwargs)
+        monkeypatch.setattr(device, name, asks)
+        happens()
+        return said
+
+    monkeypatch.setattr(device, name, asked)
+
+
+async def a_board_seen(device: KvmDevice, box: Closer) -> None:
+    assert (await device._read_status())["state"] in ("online", "no_signal")  # (the second: its computer is off)
+    assert len(box.flows) >= 3, "the look's questions went out together, each on a connection kept from then on"
+
+
+@pytest.mark.parametrize("action", ["atx_power", "atx_power_long", "atx_reset"])
+@pytest.mark.parametrize("reset", [False, True], ids=["closed", "reset"])
+def test_a_press_does_not_go_out_on_a_connection_the_kvm_ends_in_that_moment(quick: dict[str, float], monkeypatch: pytest.MonkeyPatch, reset: bool, action: str) -> None:
+    # The KVM ends the connections kept to it once they have been idle for long enough. The board is asked right before a
+    # press, but what others ask at that moment (a look, a picture) may take the connection it was asked on, and the press went
+    # out on another that the KVM was just ending: "it may have pressed", where the KVM had nothing of it.
+    async def test(device: KvmDevice, box: Closer) -> None:
+        await a_board_seen(device, box)
+        right_before_the_press(device, action, monkeypatch, box.close_kept)
+        with contextlib.suppress(kvm.AlreadySo):  # (a reset whose picture stays: pressed)
+            await device.act(action)
+        assert device._fingerbot_turn.board_until <= time.monotonic()
+
+    state = FakeState(atx=True, holds={"power": 0.3, "power_long": 1.2, "reset": 0.3})
+    assert behind_a_closer(reset, test, state).state.actions == [action.replace("_", " ", 1)]
+
+
+@pytest.mark.parametrize("why", ["no connection", "another certificate", "no longer allowed"])
+def test_a_press_for_which_no_connection_is_had_pressed_nothing_and_holds_nothing(tmp_path: Path, quick: dict[str, float], monkeypatch: pytest.MonkeyPatch, why: str) -> None:
+    other = FakeKvm(FakeState(atx=True), tls_dir=tmp_path / "another").start()
+    told: list[bool] = []
+
+    def still() -> bool:
+        told.append(why != "no longer allowed" or not told)
+        return told[-1]
+
+    async def test(device: KvmDevice, box: Closer) -> None:
+        await a_board_seen(device, box)
+        if why == "no connection":
+            right_before_the_press(device, "atx_power", monkeypatch, box.server.close)
+        elif why == "another certificate":
+            right_before_the_press(device, "atx_power", monkeypatch, lambda: setattr(box, "port", other.port))
+        with pytest.raises(KvmError) as failed:
+            await device.act("atx_power", still=still)
+        if why == "no longer allowed":
+            assert failed.value.code == "stopped" and told == [True, False]
+        else:
+            assert failed.value.code == "action_failed" and failed.value.message.startswith("Nothing was pressed: "), failed.value.message
+            assert ("Certificate does not match" in failed.value.message) is (why == "another certificate"), failed.value.message
+        assert device._fingerbot_turn.board_until <= time.monotonic()
+
+    try:
+        fake = behind_a_closer(False, test, FakeState(atx=True), tls_dir=tmp_path / "certificate")
+        assert fake.state.actions == [] and other.state.requests == 0
+    finally:
+        other.stop()
+
+
+def test_a_press_that_went_out_may_have_pressed_whatever_the_http_library_tells(quick: dict[str, float], monkeypatch: pytest.MonkeyPatch) -> None:
+    # (See the test of that name in test_a_fingerbot.py: here a library that tells of no step at all.)
+    async def nothing(self: Any, event: str, info: Any) -> None:
+        return None
+
+    monkeypatch.setattr(kvm._GoesOut, "_said", nothing)
+
+    async def test(device: KvmDevice, box: Closer) -> None:
+        await a_board_seen(device, box)
+        with pytest.raises(KvmError) as failed:
+            await device.act("atx_power")
+        assert failed.value.code == "dropped" and "may have pressed" in failed.value.message
+        assert device._fingerbot_turn.board_until > time.monotonic()
+
+    assert behind_a_closer(False, test, FakeState(atx=True, atx_reply=(0, ""))).state.actions == ["atx power"]
+
+
+@pytest.mark.parametrize("action", ["atx_power", "atx_power_long", "atx_reset"])
+def test_a_press_whose_connection_takes_long_is_judged_from_when_it_was_pressed(tmp_path: Path, quick: dict[str, float], monkeypatch: pytest.MonkeyPatch, action: str) -> None:
+    # The board (or the screen) is read before the connection for the press is made, and that may take a slow KVM seconds:
+    # longer here than the time a change is looked for. That time begins once the press is answered: a press that did what it
+    # should is not said to have left the computer as it was.
+    monkeypatch.setattr(kvm, "SEEN_WITHIN", 3.0)
+    monkeypatch.setattr(kvm, "RESET_BEFORE_WITHIN", 10.0)
+    takes = 3.5
+    monkeypatch.setattr(kvm, "WAITS", kvm.httpx.Timeout(20.0, connect=20.0))
+    monkeypatch.setattr(kvm, "BOARD_ANSWER", 20.0)
+    waited: list[float] = []
+
+    async def test(device: KvmDevice, box: Closer) -> None:
+        await a_board_seen(device, box)
+
+        def slow() -> None:
+            box.goes_on.clear()
+            asyncio.get_running_loop().call_later(takes, box.goes_on.set)
+
+        right_before_the_press(device, action, monkeypatch, slow)
+        began = time.monotonic()
+        await device.act(action)  # (AlreadySo where the change was not seen: "pressed, but the computer is still off")
+        waited.append(time.monotonic() - began)
+
+    on = action != "atx_power"
+    state = FakeState(atx=True, holds={"power": 0.3, "power_long": 1.2, "reset": 0.3}, computer_follows=True, computer_on=on, signal=on)
+    state.atx_lag, state.restart_after, state.restart_signal = 0.8, 0.8, False  # (the change shows a moment after the press)
+    assert behind_a_closer(False, test, state, tls_dir=tmp_path / "certificate").state.actions == [action.replace("_", " ", 1)]
+    assert waited[0] >= takes

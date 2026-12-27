@@ -39,6 +39,7 @@ from fastapi.testclient import TestClient
 
 from qkvm import egress, kvm, totp, update
 from qkvm.store import FROM_0_3_2
+from qkvm.vault_storage import LOCK_NAME
 from tests import fake_amt, fake_kvm, fake_redfish, fake_vnc
 from tests.settings_file import settings_text, write_settings_text
 from tests.test_control import free_port
@@ -78,14 +79,18 @@ def sent(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     return told
 
 
-def unpacked(where: Path) -> dict[str, Any]:
+def unpacked(where: Path, fixture: Path = FIXTURE, version: str = "0.3.2") -> dict[str, Any]:
     """The fixture in `where`: data/, data.keys/ (the storage key restored private to this account, as from a backup: an
     archive carries no Windows ACL), devices/ (the certificates of the two HTTPS stand-ins), the export. Its made.json."""
-    with tarfile.open(FIXTURE) as archive:
+    with tarfile.open(fixture) as archive:
         archive.extractall(where, filter="data")
     key = where / "data.keys" / "vault.key"
     raw = key.read_bytes()
     key.unlink()
+    # (Empty: on Linux a release leaves it beside the key it made, on Windows it goes with the program that made it.)
+    lock = key.with_name(LOCK_NAME)
+    locked = lock.exists()
+    lock.unlink(missing_ok=True)
     key.parent.rmdir()
     if sys.platform == "win32":
         from qkvm import _folders, _vault_windows
@@ -94,11 +99,13 @@ def unpacked(where: Path) -> dict[str, Any]:
         descriptor = _vault_windows.create_private(key)
     else:
         key.parent.mkdir(mode=0o700)
+        if locked:
+            lock.touch(mode=0o600)
         descriptor = os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "wb") as stream:
         stream.write(raw)
     made: dict[str, Any] = json.loads((where / "made.json").read_text(encoding="utf-8"))
-    assert made["version"] == "0.3.2"
+    assert made["version"] == version
     return made
 
 

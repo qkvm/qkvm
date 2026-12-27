@@ -14,6 +14,7 @@ import httpx
 import pytest
 
 from qkvm import oidc
+from tests import PREPARING
 from tests.fake_oidc import CLIENT, ISSUER, SECRET, FakeIdp
 from tests.fake_kvm import FakeKvm
 from tests.test_live import Wall, comet, fast  # noqa: F401  (fixtures, by name)
@@ -42,11 +43,11 @@ def signed_in(wall: Wall, idp: FakeIdp) -> httpx.Client:
     """A browser the provider signed in, the whole way (the button, the provider, and back)."""
     client = httpx.Client(base_url=wall.url, headers=CSRF, timeout=10)
     wall.clients.append(client)
-    begun = client.post("/api/v1/oidc/begin")
+    begun = client.post("/api/v1/oidc/begin", timeout=PREPARING)
     assert begun.status_code == 200, begun.text
-    back = client.get(idp.authorize(begun.json()["url"], "olga"))
+    back = client.get(idp.authorize(begun.json()["url"], "olga"), timeout=PREPARING)
     assert back.status_code == 303 and back.headers["location"] == "/", back.headers.get("location")
-    assert client.get("/api/v1/session").json()["authenticated"] is True
+    assert client.get("/api/v1/session", timeout=PREPARING).json()["authenticated"] is True
     return client
 
 

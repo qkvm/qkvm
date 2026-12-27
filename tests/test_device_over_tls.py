@@ -24,6 +24,7 @@ import pytest
 from qkvm import cli, kvm
 from qkvm.kvm import DeviceSpec, KvmDevice
 from qkvm.tlscert import ensure_certificate
+from tests.own_ports import no_more_calls
 from tests.test_device_limits import GUID, frame
 from tests.test_what_a_library_says import Terminal, as_the_program_logs, nothing_else_listening  # noqa: F401 (a fixture)
 
@@ -80,7 +81,7 @@ class OverTls:
                 pass
 
     def stop(self) -> None:
-        self._sock.close()
+        no_more_calls(self._sock)
 
 
 def reset(conn: ssl.SSLSocket) -> None:

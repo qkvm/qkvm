@@ -36,6 +36,7 @@ import shutil
 import secrets
 import subprocess
 import sys
+import threading
 import time
 import zipfile
 import zlib
@@ -56,7 +57,7 @@ from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
 from . import _libraries, _libs
-from ._folders import GENERAL, folder_judged, judged, not_ours, open_private, own_folder
+from ._folders import COMPILED, GENERAL, folder_judged, judged, longest_path, not_ours, open_private, own_folder
 from ._version import __version__
 from .kvm import public_context
 from .store import _settle
@@ -256,6 +257,35 @@ def check_startup_requirements(package: Path, version: str) -> None:
     _check_requirements(metadata)
 
 
+PLACE_WAITS = (0.1, 0.2, 0.4, 0.8, 1.6)  # seconds between the tries of a rename Windows refuses while another program reads there
+LAST_STEP_WITHIN = 3.0  # seconds an install that is cut off in its last step waits for how that ends
+CUT_OFF = "It was stopped before it was done (qKVM was stopped, or its listeners opened again): install it again."
+
+
+def _goes_on(cut_off: threading.Event) -> None:
+    """Asked before each thing the last step changes: UpdateError where the install was cut off (its thread is not, by itself)."""
+    if cut_off.is_set():
+        raise UpdateError("It was stopped before it was done")
+
+
+def _put_in_place(rename: Callable[[], object], cut_off: threading.Event, again: Callable[[], None] | None = None) -> None:
+    """`rename`, by which what an install wrote takes its name. Windows refuses one while any program has a file open in the
+    folder, or the file that is replaced; and what was just written may be read by another for a moment (a search index, a virus
+    scanner, a backup). Then it is tried again, for some three seconds in all; `again`, asked before each further try, raises
+    where it may not be any more. Not tried, nor waited for, once the install was `cut_off`. (FileExistsError: what lies under
+    that name could not be removed, for the same reason: _named.) Blocking."""
+    for wait in (*PLACE_WAITS, None):
+        _goes_on(cut_off)
+        try:
+            rename()
+            return
+        except (PermissionError, FileExistsError):
+            if wait is None or os.name == "posix":
+                raise
+        if not cut_off.wait(wait) and again is not None:
+            again()
+
+
 def _write_private(path: Path, data: bytes) -> None:
     """Replace an update file atomically with an owner-only file, regardless of the caller's umask.
 
@@ -321,7 +351,7 @@ def unpack(wheel: bytes, version: str, destination: Path) -> None:
     """Unpack a release wheel into `destination`, refusing anything that is not what a release looks like."""
     staging = destination.with_name(destination.name + ".tmp")
     _staged(wheel, version, staging, _check_requirements)
-    _named(staging, destination)
+    _named(staging, destination, threading.Event())
 
 
 def _staged(wheel: bytes, version: str, staging: Path, check: Callable[[str], None] | None) -> None:
@@ -343,19 +373,39 @@ def _staged(wheel: bytes, version: str, staging: Path, check: Callable[[str], No
             _write_private(parent / parts[-1], archive.read(member))
 
 
-def _named(staging: Path, destination: Path) -> None:
-    """Give the staged version its name. Every file is on the disk (written so), and so is every folder's list of them,
-    before the whole takes its name; and that name, before the pointer names the version (Updater._activate)."""
+def _named(staging: Path, destination: Path, cut_off: threading.Event, again: Callable[[], None] | None = None) -> None:
+    """Give the staged version its name (_put_in_place, `cut_off` and `again` too). Every file is on the disk (written so), and
+    so is every folder's list of them, before the whole takes its name; and that name, before the pointer names the version
+    (Updater._activate).
+
+    A folder of that version that is there already (installed before, and passed over since) steps aside whole, by one rename,
+    and is removed only once the pointer names the new one (_activate, with all that is older; or by the next install, where
+    this one was cut off). Removed first, and cut off by a power cut in that, it left half a version that a start ran. It
+    comes back where the new one does not get its name."""
     for folder, _folders, _files in os.walk(staging, topdown=False):
         _settle(Path(folder))
-    shutil.rmtree(destination, ignore_errors=True)
-    staging.rename(destination)
+    aside = destination.with_name(destination.name + ".old")  # (no version's name, so no start runs it; no longer than .tmp's)
+    there = os.path.lexists(destination)
+
+    def step_aside() -> None:
+        shutil.rmtree(aside, ignore_errors=True)
+        destination.rename(aside)
+
+    if there:
+        _put_in_place(step_aside, cut_off, again)
+    try:
+        _put_in_place(lambda: staging.rename(destination), cut_off, again)
+    except BaseException:
+        if there:
+            with contextlib.suppress(OSError):
+                aside.rename(destination)
+        raise
     _settle(destination.parent)
 
 
-def _not_alone(data: Path, place: Path, why: str, staged: Path | None) -> UpdateError:
+def _not_alone(data: Path, updates: Path, place: Path, why: str, staged: Path | None) -> UpdateError:
     """The refusal of an install where a start would run no update: what is open (`place`, and `why` in the starter's words), and
-    what to do about it, by the lines a start gives."""
+    what to do about it, by the lines a start gives. (`data` as it was given; `updates` by its true path.)"""
     from . import cli  # (which imports this module; every wall has it loaded)
 
     if staged is not None and (place == staged or staged in place.parents):
@@ -363,7 +413,7 @@ def _not_alone(data: Path, place: Path, why: str, staged: Path | None) -> Update
     elif why == "is a link":
         to_do = cli._lines(f"delete the link alone, {cli._removal(place)}")
     elif sys.platform == "win32":
-        if place == data / "updates":
+        if place == updates:
             said = judged(place)
         else:  # (the data folder and the way to it as a start says them: the folder as given, and every line at once)
             place, said = Path(os.path.abspath(data)), folder_judged(data)
@@ -394,7 +444,8 @@ class Updater:
         repo = DEFAULT_REPO if repo is None else repo
         if repo and not REPO.fullmatch(repo):
             raise ValueError(f"not a GitHub repository (owner/name): {repo!r}")
-        self.directory = data_dir / "updates"
+        self.data = data_dir  # as it was given: whether a start would run an update from there is asked of it (_alone)
+        self.directory = self._lies_in()
         self.repo = repo
         self.api = api.rstrip("/")
         self.keys = RELEASE_KEYS if keys is None else keys
@@ -403,6 +454,7 @@ class Updater:
         self.allow_unsigned = allow_unsigned
         self.current = current
         self.state = "idle"  # idle | checking | installing | ready | failed
+        self._cut_off = threading.Event()  # the install's under way, or the last one's: set where it was cut off (see _activate)
         self.error: str | None = None
         self.latest: Release | None = None
         self.checked_at: float | None = None
@@ -417,10 +469,19 @@ class Updater:
         # The judged release's metadata, from its checked package, and its list of libraries (None: it has none).
         self._metadata: tuple[Release, str, _libraries.Lock | None] | None = None
         self._running = False  # one check or install at a time (a plain flag: this object outlives event loops)
+        # The last step of an install that was cut off, where it was waited for no longer: its version, and set once it has
+        # ended (see _late_step).
+        self._late: tuple[str, threading.Event] | None = None
         self.files = files.rstrip("/")  # where the libraries a release lists are fetched from (PyPI's file host; a stand-in)
         self.plan: _libraries.Plan | None = None  # what the judged release brings, and from where (see _libraries.plan)
         self.progress: str | None = None  # how far an installation is, in words, while it runs
         self.brought: list[str] = []  # the libraries the last installation brought ("websockets 17.5"), for its activity entry
+
+    def _lies_in(self) -> Path:
+        """updates/ by the path it truly has, with no link on it: what is done there is done where it was judged. A link on the
+        way, or a folder one lies in, may be changed between the look and the trial's load, where the data folder itself is held
+        by the files the wall has open in it (Windows)."""
+        return Path(os.path.realpath(self.data)) / "updates"
 
     @property
     def available(self) -> bool:
@@ -442,6 +503,7 @@ class Updater:
         return self.unfit is None
 
     def view(self) -> dict[str, Any]:
+        self._late_step()
         latest = self.latest
         in_place = self.in_place
         return {
@@ -617,8 +679,9 @@ class Updater:
         the path but the running version's own libraries, which the new version does not have."""
         if _libs.placed is None:
             return None
-        inside = os.path.normcase(os.path.abspath(self.directory))
-        base = [path for path in sys.path if not os.path.normcase(os.path.abspath(path or ".")).startswith(inside + os.sep)]
+        # (Its folder as it was given, and where it truly lies: a start on Windows runs an update from there, __main__.lies_in.)
+        inside = tuple(os.path.normcase(place) + os.sep for place in (os.path.abspath(self.data / "updates"), self.directory))
+        base = [path for path in sys.path if not os.path.normcase(os.path.abspath(path or ".")).startswith(inside)]
         versions = _libraries.found(base)
         return lambda name: versions.get(canonicalize_name(name))
 
@@ -650,8 +713,23 @@ class Updater:
         _check_requirements(metadata, lambda name: provided.get(canonicalize_name(name)) or installed(name))
         return plan
 
+    def _late_step(self) -> None:
+        """What came of the last step of an install that was cut off and waited for no longer, asked whenever it matters: that
+        it is installed, from when the note names it; that it is not, once the step has ended without. Until then neither is
+        known, and it may still write there: nothing else is begun (_begin)."""
+        if self._late is None:
+            return
+        version, ended = self._late
+        if ended.is_set():
+            self._late = None
+        if self.installed == version:
+            self.state, self.error = "ready", None
+        elif self._late is None:
+            self.state, self.error = "failed", CUT_OFF
+
     def _begin(self, state: str) -> None:
-        if self._running:
+        self._late_step()
+        if self._running or self._late is not None:
             raise UpdateError("An update check or installation is already under way")
         self._running = True
         self.state, self.error = state, None
@@ -728,8 +806,21 @@ class Updater:
         if release is None or not self.available:
             raise UpdateError("There is no newer version to install")
         self._begin("installing")
+        self._cut_off = cut_off = threading.Event()
+        begun, ended = threading.Event(), threading.Event()  # its last step
+
+        def last_step(staged: Path) -> None:
+            begun.set()
+            try:
+                _goes_on(cut_off)  # (it may have waited for a free thread)
+                self._activate(release.version, staged)
+            finally:
+                ended.set()
+
         self.progress, self.brought = "Downloading the new version", []
         staging: Path | None = None
+        plan: _libraries.Plan | None = None
+        last: asyncio.Future[None] | None = None
         try:
             if not self.keys and not self.allow_unsigned:
                 raise UpdateError(
@@ -737,7 +828,8 @@ class Updater:
                     "does not install one by itself. Install the new version by hand, or start qKVM with "
                     "--allow-unsigned-updates."
                 )
-            await asyncio.to_thread(self._place)
+            self.directory = await asyncio.to_thread(self._lies_in)
+            await asyncio.to_thread(self._place, release.version)
             async with await self._client() as client:
                 wheel, lock = await self._fetch_verified(client, release)
                 metadata = await asyncio.to_thread(metadata_of, wheel, release.version)
@@ -753,14 +845,31 @@ class Updater:
             if still is not None and not still():
                 raise NoLongerAllowed("It was not installed: whoever asked for it may no longer do that")
             self.progress = f"Installing version {release.version}"
-            await asyncio.to_thread(self._activate, release.version, staging)
+            last = asyncio.ensure_future(asyncio.to_thread(last_step, staging))
+            last.add_done_callback(lambda step: step.cancelled() or step.exception())  # (heard, also where nobody waits any more)
+            await asyncio.wait({last})  # (which does not cut it off with this)
+            last.result()
             staging = None
         except asyncio.CancelledError:
-            # (Stopped with the wall: nothing is awaited here. What it left in <version>.tmp the next install removes. Said
-            # as failed, not left "installing" for good: where it was cut off as it named the version, that is named all
-            # the same, and offered again here until a start, which names it again as the same one: see _activate.)
-            self._running, self.progress = False, None
-            self.state, self.error = "failed", "It was stopped before it was done (qKVM was stopped, or its listeners opened again): install it again."
+            # (Stopped with the wall. What it left in <version>.tmp the next install removes. Its thread is not cut off: the last
+            # step's changes nothing from its next question on (_goes_on), and is waited for, as the loop's end does anyway. Once
+            # the note names the version, that is installed, and said so; else it failed, and is not left "installing" for good.
+            # Where the step has not ended by then (a disk that takes that long to write the note), neither is said.)
+            cut_off.set()
+            try:
+                if last is not None:
+                    await asyncio.wait({last}, timeout=LAST_STEP_WITHIN)
+            finally:
+                self.state, self.error = "failed", CUT_OFF
+                if begun.is_set():
+                    self.state, self.error = "idle", (
+                        f"Whether version {release.version} was installed is not known: qKVM was stopped, or its listeners opened again, "
+                        "while the last of it was being written. The next start of qKVM shows it."
+                    )
+                    self._late = release.version, ended
+                    self._late_step()
+                if self.state == "ready":
+                    self._ready(release.version, plan)
             raise
         except NoLongerAllowed:
             await self._discard(staging)
@@ -789,50 +898,62 @@ class Updater:
         finally:
             self._running = False
             self.progress = None
-        self.installed = release.version
+        self._ready(release.version, plan)
+        return release.version
+
+    def _ready(self, version: str, plan: _libraries.Plan | None) -> None:
+        self.installed = version
         self.brought = [f"{step.library.name} {step.library.version}" for step in plan.brought] if plan is not None else []
         self.state = "ready"
-        log.warning("update: version %s installed, taking effect at the next start%s", release.version, f" (it brought {', '.join(self.brought)})" if self.brought else "")
-        return release.version
+        log.warning("update: version %s installed, taking effect at the next start%s", version, f" (it brought {', '.join(self.brought)})" if self.brought else "")
 
     async def _discard(self, staging: Path | None) -> None:
         if staging is not None:
             await asyncio.to_thread(shutil.rmtree, staging, True)
 
-    def _alone(self, *inside: Path, staged: Path | None = None) -> None:
-        """UpdateError, with what to do about it, where a start would run no update from here: unless the data folder with the
-        way to it, `inside` (updates/) and the `staged` version with all that is in it are this account's alone to write, by the
-        starter's own judgement (__main__.not_own_place, not_whole). Whoever else may write there may put a version of their own
-        in the place of the one that was checked: so it is asked right before anything there is loaded, or named, whatever was
-        asked before. Blocking."""
-        rules, data = _libs.rules(), self.directory.parent
-        refused = rules.not_own_place(data, *inside, *(() if staged is None else (staged,)))
+    def _alone(self, version: str, *inside: Path, staged: Path | None = None) -> None:
+        """UpdateError, with what to do about it, where a start would not run `version` from here: unless the way to the data folder
+        as it was given, the folder itself, `inside` (updates/) and the `staged` version with all that is in it are this account's
+        alone to write, by the starter's own judgement (__main__.not_own_place, not_whole). Whoever else may write there may put a
+        version of their own in the place of the one that was checked: so it is asked right before anything there is loaded, or
+        named, whatever was asked before. And, on Windows, unless a start behind a link can run it by the folder's own path
+        (__main__.not_by_its_path): by what every version has until it is staged, and then by all that is in it. Blocking."""
+        rules = _libs.rules()
+        refused = rules.not_own_way(self.data) or rules.not_own_place(self.directory.parent, *inside, *(() if staged is None else (staged,)))
         if refused is None and staged is not None:
             refused = rules.not_whole(staged)
         if refused is not None:
             place, why = refused
-            raise _not_alone(data, place, why, staged)
+            raise _not_alone(self.data, self.directory, place, why, staged)
+        if sys.platform == "win32":
+            # (Python writes the compiled file of the one every version has as it loads it.)
+            longest = len(str(self.directory / version / "qkvm" / "_version.py")) + COMPILED if staged is None else longest_path(str(staged)) - len(staged.name) + len(version)
+            other = rules.not_by_its_path(self.data, str(self.directory.parent), longest)
+            if other is not None:
+                place, why, to_do = other
+                raise UpdateError(f"{place} {why}. No update can be loaded safely from there, so nothing was installed. What to do: {to_do}. Then install the update again.")
 
-    def _place(self) -> None:
+    def _place(self, version: str) -> None:
         """Before anything is downloaded, and again before anything is unpacked: _alone, of the data folder and of updates/ where
         it is there. On POSIX an updates/ of this account's is closed to others first, as it always was (one that came back from
         a copy, say): in a data folder that is its own, that is all it takes. Blocking."""
         own_folder(self.directory.parent)  # (a wall's is there)
-        self._alone()
+        self._alone(version)
         if os.path.lexists(self.directory):
             if os.name == "posix" and not_ours(self.directory) is None:  # (not through a link)
                 with contextlib.suppress(OSError):  # (root's: said below)
                     self.directory.chmod(0o700)
-            self._alone(self.directory)
+            self._alone(version, self.directory)
 
     def _stage(self, version: str, wheel: bytes, plan: _libraries.Plan | None) -> Path:
         """The program's package unpacked into updates/<version>.tmp, made anew; refused first where the data folder's disk
         has too little room for what the version brings. Blocking: off the event loop."""
-        self._place()
+        self._place(version)
         own_folder(self.directory)
         staging = self.directory / f"{version}.tmp"
         if plan is not None and plan.brought:
-            shutil.rmtree(staging, ignore_errors=True)  # (what a cut-off install left: not counted as room taken)
+            for left in (staging, *self.directory.glob("[0-9]*.old")):  # (what a cut-off install left: not counted as room taken)
+                shutil.rmtree(left, ignore_errors=True)
             needs, free = 2 * plan.unpacked + SPARE, shutil.disk_usage(self.directory).free
             if free < needs:
                 raise UpdateError(f"The update needs {_libraries.in_words(needs)} free in {self.directory}; there is {_libraries.in_words(free)}.")
@@ -908,7 +1029,7 @@ class Updater:
         and nothing is named. Blocking: off the event loop."""
         import qkvm
 
-        self._alone(self.directory, staged=staging)
+        self._alone(version, self.directory, staged=staging)
         modules = _libraries.extension_modules(staging / "lib") if plan is not None and (staging / "lib").is_dir() else []
         if plan is not None and not (staging / "qkvm" / "_libs.py").is_file():
             raise Unfit(f"Version {version} brings libraries and has nothing that puts them in place.")
@@ -936,28 +1057,37 @@ class Updater:
     def _activate(self, version: str, staged: bytes | Path) -> None:
         """Name the staged version (or a package of it, staged here first, with its requirements checked), then point the
         next start at it, and keep only it and the version before it."""
+        cut_off = self._cut_off
         if isinstance(staged, bytes):
             staged = self._stage(version, staged, None)
-        self._alone(self.directory, staged=staged)
-        _named(staged, self.directory / version)
-        pointer = self.directory / "current.json"
-        try:
-            before = json.loads(pointer.read_text(encoding="utf-8"))
-            previous, ran = before.get("version"), before.get("proven") is True
-        except (OSError, ValueError, AttributeError, RecursionError):
-            previous, ran = None, False
-        if not isinstance(previous, str):
-            previous, ran = None, False  # (what is written below is a version's name or nothing: never whatever stood there)
-        if previous == version:
-            # Named again (an install cut off once it had named it, offered again): what it goes back to stays what it
-            # went back to, and not itself.
-            previous, ran = before.get("previous"), before.get("previous_proven") is True
-            if not isinstance(previous, str) or previous == version:
+        self._alone(version, self.directory, staged=staged)
+        _named(staged, self.directory / version, cut_off, lambda: self._alone(version, self.directory, staged=staged))
+        pointer, previous = self.directory / "current.json", None
+
+        def point() -> None:  # (read anew each time it is tried: the starter may have written there meanwhile)
+            nonlocal previous
+            try:
+                before = json.loads(pointer.read_text(encoding="utf-8"))
+                previous, ran = before.get("version"), before.get("proven") is True
+            except (OSError, ValueError, AttributeError, RecursionError):
                 previous, ran = None, False
-        # (Whether the one before got through its first half minute is kept with it: the starter goes back to
-        # it as a version that ran, or as one that is still on trial. See __main__.roll_back.)
-        _write_private(pointer, json.dumps({"version": version, "previous": previous, "previous_proven": ran}).encode("utf-8"))
+            if not isinstance(previous, str):
+                previous, ran = None, False  # (what is written below is a version's name or nothing: never whatever stood there)
+            if previous == version:
+                # Named again (an install cut off once it had named it, offered again): what it goes back to stays what it
+                # went back to, and not itself.
+                previous, ran = before.get("previous"), before.get("previous_proven") is True
+                if not isinstance(previous, str) or previous == version:
+                    previous, ran = None, False
+            # (Whether the one before got through its first half minute is kept with it: the starter goes back to
+            # it as a version that ran, or as one that is still on trial. See __main__.roll_back.)
+            _write_private(pointer, json.dumps({"version": version, "previous": previous, "previous_proven": ran}).encode("utf-8"))
+
+        _put_in_place(point, cut_off)
+        self.installed = version  # (from here on, whatever becomes of whoever waits for it)
         _settle(self.directory)  # (the pointer's own name in the folder: a start after a power cut finds what was written)
+        if cut_off.is_set():
+            return
         # Keep the new version and the one to fall back to, each with its own libraries, and the one running now (where it
         # runs from here); older ones only take up space.
         for entry in self.directory.iterdir():

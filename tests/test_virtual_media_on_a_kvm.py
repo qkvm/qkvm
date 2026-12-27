@@ -287,6 +287,56 @@ def test_a_kvm_with_a_power_board_is_restarted_for_its_firmware_to_find_the_imag
         fake.stop()
 
 
+THEN = "then pick the KVM's drive in its boot menu where it does not start from it by itself."
+UNSEEN = "pressed; qKVM did not see what became of it: look at the machine before pressing again"
+UNKNOWN = f"Its reset button was {UNSEEN} (whether it was on was not known: if it was off, it is off still); {THEN}"
+# How the machine is, what the KVM says of its picture (None: nothing), the button that is pressed, and what is said.
+RESTARTS: dict[str, tuple[dict[str, Any], bool | None, str, str]] = {
+    "it runs, its light not wired": ({"computer_on": False}, True, "atx reset", UNKNOWN),
+    "its light is off, and its picture not known": ({"computer_on": False, "signal": False, "streamer_answers_left": 0}, None, "atx reset", UNKNOWN),
+    "it is off": (
+        {"computer_on": False, "signal": False, "computer_follows": True}, False, "atx power",
+        f"It was off, and was switched on with its power button: {THEN.removeprefix('then ')}",
+    ),
+    "it is off, and does not come on": (
+        {"computer_on": False, "signal": False}, False, "atx power",
+        f"It was off, and its power button was pressed, but the computer is still off; {THEN}",
+    ),
+    "it is on, its screen nothing to judge by": ({}, True, "atx reset", f"Its reset button was {UNSEEN}; {THEN}"),
+    "it is on, and seen to restart": (
+        {"signal": False, "computer_follows": True, "restart_signal": True}, False, "atx reset",
+        f"It was restarted with its reset button: {THEN.removeprefix('then ')}",
+    ),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("machine", list(RESTARTS))
+def test_a_restart_for_an_image_never_presses_a_running_machine_off_and_says_what_is_known(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, machine: str) -> None:
+    # A power button shuts a running machine down. Its board's "off" is no witness where the power light is not wired: a
+    # picture beside it says so, and where it is not known whether there is one, neither is the power. (Found in the review
+    # of 0.6.1: such a machine was pressed off, and "It was off, and was switched on" said of it, since 0.3.0.)
+    how, signal, button, note = RESTARTS[machine]
+    monkeypatch.setattr(kvm, "SEEN_WITHIN", 2.0 if "does not come on" in machine else 20.0)
+    fake = FakeKvm(FakeState(msd=True, msd_images=images({DEBIAN: 700_000}), atx=True, **how)).start()
+    try:
+        with wall(tmp_path) as admin:
+            device = a_kvm(admin, fake)
+            power = how.get("computer_on", True)
+
+            def seen() -> bool:
+                now = state_of(admin, device)
+                return bool(now.get("atx") and now["atx"]["power"] is power and now["video"]["signal"] is signal)
+
+            wait_until(seen, "the wall never saw the machine so")
+            reply = mount(admin, device, restart=True)
+            assert reply.status_code == 200, reply.text
+            assert [one for one in fake.state.actions if one.startswith("atx")] == [button], fake.state.actions
+            assert reply.json()["note"] == note
+            assert entries(admin, "media_restarted")[-1]["note"] == note
+    finally:
+        fake.stop()
+
+
 def test_what_is_mounted_at_the_kvms_own_page_is_said_from_its_line_while_it_is_watched(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(kvm, "MSD_EVERY", 3600)  # (not asked at a look: what the tile says comes from the line)
     fake = FakeKvm(FakeState(msd=True, msd_images=images({DEBIAN: 700}))).start()

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import ipaddress
 import os
 import re
@@ -18,6 +20,19 @@ NAMES = ("local", "tailscale", "lan", "all")
 # A program run from a process that has no window (pythonw, a scheduled task) is given one of its own by
 # Windows, for a blink, every time it is run. Not these.
 NO_WINDOW: int = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def sent_at_once(transport: asyncio.BaseTransport) -> None:
+    """Whatever is written to this connection goes out at once: a browser's, that came in, or one made to a KVM. As a connection
+    comes, the system keeps a small last piece back until the other side has said that it has the one before, which it says up to
+    40 ms late or more: a picture whose answer went in two pieces came that much later, and so did a word of the live line.
+    asyncio sees to it only where the socket says that it is TCP. One that came in by a socket opened without a protocol's name
+    (`open_sockets`) does not, nor does any in Windows, nor one that Windows was given a host's name for: made by an address in
+    numbers it was set, and by a name it was not (asked of the socket on 3.11 and 3.14)."""
+    sock = transport.get_extra_info("socket")
+    if sock is not None and sock.family in (socket.AF_INET, socket.AF_INET6):
+        with contextlib.suppress(OSError):  # (gone by now)
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 
 
 class BindError(Exception):

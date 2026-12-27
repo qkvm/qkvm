@@ -22,6 +22,7 @@ from websockets.exceptions import WebSocketException
 from qkvm import jetkvm, kvm, update, vault
 from qkvm.kvm import DeviceSpec, KvmDevice, KvmError, bounded
 from tests.fake_kvm import FakeKvm
+from tests.own_ports import no_more_calls
 from tests.test_hardening import AsItCame
 from tests.test_wall import add, wall
 from tests.settings_file import settings_text
@@ -84,7 +85,7 @@ class OddDevice:
             conn.close()
 
     def stop(self) -> None:
-        self._sock.close()
+        no_more_calls(self._sock)
 
 
 def test_a_device_is_not_asked_to_pack_what_it_sends_and_is_not_let() -> None:

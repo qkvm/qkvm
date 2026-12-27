@@ -216,6 +216,44 @@ def test_a_jetkvm_with_its_atx_extension_is_restarted_for_the_image(tmp_path: Pa
         fake.stop()
 
 
+UNSEEN = "pressed; qKVM did not see what became of it: look at the machine before pressing again"
+THEN = "then pick the JetKVM's drive in its boot menu where it does not start from it by itself."
+# What its ATX extension says once an image is mounted (its power light was dark at the last look), the button that is
+# pressed, and what is said.
+RESTARTS: dict[str, tuple[dict[str, Any], str, str]] = {
+    "switched on during the mount": ({"switched_on_in_a_mount": True}, "atx reset", f"Its reset button was {UNSEEN}; {THEN}"),
+    "its disk light is lit": ({"atx_disk": True}, "atx reset", f"Its reset button was {UNSEEN}; {THEN}"),
+    "it does not answer": (
+        {"atx_unanswered": True}, "atx reset",
+        f"Its reset button was {UNSEEN} (whether it was on was not known: if it was off, it is off still); {THEN}",
+    ),
+    # (Beside a picture too, unlike a kvmd KVM's: the owner's decision of 2026-11-19. The Desktop App does the same.)
+    "it is off": ({}, "atx power-short", f"It was off, and its power button was {UNSEEN}; {THEN}"),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("then", list(RESTARTS))
+def test_a_restart_for_an_image_goes_by_what_the_jetkvm_says_of_the_machine_then(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, then: str) -> None:
+    # Its power button shuts a running machine down. It went by the last look, from before the mount, which may take half a
+    # minute: a machine switched on meanwhile was pressed off. (Found in the review of 0.6.1; since 0.3.0.)
+    how, button, note = RESTARTS[then]
+    fake = FakeJetKvm(JetState(extension="atx-power", atx_power=False, files=files({DEBIAN: 7_000_000}))).start()
+    try:
+        with wall(tmp_path) as admin:
+            device = a_jetkvm(admin, fake)
+            wait_until(lambda: (state_of(admin, device).get("atx") or {}).get("power") is False, "the wall never saw the machine off", 20)
+            monkeypatch.setattr(kvm, "STATUS_TTL", 3600)  # (what the last look saw stays what is known, until the mount)
+            for name, value in how.items():
+                setattr(fake.state, name, value)
+            reply = mount(admin, device, restart=True)
+            assert reply.status_code == 200, reply.text
+            assert [one for one in fake.state.actions if one.startswith("atx")] == [button], fake.state.actions
+            assert reply.json()["note"] == note
+            assert entries(admin, "media_restarted")[-1]["note"] == note
+    finally:
+        fake.stop()
+
+
 def test_an_image_is_deleted_from_the_jetkvm_and_not_while_it_is_mounted(tmp_path: Path, jet: FakeJetKvm) -> None:
     jet.state.files["cut.iso.incomplete"] = {"size": 5, "createdAt": STAMP, "sha256": ""}
     with wall(tmp_path) as admin:

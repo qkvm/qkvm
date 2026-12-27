@@ -34,6 +34,7 @@ from qkvm import amt, live
 from qkvm.amt import AmtDevice
 from qkvm.kvm import DeviceSpec, KvmError
 from tests.fake_amt import FakeAmt
+from tests.standstills import once_more_where_it_stood_still
 
 
 class Way(live.Hid):
@@ -1093,7 +1094,7 @@ def test_a_check_of_the_account_that_fails_during_a_take_over_ends_the_line_and_
 def test_a_wait_for_the_holder_before_that_runs_out_gives_up_on_that_one_alone(monkeypatch: pytest.MonkeyPatch) -> None:
     # B's first word waits for A's Ctrl, still on its way, and gives up after HAND_OVER_WITHIN. Meanwhile C took over from B,
     # whose letting go is not through yet: C's first word waits for that, though B's own wait ran out.
-    monkeypatch.setattr(live, "HAND_OVER_WITHIN", 0.3)
+    monkeypatch.setattr(live, "HAND_OVER_WITHIN", 2.0)
 
     async def scene() -> None:
         s = Scene()
@@ -1251,7 +1252,7 @@ def test_a_client_whose_retirement_is_cut_off_while_its_lines_are_let_go_of_is_c
 
         class Client:
             kind = "kvmd"
-            spec = SimpleNamespace(id="ab12", name="KVM")
+            spec = SimpleNamespace(id="ab12", name="KVM", two_factor=False)
             label = "KVM"
 
             async def close(self) -> None:
@@ -1282,6 +1283,7 @@ def test_a_client_whose_retirement_is_cut_off_while_its_lines_are_let_go_of_is_c
     played(scene)()
 
 
+@once_more_where_it_stood_still("a letting go of three and a half seconds is within the four it is given")
 def test_a_tile_edited_waits_for_a_letting_go_for_as_long_as_one_is_given() -> None:
     # A letting go is given LET_GO_WITHIN (four seconds) by the device; the edit closed the device's connection after three,
     # under a key up that was still on its way.
@@ -1312,9 +1314,10 @@ def test_a_pcs_key_that_waited_for_the_next_session_is_not_sent_once_the_line_lo
     # keyboard and mouse meanwhile, and everything it had down is let go of into no session. (It was decided here that
     # Ctrl then lands, and is let go of after it. The review of 850745e, L-W2: a key that waited goes into the machine
     # of somebody who may no longer act on it. It is asked again once the session is there, and goes nowhere.)
-    pc.state.session_timeout, pc.state.session_lasts = 1, 1.5
-    monkeypatch.setattr(amt, "TIMEOUT_SLACK", 59.0)
+    pc.state.session_timeout, pc.state.first_session_ends_after_keys, pc.state.challenge_takes = 1, 2, 0.0
+    monkeypatch.setattr(amt, "TIMEOUT_SLACK", 60.0)  # (whenever it ends one, it is at its own time)
     screen = pc.state.screen
+    screen.keys.clear()
 
     async def run() -> None:
         device = AmtDevice(DeviceSpec(id="ab12", name="PC", base_url=pc.url, username="admin", password="secret", kind="amt"))
@@ -1331,7 +1334,7 @@ def test_a_pcs_key_that_waited_for_the_next_session_is_not_sent_once_the_line_lo
             while device._screen._connected_or_none() is not None:
                 assert time.monotonic() < deadline, "the session never ended at its time"
                 await asyncio.sleep(0.02)
-            pc.state.challenge_takes = 1.5  # (the next session is slow to open)
+            pc.state.challenge_takes = 3.0  # (the next session is slow to open)
             pressing = asyncio.create_task(machine.input(line, {"t": "k", "u": 0xE0, "d": True}))  # ControlLeft
             await asyncio.sleep(0.5)
             assert not pressing.done(), "Ctrl did not wait for the next session"

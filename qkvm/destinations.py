@@ -1,8 +1,8 @@
 """The places an alert can go (0.4.0): what each kind takes when it is set up, what it is sent, and how its answer reads.
 
-Kinds: mail by SMTP, Resend (mail by an HTTPS API), Slack, Microsoft Teams (a Workflows webhook, sent an Adaptive
-Card), Telegram (a bot), Discord, PagerDuty (Events API v2), ntfy, and a JSON webhook signed by the Standard Webhooks
-scheme. The JSON webhook keeps the fields 0.3.2 sent, which other tools read; one of 0.3.2 whose service was worked out
+Kinds: mail by SMTP, Resend (mail by an HTTPS API), Microsoft 365 (mail by Microsoft Graph: m365.py),
+Slack, Microsoft Teams (a Workflows webhook, sent an Adaptive Card), Google Chat (a space's webhook), Telegram (a bot), Discord, Matrix (a room, by an account's access token), PagerDuty
+(Events API v2), Pushover, ntfy, Gotify, and a JSON webhook signed by the Standard Webhooks scheme. The JSON webhook keeps the fields 0.3.2 sent, which other tools read; one of 0.3.2 whose service was worked out
 from its address ("auto") still is.
 
 What a destination is told is fixed words with fixed places for a machine's name, what happened and the link: no
@@ -17,7 +17,6 @@ Every send goes by the wall's outbound rules (egress.py): the address judged, an
 from __future__ import annotations
 
 import base64
-import bisect
 import dataclasses
 import email.utils
 import hashlib
@@ -26,27 +25,38 @@ import ipaddress
 import json
 import os
 import re
+import sys
 import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from email.message import EmailMessage
 from typing import Any
-from urllib.parse import SplitResult, parse_qsl, unquote, urlsplit
+from urllib.parse import SplitResult, parse_qsl, quote, unquote, urlsplit, urlunsplit
 
-from . import egress
+from . import egress, m365
 from .store import ALERT_EVENTS, ALERT_LEVELS
 
-KINDS = ("email", "resend", "slack", "teams", "telegram", "discord", "pagerduty", "ntfy", "webhook")
+KINDS = ("email", "resend", "m365", "slack", "teams", "googlechat", "telegram", "discord", "matrix", "pagerduty", "pushover", "ntfy", "gotify", "webhook")
 KIND_NAMES = {
-    "email": "Email (SMTP)", "resend": "Email (Resend)", "slack": "Slack", "teams": "Microsoft Teams", "telegram": "Telegram",
-    "discord": "Discord", "pagerduty": "PagerDuty", "ntfy": "ntfy", "webhook": "Webhook (JSON)",
+    "email": "Email (SMTP)", "resend": "Email (Resend)", "m365": "Email (Microsoft 365)", "slack": "Slack", "teams": "Microsoft Teams", "googlechat": "Google Chat",
+    "telegram": "Telegram", "discord": "Discord", "matrix": "Matrix", "pagerduty": "PagerDuty", "pushover": "Pushover", "ntfy": "ntfy",
+    "gotify": "Gotify", "webhook": "Webhook (JSON)",
 }  # fmt: skip
 # Kinds a person reads: many changes at once are one message to them. A program reading the JSON webhook, and
 # PagerDuty's incidents (one per machine), are told each change by itself.
 SUMMARIZED = frozenset(KINDS) - {"webhook", "pagerduty"}
-# Seconds between two messages to one destination at the least: within Slack's one a second, Telegram's 20 a minute to
-# a group, Discord's 30 a minute to a webhook. (Many changes in that time are one message: see SUMMARIZED.)
-SPACING = {"slack": 1.0, "telegram": 3.0, "discord": 2.0, "teams": 1.0, "email": 1.0, "resend": 1.0, "ntfy": 1.0, "webhook": 0.0, "pagerduty": 0.0}
+# Seconds between two messages to one destination at the least: within Slack's and Google Chat's one a second, Telegram's
+# 20 a minute to a group, Discord's 30 a minute to a webhook, Exchange Online's 30 a minute from a mailbox. (Many changes in that time are one message: see SUMMARIZED.)
+SPACING = {
+    "slack": 1.0, "telegram": 3.0, "discord": 2.0, "teams": 1.0, "email": 1.0, "resend": 1.0, "ntfy": 1.0, "webhook": 0.0, "pagerduty": 0.0,
+    "googlechat": 1.0, "matrix": 1.0, "pushover": 1.0, "gotify": 1.0, "m365": 2.0,
+}  # fmt: skip
+# Kinds whose hosts are the service's own and that go to no address of this computer or network, whatever is asked: they have
+# no switch "May be a private address". (Microsoft 365: a token that can send mail, m365.py.)
+FIXED = frozenset({"m365"})
+# Sends under way at once to a service, from the whole wall, where it says how many it takes: Pushover's "no more than 2
+# concurrent HTTP requests", or it stops answering the address they come from.
+AT_ONCE = {"pushover": 2}
 
 EVENTS = ALERT_EVENTS  # offline, no_signal, unchanged, auth, certificate, fault, problem, backup, recovered
 EVENT_NAMES = {
@@ -71,12 +81,19 @@ DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 MOST_TO = 10  # addresses one mail goes to
 MOST_SAID = 300  # characters of a service's answer that are shown
 MOST_LISTED = 30  # changes listed in one message; the rest are counted
+# What the wall says of itself stands first in such a list: whatever is counted instead of named, these are there. The activity
+# log's daily seal is kept at the destination as that day's proof, and its delivery log says that it was delivered (the review of
+# 0.6.0, A5); that a client secret ends, and that no backup was made, count as told once the message has gone, and are said again
+# days later or after the next run.
+LISTED_FIRST = ("log_seal", "secret_expires", "backup")
 LONGEST_WAIT = 600.0  # seconds of a service's own Retry-After that are waited for at the most
 HIDDEN = egress.HIDDEN
 
 TELEGRAM = "api.telegram.org"
 RESEND = "api.resend.com"
 PAGERDUTY = {"us": "events.pagerduty.com", "eu": "events.eu.pagerduty.com"}
+PUSHOVER = "api.pushover.net"
+GOOGLE_CHAT = "chat.googleapis.com"
 # Microsoft retired the Office 365 connectors of Teams; their addresses take nothing any more.
 _RETIRED_TEAMS = re.compile(r"(^|\.)(outlook\.office\.com|outlook\.office365\.com|webhook\.office\.com)\.?$")
 _TELEGRAM_TOKEN = re.compile(r"[0-9]{1,20}:[A-Za-z0-9_-]{1,100}")
@@ -84,6 +101,11 @@ _TELEGRAM_CHAT = re.compile(r"-?[0-9]{1,20}|@[A-Za-z][A-Za-z0-9_]{3,31}")
 _ROUTING_KEY = re.compile(r"[A-Za-z0-9_+-]{20,64}")
 _RESEND_KEY = re.compile(r"re_[A-Za-z0-9_]{8,100}")
 _NTFY_TOKEN = re.compile(r"[A-Za-z0-9_.-]{1,200}")
+_CHAT_PATH = re.compile(r"/v1/spaces/[A-Za-z0-9_-]{1,100}/messages")  # a Google Chat space's webhook, before its key and token
+_MATRIX_TOKEN = re.compile(r"[A-Za-z0-9._~+/=-]{8,500}")
+_MATRIX_ROOM = re.compile(r"![!-~]{1,254}")  # a room's id: "!...:its.server", and without a server from room version 12 on
+_PUSHOVER_KEY = re.compile(r"[A-Za-z0-9]{30}")  # an application's token, a user's key, a group's key: one shape
+_GOTIFY_TOKEN = re.compile(r"[A-Za-z0-9._-]{8,200}")
 SIGNING = re.compile(r"whsec_[A-Za-z0-9+/]{32,172}={0,2}")  # a Standard Webhooks secret: whsec_ and base64 of 24 to 128 bytes
 _ADDRESS = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?)+")
 _HOST = re.compile(r"(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?)*\.?")
@@ -91,11 +113,12 @@ _HOST = re.compile(r"(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?(
 
 @dataclass
 class Post:
-    """An alert as an HTTP POST: where, what, and the headers of the service's own."""
+    """An alert as an HTTP POST (Matrix: a PUT): where, what, and the headers of the service's own."""
 
     url: str
     body: bytes
     headers: dict[str, str]
+    method: str = "POST"
 
 
 @dataclass
@@ -185,6 +208,16 @@ def _mail_address(value: Any, what: str) -> str:
     return value.strip()
 
 
+def _own_mailbox(said: Mapping[str, Any]) -> str:
+    """The mailbox a mail goes out from (Microsoft 365): its address alone, or its object ID. (Its name is the mailbox's own.)"""
+    mailbox = _text(said, "sender", 320)
+    if m365.object_id(mailbox):
+        return mailbox.lower()
+    if not _ADDRESS.fullmatch(mailbox):
+        raise ValueError("Enter the mailbox the mails are sent from by its address alone, as alerts@example.com")
+    return mailbox
+
+
 def _recipients(said: Mapping[str, Any]) -> list[str]:
     to = said.get("to")
     if isinstance(to, str):
@@ -205,7 +238,7 @@ def _url_host(url: str) -> str:
 
 # The secrets of a destination that are somebody's credential, and what each is called: they go only where they were saved
 # for. (A webhook's signing secret is the wall's own, and the address of a chat's webhook is itself what is typed.)
-CREDENTIALS = {"password": "password", "token": "token", "key": "key"}
+CREDENTIALS = {"password": "password", "token": "token", "key": "key", "client_secret": "client secret"}
 
 
 def reached(kind: str, config: Mapping[str, Any], secrets: Mapping[str, str]) -> str:
@@ -215,8 +248,10 @@ def reached(kind: str, config: Mapping[str, Any], secrets: Mapping[str, str]) ->
         return f"smtp://{str(config.get('host', '')).lower()}:{config.get('port')}"
     if kind == "pagerduty":
         return PAGERDUTY.get(str(config.get("region", "us")), "")
-    if kind in ("telegram", "resend"):
+    if kind in ("telegram", "resend", "pushover"):
         return kind
+    if kind == "m365":
+        return "/".join(str(config.get(name, "")) for name in ("cloud", "tenant", "client_id"))  # (whose application it signs in as, and where)
     try:
         parts = urlsplit(secrets.get("url", ""))
         return f"{parts.scheme}://{(parts.hostname or '').lower()}:{parts.port or (443 if parts.scheme == 'https' else 80)}"
@@ -231,17 +266,22 @@ def _mailbox(address: str) -> str:
 
 def receiver(kind: str, config: Mapping[str, Any], secrets: Mapping[str, str]) -> str:
     """Who a destination's alerts reach, as a mark (a digest: never a secret itself): where it is reached (`reached`) and,
-    wider, the whole address of a chat's or a webhook's, Telegram's chat, PagerDuty's routing key, the recipients of a mail.
+    wider, the whole address of a chat's or a webhook's, Telegram's chat, Matrix's room, PagerDuty's routing key, Pushover's
+    user or group, Gotify's application (which only its token names), the recipients of a mail.
     A destination edited to another receiver knows nothing of what the one before was told (server.change_destination);
     its name, the events it is told and the machines it hears of, its login, token or signing secret are none of it."""
-    if kind in ("email", "resend"):
+    if kind in ("email", "resend", "m365"):
         # (The domain in small letters, and the part before the @ as it is: that is the mailbox's own, as its mail server reads
         # it, and another case of it may be another mailbox. The outside review 6.2 re-check, R8.)
         whom: Any = sorted(_mailbox(str(each)) for each in config.get("to") or [])
     elif kind == "telegram":
         whom = config.get("chat", "")
-    elif kind == "pagerduty":
+    elif kind == "matrix":
+        whom = config.get("room", "")
+    elif kind in ("pagerduty", "pushover"):
         whom = secrets.get("key", "")
+    elif kind == "gotify":
+        whom = [secrets.get("url", ""), secrets.get("token", "")]
     else:
         whom = secrets.get("url", "")
     return hashlib.sha256(json.dumps([kind, reached(kind, config, secrets), whom]).encode()).hexdigest()
@@ -260,6 +300,18 @@ def check(kind: str, said: Mapping[str, Any], kept: Mapping[str, str], before: s
                 again = f"type its {called} again, or forget it" if kind == "ntfy" else f"type its {called} again"
                 raise ValueError(f"It is reached elsewhere now: {again}. A saved {called} goes only where it was saved for")
     return config, secrets, host
+
+
+def _own_server(said: Mapping[str, Any], kept: Mapping[str, str], what: str, behind: re.Pattern[str]) -> str:
+    """The address of a service somebody runs themselves (a Gotify, a Matrix homeserver), with the folder it is in, if any:
+    without a slash at its end, and without what the service puts `behind` it, which is often copied with it."""
+    typed = _text(said, "url", egress.MOST_URL) or kept.get("url", "")
+    if not typed:
+        raise ValueError(f"Enter {what}")
+    parts = urlsplit(egress.check_url(typed))
+    if parts.query:
+        raise ValueError("Enter the server's address alone, without the question mark and what follows it: a token has a field of its own")
+    return urlunsplit((parts.scheme, parts.netloc, behind.sub("", parts.path).rstrip("/"), "", ""))
 
 
 def _check(kind: str, said: Mapping[str, Any], kept: Mapping[str, str]) -> tuple[dict[str, Any], dict[str, str], str]:
@@ -298,6 +350,39 @@ def _check(kind: str, said: Mapping[str, Any], kept: Mapping[str, str]) -> tuple
         if not _TELEGRAM_CHAT.fullmatch(chat):
             raise ValueError("A chat is its number (-100... for a group or a channel) or a channel's @name")
         return {"chat": chat}, {"token": token}, TELEGRAM
+    if kind == "googlechat":
+        url = egress.check_url(_secret(said, kept, "url", "the webhook's address, from the space's settings", egress.MOST_URL), https_only=True)
+        parts = urlsplit(url)
+        asked = {name for name, value in parse_qsl(parts.query) if value}
+        if parts.netloc not in (GOOGLE_CHAT, f"{GOOGLE_CHAT}:443") or not _CHAT_PATH.fullmatch(parts.path) or not {"key", "token"} <= asked:
+            raise ValueError(f"A Google Chat webhook is https://{GOOGLE_CHAT}/v1/spaces/.../messages?key=...&token=..., copied whole")
+        return {}, {"url": url}, GOOGLE_CHAT
+    if kind == "matrix":
+        url = _own_server(said, kept, "the homeserver's address, as https://matrix.example.org", re.compile(r"/_matrix(/.*)?$"))
+        if "@" in urlsplit(url).netloc:
+            # (It would be sent as Basic sign-in, in the header the token is sent in, and in its place.)
+            raise ValueError("Enter the homeserver's address without a name and a password in it: Matrix takes the access token alone")
+        token = _secret(said, kept, "token", "the access token of the account that writes in the room")
+        room = _text(said, "room", 255)
+        if not _MATRIX_TOKEN.fullmatch(token):
+            raise ValueError("A Matrix access token is one word of 8 characters or more, as the account's settings show it")
+        if not _MATRIX_ROOM.fullmatch(room):
+            raise ValueError("A room is given by its internal ID, which starts with an exclamation mark (in Element: the room's settings, Advanced), not by its #name")
+        return {"room": room}, {"url": url, "token": token}, _url_host(url)
+    if kind == "pushover":
+        token = _secret(said, kept, "token", "the API token of the application you made at Pushover", 100)
+        key = _secret(said, kept, "key", "the user key, or the group's, the alerts go to", 100)
+        if not _PUSHOVER_KEY.fullmatch(token):
+            raise ValueError("A Pushover API token is 30 letters and digits")
+        if not _PUSHOVER_KEY.fullmatch(key):
+            raise ValueError("A Pushover user or group key is 30 letters and digits, and one alone: for several people, make a group at Pushover")
+        return {}, {"token": token, "key": key}, PUSHOVER
+    if kind == "gotify":
+        url = _own_server(said, kept, "the server's address, as https://gotify.example.org", re.compile(r"/message/?$"))
+        token = _secret(said, kept, "token", "the token of the application you made in Gotify", 200)
+        if not _GOTIFY_TOKEN.fullmatch(token):
+            raise ValueError("A Gotify application's token is letters and digits, as Gotify shows it under Apps")
+        return {}, {"url": url, "token": token}, _url_host(url)
     if kind == "pagerduty":
         key = _secret(said, kept, "key", "the integration's routing key", 100)
         region = said.get("region") or "us"
@@ -311,6 +396,14 @@ def _check(kind: str, said: Mapping[str, Any], kept: Mapping[str, str]) -> tuple
         if not _RESEND_KEY.fullmatch(key):
             raise ValueError("A Resend API key starts with re_")
         return {"sender": _mail_address(said.get("sender"), "The sender"), "to": _recipients(said)}, {"key": key}, RESEND
+    if kind == "m365":
+        cloud = m365.check_cloud(_text(said, "cloud", 10))
+        config = {
+            "cloud": cloud, "tenant": m365.check_tenant(_text(said, "tenant", 253)), "client_id": m365.check_client(_text(said, "client_id", 40)),
+            "secret_expires": m365.check_expires(_text(said, "secret_expires", 10)), "sender": _own_mailbox(said), "to": _recipients(said),
+        }  # fmt: skip
+        secret = m365.check_secret(_secret(said, kept, "client_secret", "the client secret (its value, from Microsoft Entra)", 200))
+        return config, {"client_secret": secret}, m365.CLOUDS[cloud].graph
     if kind == "email":
         host = _text(said, "host", 253).lower()
         if egress.zoned(host):
@@ -353,8 +446,9 @@ def _minute(said: Mapping[str, Any], name: str) -> int:
 
 def settle(said: Mapping[str, Any]) -> dict[str, Any]:
     """The rest of a destination as a form or a file gives it, made what is kept: its name; whether it is on, may be a
-    private address, is told the least; which events from which severity; which machines; its quiet hours; reminders.
-    An event a later version knows and this one does not is left out. ValueError with a sentence fit for showing."""
+    private address (never one of a kind in FIXED), is told the least; which events from which severity; which machines; its
+    quiet hours; reminders. An event a later version knows and this one does not is left out. ValueError with a sentence fit
+    for showing."""
     events = said.get("events")
     if events is None:
         events = list(EVENTS)
@@ -381,7 +475,7 @@ def settle(said: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "name": _text(said, "name", 80),
         "enabled": _flag(said, "enabled", True),
-        "private": _flag(said, "private", False),
+        "private": _flag(said, "private", False) and said.get("kind") not in FIXED,
         "minimal": _flag(said, "minimal", False),
         "events": [event for event in EVENTS if event in events],
         "least": least,
@@ -523,34 +617,66 @@ def _slack(text: str) -> str:
     return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def _fits(kind: str, title: str, text: str, link: str) -> bool:
-    """Whether a service takes this as one message: Discord 2000 characters and Telegram 4096, with the title and the wall's
-    address in them; ntfy 4096 bytes of the text (it makes a file of a longer one). The others take far more than a list is."""
-    if kind == "discord":
-        return len(f"**{_inert(title)}**\n{_inert(text)}\n{link}") <= 2000
-    if kind == "telegram":
-        return len(f"{title}\n{text}\n{link}") <= 4096
-    return kind != "ntfy" or len(text.encode()) <= 4096
+def _uncalled(text: str) -> str:
+    """Text as Google Chat reads it: <users/all> would call everybody of the space, and <address|words> show an address as
+    other words. It has no way to write a < that is only one."""
+    return text.replace("<", "(").replace(">", ")")
 
 
-def _cut(kind: str, title: str, text: str, link: str) -> str:
-    """The text of one alert, as much of it as fits, with "..." where that is not all."""
-    if _fits(kind, title, text, link):
+# How a kind has to be written the words of an alert (its title, its text), where not as they are.
+WRITTEN: dict[str, Callable[[str], str]] = {"slack": _slack, "googlechat": _uncalled, "discord": _inert, "teams": _inert}
+
+
+@dataclass(frozen=True)
+class Bound:
+    """What a service takes in the one field of a message an alert's text is in: characters, or bytes of UTF-8 (`octets`); and
+    whether the title and the wall's address are in that field as well."""
+
+    most: int
+    octets: bool = False
+    title: bool = True
+    link: bool = True
+
+    def size(self, text: str) -> int:
+        return len(text.encode()) if self.octets else len(text)
+
+
+# By each service's own documentation. ntfy makes a file of a longer message. Matrix (an event of 64 KiB) and Gotify (none said)
+# are held to what a list of thirty needs. A kind that is not here takes far more than that.
+BOUNDS = {
+    "googlechat": Bound(4096, octets=True), "telegram": Bound(4096), "discord": Bound(2000), "matrix": Bound(4000),
+    "pushover": Bound(1024, title=False, link=False), "ntfy": Bound(4096, octets=True, title=False, link=False), "gotify": Bound(4000, title=False),
+}  # fmt: skip
+NO_BOUND = Bound(sys.maxsize)
+
+
+def _left(bound: Bound, title: str, link: str) -> int:
+    """What is left for the text beside the title (as **title** at the most) and the link, each on a line of its own."""
+    return max(0, bound.most - (bound.size(title) + 5 if bound.title else 0) - (bound.size(link) + 1 if bound.link and link else 0))
+
+
+def _fitted(text: str, bound: Bound, most: int) -> str:
+    """The text of one alert in `most` at the most, as `bound` counts: where it is longer, up to the end of a line if one is in
+    its later half, and "..."."""
+    if bound.size(text) <= most:
         return text
-    at = bisect.bisect_left(range(len(text)), True, key=lambda most: not _fits(kind, title, f"{text[:most]}...", link))
-    return f"{text[: max(0, at - 1)]}..."
+    room = max(0, most - 3)
+    kept = text.encode()[:room].decode("utf-8", "ignore") if bound.octets else text[:room]
+    at = kept.rfind("\n")
+    return f"{kept[:at]}\n..." if at >= len(kept) // 2 and at > 0 else f"{kept}..."
 
 
-def _summary(kind: str, alerts: list[Any], link: str) -> tuple[str, str]:
-    """Many alerts as one message: a line for each, whole, MOST_LISTED of them or as many as fit, and how many more there are.
-    The activity log's daily seal first: kept at the destination as that day's proof, it is never one of those only counted."""
-    title, text = f"{len(alerts)} changes on the wall", ""
-    lines = [f"- {alert.title}" for alert in sorted(alerts, key=lambda alert: alert.event != "log_seal")]
-    for named in range(min(len(lines), MOST_LISTED), -1, -1):
-        text = "\n".join(lines[:named] + ([f"and {len(lines) - named} more"] if named < len(lines) else []))
-        if _fits(kind, title, text, link):
+def _listed(titles: list[str], bound: Bound, most: int) -> str:
+    """Many alerts as a list in `most` at the most, as `bound` counts: a line for each, whole, MOST_LISTED of them or as many as
+    go in, and how many more there are. (Cut where the service's bound was, it ended in the middle of a name without a count,
+    and at some without the wall's address: the review of 0.6.0, A5.)"""
+    text = ""
+    for named in range(min(len(titles), MOST_LISTED), -1, -1):
+        more = [f"and {len(titles) - named} more"] if named < len(titles) else []
+        text = "\n".join([*(f"- {title}" for title in titles[:named]), *more])
+        if bound.size(text) <= most:
             break
-    return title, text
+    return text
 
 
 def _json(said: Any) -> bytes:
@@ -577,28 +703,31 @@ def _worst(alerts: list[Any]) -> str:
     return max((SEVERITY.get(alert.event, "info") for alert in alerts), key=_rank, default="info")
 
 
-def _one_message(kind: str, config: Mapping[str, Any], secrets: Mapping[str, str], title: str, text: str, link: str, problem: bool, level: str) -> Post | Mail:
-    """One message to a destination a person reads."""
+def _one_message(
+    kind: str, config: Mapping[str, Any], secrets: Mapping[str, str], title: str, text: str, link: str, problem: bool, level: str, mark: str
+) -> Post | Mail | m365.Letter:
+    """One message to a destination a person reads: its title and its text as the kind is written them (WRITTEN), and no longer
+    than it takes (BOUNDS). `mark`: see outgoing()."""
     url = secrets.get("url", "")
     where = f"\n{link}" if link else ""
     said = f"{text}{where}".strip("\n")
     if kind == "slack":
-        return _post(url, {"text": f"*{_slack(title)}*\n{_slack(text)}{where}".replace("\n\n", "\n").rstrip("\n")})
+        return _post(url, {"text": f"*{title}*\n{text}{where}".replace("\n\n", "\n").rstrip("\n")})
     if kind == "discord":
-        content = f"**{_inert(title)}**\n{_inert(text)}{where}".replace("\n\n", "\n")[:2000]
+        content = f"**{title}**\n{text}{where}".replace("\n\n", "\n")
         return _post(url, {"content": content, "allowed_mentions": {"parse": []}})
     if kind == "telegram":
         body = f"{title}\n{said}" if said else title
-        sent = {"chat_id": config.get("chat", ""), "text": body[:4096], "link_preview_options": {"is_disabled": True}}
+        sent = {"chat_id": config.get("chat", ""), "text": body, "link_preview_options": {"is_disabled": True}}
         return _post(f"https://{TELEGRAM}/bot{secrets.get('token', '')}/sendMessage", sent)
     if kind == "teams":
         color = "Good" if not problem else "Attention" if _rank(level) >= _rank("error") else "Warning"
         card: dict[str, Any] = {
             "$schema": "http://adaptivecards.io/schemas/adaptive-card.json", "type": "AdaptiveCard", "version": "1.4",
-            "body": [{"type": "TextBlock", "text": _inert(title), "weight": "Bolder", "size": "Medium", "wrap": True, "color": color}],
+            "body": [{"type": "TextBlock", "text": title, "weight": "Bolder", "size": "Medium", "wrap": True, "color": color}],
         }  # fmt: skip
         if text:
-            card["body"].append({"type": "TextBlock", "text": _inert(text), "wrap": True})
+            card["body"].append({"type": "TextBlock", "text": text, "wrap": True})
         if link:
             card["actions"] = [{"type": "Action.OpenUrl", "title": "Open the wall", "url": link}]
         return _post(url, {"type": "message", "attachments": [{"contentType": "application/vnd.microsoft.card.adaptive", "content": card}]})
@@ -610,9 +739,35 @@ def _one_message(kind: str, config: Mapping[str, Any], secrets: Mapping[str, str
         if secrets.get("token"):
             headers["Authorization"] = f"Bearer {secrets['token']}"
         return Post(url, (text or title).encode("utf-8"), headers)
+    if kind == "googlechat":
+        return _post(url, {"text": f"*{title}*\n{text}".rstrip("\n") + where})
+    if kind == "matrix":
+        # (m.text: by a room's default rules an m.notice, as a bot's words may be sent too, notifies nobody. m.mentions, empty:
+        # without it "@room" or a member's name in the text would call them.)
+        sent = {"msgtype": "m.text", "body": f"{title}\n{text}".rstrip("\n") + where, "m.mentions": {}}
+        path = f"/_matrix/client/v3/rooms/{quote(str(config.get('room', '')), safe='')}/send/m.room.message/{mark}"
+        post = _post(url + path, sent, Authorization=f"Bearer {secrets.get('token', '')}")
+        post.method = "PUT"
+        return post
+    urgent = _rank(level) >= _rank("error")
+    if kind == "pushover":
+        # (Never priority 2: it rings until somebody confirms it, which an alert that its end follows does not ask for.)
+        sent = {"token": secrets.get("token", ""), "user": secrets.get("key", ""), "message": text or title, "priority": 1 if urgent else 0}
+        if text:
+            sent["title"] = title[:250]
+        if link and len(link) <= 512:
+            sent |= {"url": link, "url_title": "Open the wall"}
+        return _post(f"https://{PUSHOVER}/1/messages.json", sent)
+    if kind == "gotify":
+        sent = {"title": title[:250], "message": (text or title) + where, "priority": 8 if urgent else 5}
+        if link:
+            sent["extras"] = {"client::notification": {"click": {"url": link}}}
+        return _post(f"{url}/message", sent, **{"X-Gotify-Key": secrets.get("token", "")})
     if kind == "resend":
         sent = {"from": config.get("sender", ""), "to": list(config.get("to", [])), "subject": title[:200], "text": said or title}
         return _post(f"https://{RESEND}/emails", sent, Authorization=f"Bearer {secrets.get('key', '')}")
+    if kind == "m365":
+        return m365.letter(config, secrets, title, said or title)
     if kind == "email":
         sender = str(config.get("sender", ""))
         message = EmailMessage()
@@ -695,14 +850,22 @@ def _pagerduty(alert: Any, config: Mapping[str, Any], secrets: Mapping[str, str]
     return sent
 
 
+def new_mark() -> str:
+    return os.urandom(16).hex()
+
+
 # What is told as no trouble (ntfy's default priority, Teams' "Good"): a machine back, a test, the activity log's daily seal.
 NO_PROBLEM = ("recovered", "test", "log_seal")
 
 
-def outgoing(kind: str, config: Mapping[str, Any], secrets: Mapping[str, str], alerts: list[Any], *, link: str, minimal: bool) -> list[Post | Mail]:
+def outgoing(
+    kind: str, config: Mapping[str, Any], secrets: Mapping[str, str], alerts: list[Any], *, link: str, minimal: bool, mark: str = ""
+) -> list[Post | Mail | m365.Letter]:
     """What goes to a destination for these alerts: for a kind a person reads, one message (a summary where there are
     several); for the JSON webhook and PagerDuty, each by itself. `link`: the wall's address (an alert's own link, to its
-    tile, where it has one)."""
+    tile, where it has one). `mark`: what names this delivery, the same at each of its tries (a new one where none is given):
+    Matrix's transaction, by which a homeserver knows a message it took already and was not heard to take."""
+    mark = mark or new_mark()
     if kind == "webhook" and config.get("format") == "auto":
         kind = guess(secrets.get("url", ""))
         if kind == "webhook":
@@ -713,13 +876,18 @@ def outgoing(kind: str, config: Mapping[str, Any], secrets: Mapping[str, str], a
         return [post for alert in alerts for post in _pagerduty(alert, config, secrets, _link(alert, link), minimal)]
     if not alerts:
         return []
+    written, bound = WRITTEN.get(kind, str), BOUNDS.get(kind, NO_BOUND)
     if len(alerts) == 1:
-        title, text = _words(alerts[0], minimal)
-        problem, link = alerts[0].kind not in NO_PROBLEM, _link(alerts[0], link)
-        return [_one_message(kind, config, secrets, title, _cut(kind, title, text, link), link, problem, SEVERITY.get(alerts[0].event, "info"))]
-    title, text = _summary(kind, alerts, link)
+        title, text = (written(words) for words in _words(alerts[0], minimal))
+        link = _link(alerts[0], link)
+        text = _fitted(text, bound, _left(bound, title, link))
+    else:
+        title = f"{len(alerts)} changes on the wall"
+        turn = {event: at for at, event in enumerate(LISTED_FIRST)}
+        titles = [written(alert.title) for alert in sorted(alerts, key=lambda alert: turn.get(alert.event, len(turn)))]
+        text = _listed(titles, bound, _left(bound, title, link))
     problem = any(alert.kind not in NO_PROBLEM for alert in alerts)
-    return [_one_message(kind, config, secrets, title, text, link, problem, _worst(alerts))]
+    return [_one_message(kind, config, secrets, title, text, link, problem, _worst(alerts), mark)]
 
 
 # --- how an answer reads ---------------------------------------------------------------------------------------------
@@ -831,7 +999,7 @@ def scrub(text: str, secrets: Mapping[str, str]) -> str:
 
 def _wait(reply: egress.Reply, said: Any) -> float:
     """How long the service asked to be left alone: Retry-After (seconds, or a date), or what its JSON says (Discord's
-    retry_after, Telegram's parameters.retry_after); LONGEST_WAIT at the most."""
+    retry_after, Telegram's parameters.retry_after, Matrix's retry_after_ms); LONGEST_WAIT at the most."""
     given = reply.headers.get("retry-after", "").strip()
     seconds = 0.0
     try:
@@ -843,9 +1011,10 @@ def _wait(reply: egress.Reply, said: Any) -> float:
             seconds = 0.0
     if not seconds and isinstance(said, dict):
         inner = said.get("parameters")
-        for value in (said.get("retry_after"), inner.get("retry_after") if isinstance(inner, dict) else None):
+        told = inner.get("retry_after") if isinstance(inner, dict) else None
+        for value, second in ((said.get("retry_after"), 1), (told, 1), (said.get("retry_after_ms"), 1000)):
             if isinstance(value, (int, float)) and not isinstance(value, bool):
-                seconds = float(value)
+                seconds = max(0, min(value, LONGEST_WAIT * second)) / second  # (as it is: a whole number may be larger than any float)
                 break
     return max(0.0, min(seconds, LONGEST_WAIT)) if seconds == seconds else 0.0
 
@@ -861,7 +1030,7 @@ def _reason(said: Any, raw: bytes) -> str:
     """A service's own words for how it went: the field its JSON keeps them in, or the text it sent."""
     if isinstance(said, dict):
         words = [
-            text for name in ("description", "message", "error", "error_description")
+            text for name in ("description", "message", "errorDescription", "error", "error_description")
             for text in _strings(said.get(name) if not isinstance(said.get(name), dict) else said[name].get("message"))
         ]  # fmt: skip
         extra = list(_strings(said.get("errors")))
@@ -870,8 +1039,27 @@ def _reason(said: Any, raw: bytes) -> str:
     return raw.decode("utf-8", "replace")
 
 
+def _taken(kind: str, said: Any, raw: bytes) -> bool | None:
+    """Whether a 2xx says that the service took the alert, for the kinds whose answer does: Pushover's `status` 1, the event
+    Matrix made of it, the message Gotify did. False where the service says that it did not; None where the answer is none
+    of its own, as a sign-in page of what stands before it is not."""
+    held = said if isinstance(said, dict) else {}
+    if kind == "pushover":
+        status = held.get("status")
+        return status == 1 if isinstance(status, int) and not isinstance(status, bool) else None
+    if kind == "matrix":
+        return True if isinstance(held.get("event_id"), str) else None
+    if kind == "gotify":
+        if len(raw) >= egress.MOST_READ:  # (it says the message back: of a long one, only the start was read)
+            return True if raw[:1] == b"{" and re.search(rb'"id"\s*:\s*[0-9]', raw) else None
+        number = held.get("id")
+        return True if isinstance(number, int) and not isinstance(number, bool) else None
+    return True
+
+
 def outcome(kind: str, reply: egress.Reply, secrets: Mapping[str, str]) -> Outcome:
-    """How a service's answer reads: arrived, worth another try (429, 5xx, 408; never another 4xx), and in its words."""
+    """How a service's answer reads: arrived (for some kinds, only where the answer says so: _taken), worth another try (429,
+    5xx, 408; never another 4xx; for Pushover not 429 either, a month's messages used up), and in its words."""
     try:
         said = json.loads(reply.body) if reply.body[:1] in (b"{", b"[") else None
     except (ValueError, RecursionError):
@@ -880,8 +1068,24 @@ def outcome(kind: str, reply: egress.Reply, secrets: Mapping[str, str]) -> Outco
     status = reply.status
     head = scrub(f"HTTP {status}" + (f" {reply.reason}" if reply.reason and not words else ""), secrets)
     if 200 <= status < 300:
-        return Outcome(True, False, head)
+        if taken := _taken(kind, said, reply.body):
+            return Outcome(True, False, head)
+        if taken is None:  # (nothing of what it held is shown: it is not the service's)
+            return Outcome(False, True, f"HTTP {status}, but not with an answer of {KIND_NAMES[kind]}: something else answers at that address")
     if 300 <= status < 400:
         return Outcome(False, False, f"HTTP {status}: the service answered with a redirect, which is not followed")
-    again = status in (408, 429) or status >= 500
+    again = status >= 500 or (status in (408, 429) and kind != "pushover")
     return Outcome(False, again, scrub(f"{head}: {words}" if words else head, secrets), _wait(reply, said) if again else 0.0)
+
+
+def letter_outcome(answer: m365.Answer, secrets: Mapping[str, str]) -> Outcome:
+    """How Microsoft's answer to a mail reads (m365.Sender): what to do about it first, then its own words, with the client
+    secret and the token of the moment taken out of them."""
+    hide = {**secrets, "access_token": answer.token}
+    if answer.advice or answer.words:
+        status = f"HTTP {answer.reply.status}"
+        words = scrub(answer.words, hide)
+        said = f"{status}: {words}" if words else status
+        said = f"{answer.advice} ({said})" if answer.advice else said
+        return Outcome(False, answer.again, said, _wait(answer.reply, None) if answer.again else 0.0)
+    return outcome("m365", answer.reply, hide)

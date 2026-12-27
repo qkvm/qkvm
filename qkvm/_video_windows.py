@@ -12,10 +12,12 @@ from collections.abc import Iterator
 import contextlib
 import ctypes
 from ctypes import wintypes as wt
+import errno
 import io
 import msvcrt
 import os
 from pathlib import Path
+import secrets
 import shutil
 import subprocess
 import sys
@@ -25,6 +27,8 @@ import time
 import uuid
 import zipfile
 from typing import Any
+
+from . import video
 
 if sys.platform != "win32":
     raise ImportError("Windows video launcher is Windows-only")
@@ -257,19 +261,19 @@ def _token_sid(kind: int) -> str:
         close_handle(token)
 
 
-def runtime_acl(path: Path) -> None:
-    """Only the owner/admin/system may modify this public-code bundle."""
+def make_runtime_folder(path: Path) -> None:
+    """Make a runtime's folder, which only SYSTEM, the administrators and qKVM's user may modify, from its first instant: its
+    rights are given in the call that makes it. (Made first and given them after, it had for half a millisecond what a new
+    folder has there: with a Python before 3.12.4 whatever the temporary folder gives, and where accounts share that one,
+    another could put a file beside the worker's program.) FileExistsError where something of that name is there."""
     # All AppContainers can read public runtime code, but cannot modify it.
     # No application data, user profile, environment or credentials are copied.
     sddl = f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user_sid_text()})(A;OICI;GRGX;;;S-1-15-2-1)"
     descriptor = P()
     checked(api(advapi, "ConvertStringSecurityDescriptorToSecurityDescriptorW", [wt.LPCWSTR, wt.DWORD, ctypes.POINTER(P), P])(sddl, 1, ctypes.byref(descriptor), None))
     try:
-        present, defaulted, dacl = wt.BOOL(), wt.BOOL(), P()
-        checked(api(advapi, "GetSecurityDescriptorDacl", [P, ctypes.POINTER(wt.BOOL), ctypes.POINTER(P), ctypes.POINTER(wt.BOOL)])(descriptor, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)))
-        error = api(advapi, "SetNamedSecurityInfoW", [wt.LPWSTR, ctypes.c_int, wt.DWORD, P, P, P, P], wt.DWORD)(str(path), 1, 0x80000004, None, None, dacl, None)
-        if error:
-            raise ctypes.WinError(error)
+        attributes = Attributes(ctypes.sizeof(Attributes), descriptor, False)
+        checked(api(kernel, "CreateDirectoryW", [wt.LPCWSTR, ctypes.POINTER(Attributes)])(str(path), ctypes.byref(attributes)))
     finally:
         local_free(descriptor)
 
@@ -503,10 +507,12 @@ def worker_desktop(name: str, sid: Any) -> Any:
         local_free(descriptor)
 
 
-# What the rights `runtime_acl` gives come to for everybody but SYSTEM, the administrators and qKVM's user: to read and to run.
+# What the rights of a runtime (`make_runtime_folder`) come to for everybody but SYSTEM, the administrators and qKVM's user: to read and to run.
 READ_AND_RUN = 0xA0000000 | 0x001200A9  # GENERIC_READ | GENERIC_EXECUTE, and what they are for a file or a folder
 open_file = api(kernel, "CreateFileW", [wt.LPCWSTR, wt.DWORD, wt.DWORD, P, wt.DWORD, wt.DWORD, P], P)
 file_information = api(kernel, "GetFileInformationByHandle", [P, P])
+volume_information = api(kernel, "GetVolumeInformationByHandleW", [P, wt.LPWSTR, wt.DWORD, P, P, ctypes.POINTER(wt.DWORD), wt.LPWSTR, wt.DWORD])
+volume_device = api(ctypes.WinDLL("ntdll"), "NtQueryVolumeInformationFile", [P, P, P, wt.ULONG, ctypes.c_int], ctypes.c_long)
 
 
 @contextlib.contextmanager
@@ -515,9 +521,10 @@ def surely_own(root: Path) -> Iterator[bool]:
     say so: where accounts share the temporary folder (a service's is C:\\Windows\\Temp) each may make folders of any
     name there, and what another account may change can lead elsewhere by the time it is removed. So `root` and each folder in
     it is looked at, from the outside in, by a handle that follows no link: a folder and no link to one, owned as qKVM's own
-    are (own_sids), in which nobody else may write, remove or give rights, `root` with a list of its own (runtime_acl).
+    are (own_sids), in which nobody else may write, remove or give rights, `root` with a list of its own (make_runtime_folder).
     Nobody without these rights can change that afterwards, and `root`, kept open here, cannot be renamed or removed
-    meanwhile, so that nothing can take its place either. False where any of it is not so, or cannot be told."""
+    meanwhile, so that nothing can take its place either. False where any of it is not so, or cannot be told.
+    On a FAT or exFAT drive no folder has an owner or rights (`_no_rights_nor_links`): there the name is enough."""
     handle = _only_own(root, protected=True)
     try:
         yield handle is not None and _all_own_in(root)
@@ -543,6 +550,29 @@ def _all_own_in(root: Path) -> bool:
     return True
 
 
+def _no_rights_nor_links(handle: Any) -> bool:
+    """Whether what `handle` is open to lies on a drive that keeps neither rights nor links (FAT, exFAT), by what the drive says
+    of itself. All in it is everybody's, whoever made it, so that qKVM's own cannot be told there, and each run left its 120
+    MB. But nothing there can lead elsewhere, which is what the look is for: what is removed is of that drive, where whoever
+    can put it there can remove all the rest themselves. No other system is taken for one of these, nor what another computer
+    gives such a name: it may have links that Windows does not know of."""
+    flags, system = wt.DWORD(), ctypes.create_unicode_buffer(64)
+    if not volume_information(handle, None, 0, None, None, ctypes.byref(flags), system, len(system)):
+        return False
+    without = system.value in ("FAT", "FAT32", "exFAT") and not flags.value & 0x88  # FILE_PERSISTENT_ACLS, FILE_SUPPORTS_REPARSE_POINTS
+    return without and _on_a_disk_of_this_computer_s(handle)
+
+
+def _on_a_disk_of_this_computer_s(handle: Any) -> bool:
+    """Whether what `handle` is open to lies on a fixed or removable disk or a RAM disk of this computer's, as Windows knows it
+    (GetDriveType's answer, by the handle and not by a name): not on a share, nor on a drive remote desktop brings along."""
+    status, device = (P * 2)(), (wt.DWORD * 2)()  # IO_STATUS_BLOCK; FILE_FS_DEVICE_INFORMATION: the kind of device, what is so of it
+    if volume_device(handle, status, device, ctypes.sizeof(device), 4) < 0:  # FileFsDeviceInformation
+        return False
+    # FILE_DEVICE_DISK, FILE_DEVICE_DISK_FILE_SYSTEM, FILE_DEVICE_VIRTUAL_DISK; FILE_REMOTE_DEVICE (a share may say it is a disk).
+    return device[0] in (0x7, 0x8, 0x24) and not device[1] & 0x10
+
+
 def _only_own(folder: Path, protected: bool = False) -> Any:
     """An open handle to `folder` where it is as `surely_own` says of each, else None."""
     # FILE_LIST_DIRECTORY | READ_CONTROL | FILE_READ_ATTRIBUTES (with the last two alone Windows would share it for removal all
@@ -554,9 +584,11 @@ def _only_own(folder: Path, protected: bool = False) -> Any:
     try:
         about = (wt.DWORD * 13)()  # BY_HANDLE_FILE_INFORMATION, which begins with the attributes
         owner, dacl, control, revision, size = P(), P(), wt.WORD(), wt.DWORD(), AclSize()
-        if (
-            file_information(handle, about)
-            and about[0] & 0x410 == 0x10  # FILE_ATTRIBUTE_DIRECTORY, and not FILE_ATTRIBUTE_REPARSE_POINT
+        itself = file_information(handle, about) and about[0] & 0x410 == 0x10  # FILE_ATTRIBUTE_DIRECTORY, and not FILE_ATTRIBUTE_REPARSE_POINT
+        if itself and _no_rights_nor_links(handle):
+            own = True
+        elif (
+            itself
             and not get_security_info(handle, 1, 1 | DACL_SECURITY_INFORMATION, ctypes.byref(owner), None, ctypes.byref(dacl), None, ctypes.byref(descriptor))
             and owner.value and dacl.value  # (no DACL lets everybody do everything)
             and descriptor_control(descriptor, ctypes.byref(control), ctypes.byref(revision))
@@ -578,35 +610,130 @@ def _only_own(folder: Path, protected: bool = False) -> Any:
 
 _bundle: Path | None = None
 _bundle_lock = threading.Lock()
+_half_made: list[Path] = []  # runtimes whose making failed and that could not be taken away since: something in them is open
+HALF_MADE = 2  # how many of those stand at the most: with as many, no other is made until one of them is gone
+# After a making that failed no other is tried for so many seconds, longer each time: each writes some 120 MB. It is one try for
+# all the devices looked at, whose sessions ask for a worker by a pause of their own (video.RESPAWN_PAUSE, half a second to 30):
+# until then each is told why the last try failed.
+MAKE_AGAIN = (10.0, 60.0, 300.0)
+_failed: OSError | None = None  # why the last making failed; None once one went through
+_failures = 0  # how many failed in a row
+_not_before = 0.0  # monotonic: when the next may be tried
 
 
 def bundle(package: Path, script: Path) -> Path:
-    global _bundle
+    """The runtime all of this run's workers are started from, made with the first of them. One whose making fails, for
+    whatever reason, is taken away again: it stayed, some 60 to 120 MB, and the next try made another, until the disk was
+    full. What cannot be taken away (a scanner still has a file of it open) is tried again before another one is made.
+    OSError says why it could not be made in words fit to show to a person, and the same ones for the same reason (_why_not)."""
+    global _bundle, _failed, _failures, _not_before
     with _bundle_lock:
         if _bundle is not None:
             return _bundle
-        root = Path(tempfile.mkdtemp(prefix="qkvm-video-runtime-"))
-        runtime_acl(root)
-        base = Path(sys.base_prefix)
-        version = f"python{sys.version_info.major}{sys.version_info.minor}"
-        shutil.copyfile(base / "python.exe", root / "python.exe")
-        for pattern in ("python*.dll", "vcruntime*.dll"):
-            for source in base.glob(pattern):
-                shutil.copyfile(source, root / source.name)
-        shutil.copytree(base / "DLLs", root / "DLLs", ignore=shutil.ignore_patterns("__pycache__"))
-        with zipfile.ZipFile(root / (version + ".zip"), "w", compression=zipfile.ZIP_STORED) as archive:
-            for source in (base / "Lib").rglob("*.py"):
-                relative = source.relative_to(base / "Lib")
-                if not {"site-packages", "test", "tests", "idlelib", "tkinter", "ensurepip"}.intersection(relative.parts):
-                    archive.write(source, relative.as_posix())
-        site = root / "site-packages"
-        site.mkdir()
-        for name in ("av", "av.libs"):
-            shutil.copytree(package / name, site / name, ignore=shutil.ignore_patterns("__pycache__"))
-        (root / (version + "._pth")).write_text(f"{version}.zip\n.\nDLLs\nsite-packages\n", encoding="utf-8")
-        shutil.copyfile(script, root / "worker.py")
-        _bundle = root
-        return root
+        if _failed is not None and time.monotonic() < _not_before:
+            raise OSError(_failed.errno, _failed.strerror)
+        try:
+            _bundle = _made(package, script)
+        except Exception as error:
+            _failed = _why_not(error)
+            _not_before = time.monotonic() + MAKE_AGAIN[min(_failures, len(MAKE_AGAIN) - 1)]
+            _failures += 1
+            raise _failed from error
+        _failed, _failures = None, 0
+        return _bundle
+
+
+class _TooManyLeft(Exception):
+    """As many half-made runtimes as may stand (HALF_MADE) cannot be taken away."""
+
+
+def _made(package: Path, script: Path) -> Path:
+    changed = _clear_half_made()
+    if len(_half_made) >= HALF_MADE:
+        # (Those that were changed count too: what changes them may change the next as well, 120 MB each.)
+        raise _TooManyLeft(
+            f"what earlier tries left of its files in the temporary folder was changed by another program, and qKVM leaves it alone: delete the folders "
+            f"named {video.RUNTIME_PREFIX}... there, or start qKVM again"
+            if changed
+            else "what earlier tries left of its files in the temporary folder is kept open by another program"
+        )
+    root = Path(tempfile.gettempdir()).absolute() / (video.RUNTIME_PREFIX + secrets.token_hex(8))
+    make_runtime_folder(root)
+    try:
+        _fill(root, package, script)
+    except BaseException:
+        video._let_go_of_runtime(root)
+        _half_made.append(root)
+        _clear_half_made()
+        raise
+    return root
+
+
+def _why_not(error: Exception) -> OSError:
+    """Why a runtime could not be made, for the tiles and the log: the system's words and the name of the file they are
+    about, and no path (the temporary folder is one of the account's own, and the runtime's name is another each time)."""
+    if isinstance(error, _TooManyLeft):
+        return OSError(errno.EBUSY, str(error))
+    said, name = getattr(error, "strerror", None), getattr(error, "filename", None)
+    words = said if isinstance(said, str) and "\\" not in said else type(error).__name__
+    if isinstance(name, str) and not os.path.basename(name).startswith(video.RUNTIME_PREFIX):
+        words += f" ({os.path.basename(name)})"
+    return OSError(getattr(error, "errno", None) or errno.EIO, f"the copy of its files in the temporary folder could not be made: {words}")
+
+
+def _clear_half_made() -> bool:
+    """Take away what is left of runtimes that were not made to the end, as far as nothing in them is open. True where one
+    stays because it is no longer surely as it was made (`surely_own`): it does not go before somebody deletes it."""
+    changed = False
+    for root in list(_half_made):
+        with surely_own(root) as own:
+            if own:
+                shutil.rmtree(root, ignore_errors=True)
+        if own:
+            with contextlib.suppress(OSError):
+                os.rmdir(root)
+        if not os.path.lexists(root):
+            _half_made.remove(root)
+        elif not own:
+            changed = True
+    return changed
+
+
+def _copy_folder(source: Path, target: Path) -> None:
+    """A folder's files and folders but `__pycache__`, up to the first that cannot be copied, whose OSError it is. (shutil's
+    copytree goes on with all the others, and says every one's in the end.)"""
+    target.mkdir()
+    for path in source.iterdir():
+        if path.name == "__pycache__":
+            continue
+        if path.is_dir():
+            _copy_folder(path, target / path.name)
+        else:
+            shutil.copyfile(path, target / path.name)
+
+
+def _fill(root: Path, package: Path, script: Path) -> None:
+    """Make a runtime in the new, empty folder `root`. (Held from before its first file: another qKVM's sweep of the
+    temporary folder takes one that nobody holds for one an ended run left.)"""
+    video._hold_runtime(root)
+    base = Path(sys.base_prefix)
+    version = f"python{sys.version_info.major}{sys.version_info.minor}"
+    shutil.copyfile(base / "python.exe", root / "python.exe")
+    for pattern in ("python*.dll", "vcruntime*.dll"):
+        for source in base.glob(pattern):
+            shutil.copyfile(source, root / source.name)
+    _copy_folder(base / "DLLs", root / "DLLs")
+    with zipfile.ZipFile(root / (version + ".zip"), "w", compression=zipfile.ZIP_STORED) as archive:
+        for source in (base / "Lib").rglob("*.py"):
+            relative = source.relative_to(base / "Lib")
+            if not {"site-packages", "test", "tests", "idlelib", "tkinter", "ensurepip"}.intersection(relative.parts):
+                archive.write(source, relative.as_posix())
+    site = root / "site-packages"
+    site.mkdir()
+    for name in ("av", "av.libs"):
+        _copy_folder(package / name, site / name)
+    (root / (version + "._pth")).write_text(f"{version}.zip\n.\nDLLs\nsite-packages\n", encoding="utf-8")
+    shutil.copyfile(script, root / "worker.py")
 
 
 class AppProcess:
@@ -800,12 +927,15 @@ class AppProcess:
 
 def cleanup_runtime() -> bool:
     """Remove this run's runtime, if it made one; False where it was left, being no longer as it was made (`surely_own`)."""
-    global _bundle
+    global _bundle, _failed, _failures
     with _bundle_lock:
         root, _bundle = _bundle, None
+        _failed, _failures = None, 0  # (what comes after is another run's, or a test's)
+        _clear_half_made()
         if root is not None:
+            video._let_go_of_runtime(root)  # (its held file first: a file held open cannot be removed, by this process either)
             resolved = root.resolve()
-            if resolved.parent != Path(tempfile.gettempdir()).resolve() or not resolved.name.startswith("qkvm-video-runtime-"):
+            if resolved.parent != Path(tempfile.gettempdir()).resolve() or not resolved.name.startswith(video.RUNTIME_PREFIX):
                 raise RuntimeError("unexpected video runtime cleanup path")
             with surely_own(resolved) as own:
                 if not own:

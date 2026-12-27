@@ -390,9 +390,12 @@ def a_live_wall(data: Path, fakes: list[FakeKvm], **how: Any) -> tuple[LiveStand
 
 
 def enlarged(page: Page, name: str) -> None:
+    """The large view of a tile, opened, and still: while the picture grows out of its tile (a third of a second, longer on a busy
+    computer) the browser gives a click to no part of the page (9 of 600 runs clicked then, and the click was nobody's)."""
     tile(page, name).click()
     expect(page.locator("#focus")).to_be_visible()
     expect(page.locator("#focus-name")).to_have_text(name)
+    page.wait_for_function("() => document.querySelector('#focus').style.viewTransitionName === ''")
 
 
 def live_said(page: Page, what: str) -> Any:

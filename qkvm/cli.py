@@ -20,7 +20,6 @@ import re
 import secrets
 import shlex
 import signal
-import socket
 import ssl
 import stat
 import sys
@@ -39,13 +38,13 @@ from uvicorn.protocols.websockets.websockets_sansio_impl import WebSocketsSansIO
 from websockets.exceptions import InvalidState
 from websockets.frames import Frame
 
-from . import activity, backup, history, live, unlock, vault_migration
+from . import _loop, activity, backup, history, live, unlock, vault_migration
 from ._version import __version__
-from ._folders import GENERAL, READ, folder_judged, for_consoles, in_powershell, judged as one_judged, keeps_no_permissions, not_alone, not_ours, open_private, own_folder, private, private_folder, setowner_line
+from ._folders import GENERAL, READ, folder_judged, for_consoles, in_powershell, judged as one_judged, keeps_no_permissions, not_alone, not_ours, open_above, open_private, own_folder, private, private_folder, setowner_line
 from ._where import default_data_dir
 from .core import Core
 from .kvm import WarningsOnly
-from .netbind import BindError, normalize, open_sockets, resolve
+from .netbind import BindError, normalize, open_sockets, resolve, sent_at_once
 from .server import SentOnlyWhile, create_app
 from .store import AuditLog, InstanceLock, ServerSettings, Store, StoreError, holds_nothing, sealed_beside
 from .tailcert import START_WITHIN
@@ -262,18 +261,6 @@ def lacks(connection: H11Protocol) -> list[str]:
     return missing
 
 
-def _sent_at_once(transport: asyncio.BaseTransport) -> None:
-    """Whatever is written to a browser goes out at once. As a connection comes, the system keeps a small last piece back until
-    the other side has said that it has the one before, which it says up to 40 ms late or more: a picture whose answer went in
-    two pieces came that much later, and so did a word of the live line. asyncio sees to it for connections it makes, and not
-    for these: it asks how the socket was made, and those that came in by one opened without a protocol's name (netbind), or in
-    Windows any, say nothing of it."""
-    came_in = transport.get_extra_info("socket")
-    if came_in is not None and came_in.family in (socket.AF_INET, socket.AF_INET6):
-        with contextlib.suppress(OSError):  # (gone by now)
-            came_in.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-
-
 class Http(H11Protocol):
     """The web server's HTTP, with two clocks added: for a connection that does not ask, and for one that does not listen.
 
@@ -312,7 +299,7 @@ class Http(H11Protocol):
 
     def connection_made(self, transport: asyncio.Transport) -> None:  # type: ignore[override]
         super().connection_made(transport)
-        _sent_at_once(transport)
+        sent_at_once(transport)
         if Http._counting is None:
             missing = lacks(self)
             Http._ahead_timed = not any(name in AHEAD_USES for name in missing)
@@ -859,6 +846,36 @@ def _lost(names: list[str]) -> str:
 WHOEVER_WRITES = "Whoever can write there can stop qKVM and change its files; it runs no update from a folder others may write"
 
 
+def _open_above(data_dir: Path) -> list[str]:
+    """What a start says of the folders above the data folder in which somebody else could put another in its place, and what
+    to do; nothing where there is none (Linux and macOS: on Windows an update is held where it was judged, __main__.held_update).
+    Nothing is refused for it: such a folder is often meant (the home of whoever looks after the wall, a NAS). Not in a
+    container, whose folders are the image's and the mount's, nor of a data folder that is another account's itself."""
+    if sys.platform == "win32" or os.environ.get("QKVM_CONTAINER") == "1" or data_dir.stat().st_uid != os.getuid():
+        return []
+    written, owned = open_above(data_dir)
+    links, owned = [place for place in owned if place.is_symlink()], [place for place in owned if not place.is_symlink()]
+    said = []
+    if written:
+        paths = " ".join(shlex.quote(str(folder)) for folder in written)
+        them = "it" if len(written) == 1 else "them"
+        said += [
+            f"qkvm: {', '.join(map(str, written))}, above the data folder, can be written to by other users of this computer.",
+            f"      Whoever can write there can put another folder in the data folder's place, with other settings and other code (chmod go-w {paths} makes {them} yours alone to write; where others have to write there, chmod +t {paths} leaves each what is their own).",
+        ]
+    if owned:
+        said += [
+            f"qkvm: {', '.join(map(str, owned))}, above the data folder, belong{'s' if len(owned) == 1 else ''} to another user.",
+            f"      Whoever owns {'it' if len(owned) == 1 else 'them'} can put another folder in the data folder's place, with other settings and other code: move the data folder to where every folder above it is root's or your own{', /var/lib/qkvm for example' if sys.platform == 'linux' else ''}.",
+        ]
+    if links:
+        said += [
+            f"qkvm: {', '.join(map(str, links))}, on the way to the data folder, belong{'s' if len(links) == 1 else ''} to another user.",
+            f"      Whoever owns a link may lead it to another folder, with other settings and other code: start qKVM with the folder's own path (--data-dir {shlex.quote(str(_in_full(data_dir)))}).",
+        ]
+    return said
+
+
 def _in_full(folder: Path) -> Path:
     """The folder with everything that leads to it, where that can be said: not from a current folder that is gone."""
     try:
@@ -1039,6 +1056,8 @@ def stop_with_starter(core: Core) -> None:
         if core.stop:
             core.stop()
         time.sleep(10)
+        if core.audit.left_behind():
+            time.sleep(1.0)  # (the program's own log is written by a thread as well: its line gets there)
         os._exit(0)  # the web server did not wind down in time
 
     threading.Thread(target=watch, name="starter-watch", daemon=True).start()
@@ -1129,7 +1148,7 @@ def _serve(core: Core, running: InstanceLock | None) -> int:
                 # Tailscale's certificate for this computer's name: the copy kept, and asked for, within some seconds (what
                 # has not come by then is served when it comes: see the wall's keeper of it, server.py).
                 core.tailscale_cert.resume()
-                asyncio.run(core.tailscale_cert.renew(START_WITHIN))
+                _loop.run(core.tailscale_cert.renew(START_WITHIN))
         core.listening = core.urls(addresses, core.port, core.https)
         log.info("listening on %s", ", ".join(core.listening))
         if running is not None:
@@ -1142,6 +1161,9 @@ def _serve(core: Core, running: InstanceLock | None) -> int:
         say(f"  settings in {_in_full(core.data_dir)}")  # the first thing asked when something is not where it was expected
         for name in core.missing:
             say(f"  ({name}: no address yet, will start listening when it appears)")
+        if first and (fault := _loop.said()) is not None:
+            say(f"  {fault}")
+            log.warning("%s", fault, extra=SAID)
         if core.https:
             say(f"  certificate SHA-256: {core.cert_fingerprint}")
             for line in core.tailscale_cert.lines(core.port) if core.tailscale_cert is not None else []:
@@ -1172,7 +1194,7 @@ def _serve(core: Core, running: InstanceLock | None) -> int:
                 # Easy by default, and said as it is: until then the wall is whoever's comes first.
                 say("  Whoever opens it first chooses that password, so do it now. (Started with --setup-code, qKVM asks for a code printed here first.)")
 
-        config = uvicorn.Config(create_app(core), **served_as(core, certfile, keyfile), **SERVER_OPTIONS)
+        config = uvicorn.Config(create_app(core), **served_as(core, certfile, keyfile), **SERVER_OPTIONS, **_loop.options())
         server = uvicorn.Server(config)
         core.stop = lambda server=server: setattr(server, "should_exit", True)
         core.restart_requested = False
@@ -1801,6 +1823,7 @@ def main(argv: list[str] | None = None, starter_said: tuple[str, ...] = ()) -> i
 
         _resets.quiet_resets()
     lock = InstanceLock(data_dir)
+    core: Core | None = None
     try:
         # A folder made here is its owner's alone: what is in it is not for the others who use this computer. (On Windows by
         # its ACL, from its first instant.) One that is found is used as it is found, on every system, and what it lets others
@@ -1907,6 +1930,9 @@ def main(argv: list[str] | None = None, starter_said: tuple[str, ...] = ()) -> i
                 # Not refused: it may be meant (a folder shared with a group that looks after the wall). But said.
                 warn(f"qkvm: {_in_full(data_dir)} can be written to by other users of this computer.")
                 warn(f"      {WHOEVER_WRITES} (chmod go-w {shlex.quote(str(_in_full(data_dir)))} makes it yours alone).")
+            else:
+                for text in _open_above(data_dir):
+                    warn(text)
             no_permissions = keeps_no_permissions(data_dir)  # (FAT, exFAT: the name of the file system; None elsewhere)
             keys = _keys_folder(data_dir, args.vault_key_file or os.environ.get("QKVM_VAULT_KEY_FILE") or None)
             keys_too = keys is not None and keys.is_dir() and keeps_no_permissions(keys) is not None
@@ -2141,6 +2167,8 @@ def main(argv: list[str] | None = None, starter_said: tuple[str, ...] = ()) -> i
         log.info("stopped")  # Ctrl+C before it was serving, or after it had stopped
         return 0
     finally:
+        if core is not None:
+            core.audit.left_behind()  # (here, where nothing follows any more: entries the disk did not take are lost, and that is said)
         lock.release()
         stop_logging()
 

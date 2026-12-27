@@ -18,7 +18,7 @@ pytest.importorskip("playwright.sync_api", reason="the browser tests need Playwr
 from playwright.sync_api import Browser, Locator, Page, expect
 
 from qkvm import alerts
-from tests.fake_alerts import SLACK, TELEGRAM, Answer, FakeService
+from tests.fake_alerts import GOOGLE_CHAT, GOTIFY, MATRIX, PUSHOVER, SLACK, TELEGRAM, Answer, FakeService
 from tests.test_in_a_browser import a_wall, browser, looking, settings, sign_in, told, top, until  # noqa: F401  (fixtures, by name)
 
 SLACK_URL = f"https://{SLACK}/services/T0/B0/S3CRETslackTOKEN"
@@ -65,7 +65,7 @@ def test_a_destination_is_added_in_a_box_that_holds_still_tried_and_its_log_read
         expect(pane.locator("p.nothing", has_text="None yet")).to_be_visible()
         # Every kind's box is one size, with its buttons where they stand, however much or little its kind asks.
         seen = set()
-        for kind in ("Slack", "Email (SMTP)", "Telegram", "Webhook (JSON)"):
+        for kind in ("Slack", "Email (SMTP)", "Telegram", "Webhook (JSON)", "Google Chat", "Matrix", "Pushover", "Gotify"):
             box = add_box(page, pane, kind)
             seen.add(where(box))
             box.get_by_role("button", name="Cancel").click()
@@ -193,3 +193,64 @@ def test_the_box_asks_for_a_saved_password_again_where_the_destination_is_reache
         box.get_by_role("button", name="Save", exact=True).click()
         told(page, "Destination saved")
         assert admin.get("/api/v1/alerts/destinations").json()["destinations"][0]["config"]["host"] == "mail.example.org"
+
+
+def test_google_chat_matrix_pushover_and_gotify_are_added_in_their_boxes_and_tried(tmp_path: Path, browser: Browser, services: FakeService) -> None:  # noqa: F811
+    # (0.6.0.) What each box asks for, by the names a person reads, is what arrives; and none of it is ever on the page.
+    asked = {
+        "Google Chat": (GOOGLE_CHAT, {"Address": f"https://{GOOGLE_CHAT}/v1/spaces/AAQAqkvmSP4CE/messages?key=S3CRETkey&token=S3CRETtoken"}, []),
+        "Matrix": (MATRIX, {"Homeserver address": f"https://{MATRIX}", "Access token": "syt_S3CRETtoken"}, [("Room ID", "!qkvm:matrix.example.org")]),
+        "Pushover": (PUSHOVER, {"API token of the application": "aS3CRET" + "0" * 23, "User or group key": "uS3CRET" + "0" * 23}, []),
+        "Gotify": (GOTIFY, {"Server address": f"https://{GOTIFY}/message", "Application token": "AS3CRETtoken"}, []),
+    }
+    with a_wall(tmp_path) as (live, admin), looking(browser, live) as page:
+        sign_in(page, live)
+        pane = settings(page, "alerts")
+        for kind, (host, secrets, plain) in asked.items():
+            box = add_box(page, pane, kind)
+            assert box.evaluate("el => [...el.querySelectorAll('input[type=password]')].length") == len(secrets), kind  # (each hidden as it is typed)
+            for label, value in [*secrets.items(), *plain]:
+                box.get_by_role("textbox", name=re.compile(f"^{label}")).fill(value)
+            box.get_by_role("button", name="Add", exact=True).click()
+            told(page, "Destination added")
+            row = pane.locator("tr", has_text=host)
+            row.get_by_role("button", name="Send test").click()
+            until(page, lambda host=host: len(services.at(host)) == 1, f"the test alert to {kind} never arrived")  # type: ignore[misc]
+            expect(row).not_to_contain_text("Not delivered")
+            assert "S3CRET" not in page.content()
+        assert {each["kind"]: each["config"] for each in admin.get("/api/v1/alerts/destinations").json()["destinations"]} == {
+            "googlechat": {}, "matrix": {"room": "!qkvm:matrix.example.org"}, "pushover": {}, "gotify": {},
+        }  # fmt: skip
+        # Edited: what is saved is said to be, and what is no secret is there to be read.
+        pane.locator("tr", has_text=MATRIX).get_by_role("button", name="Edit").click()
+        box = top(page)
+        expect(box.get_by_role("textbox", name=re.compile("^Access token"))).to_have_attribute("placeholder", "Saved. Enter another to replace it.")
+        expect(box.get_by_role("textbox", name=re.compile("^Room ID"))).to_have_value("!qkvm:matrix.example.org")
+        expect(box.get_by_text("Forget the saved token")).to_have_count(0)  # (it cannot be sent to without)
+
+
+def test_a_saved_token_is_asked_for_again_at_another_server_and_not_for_the_port_of_the_same_address(tmp_path: Path, browser: Browser, services: FakeService) -> None:  # noqa: F811
+    # The address typed again as it was, with its port, had the box ask for the token again: it held the name and the port
+    # against the name alone. (Another port is refused by the wall, in its words.)
+    with a_wall(tmp_path) as (live, admin), looking(browser, live) as page:
+        for kind, more in (("ntfy", {}), ("gotify", {}), ("matrix", {"room": "!qkvm:example.org"})):
+            said = {"kind": kind, "url": f"http://{kind}.example.org:8080/a", "token": "kept-S3CRET-token", **more}
+            assert admin.post("/api/v1/alerts/destinations", json=said).status_code == 201
+        sign_in(page, live)
+        pane = settings(page, "alerts")
+        for kind in ("ntfy", "gotify", "matrix"):
+            pane.locator("tr", has_text=f"{kind}.example.org").get_by_role("button", name="Edit").click()
+            box = top(page)
+            url = box.get_by_role("textbox", name=re.compile("^(Server a|Homeserver a|A)ddress"))
+            token = box.get_by_role("textbox", name=re.compile("^(Access|Application) token"))
+            url.fill(f"http://{kind}.example.org:8080/b")
+            assert token.evaluate("el => el.required") is False, kind
+            url.fill("http://elsewhere.example.org:8080/b")
+            expect(token).to_have_attribute("placeholder", "Type it again: it is reached elsewhere now")
+            assert token.evaluate("el => el.required") is True, kind
+            url.fill(f"http://{kind}.example.org:9090/b")
+            box.get_by_role("button", name="Save", exact=True).click()
+            expect(box.locator("p.error")).to_contain_text("type its token again")
+            url.fill(f"http://{kind}.example.org:8080/b")
+            box.get_by_role("button", name="Save", exact=True).click()
+            told(page, "Destination saved")

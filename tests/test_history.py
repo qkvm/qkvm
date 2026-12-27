@@ -29,6 +29,7 @@ from qkvm.store import Store
 from tests.fake_amt import AmtState, FakeAmt
 from tests.fake_kvm import FakeKvm, FakeState
 from tests.fake_redfish import BmcState, FakeBmc
+from tests.standstills import Standstills
 from tests.test_tokens import script
 from tests.test_users import account, browser
 from tests.test_wall import add, wait_until, wall
@@ -749,10 +750,10 @@ def test_a_read_waits_for_a_checkpoint_only_so_long_and_a_read_outside_qkvm_stil
 A_TRY_COSTS = 2.5
 
 
-def reads_meanwhile(kept: History, stop: threading.Event) -> tuple[threading.Thread, list[tuple[float, str]]]:
+def reads_meanwhile(kept: History, stop: threading.Event) -> tuple[threading.Thread, list[tuple[float, float, str]]]:
     """A thread that reads the history again and again until `stop`, each read as the page asks for one, and what came of
-    each: (seconds it took, "answered" or what it was told)."""
-    reads: list[tuple[float, str]] = []
+    each: (from, until, "answered" or what it was told)."""
+    reads: list[tuple[float, float, str]] = []
 
     def reading() -> None:
         while not stop.is_set():
@@ -762,7 +763,7 @@ def reads_meanwhile(kept: History, stop: threading.Event) -> tuple[threading.Thr
                 how = "answered"
             except history.NotReadable as ex:
                 how = str(ex)
-            reads.append((time.monotonic() - began, how))
+            reads.append((began, time.monotonic(), how))
             stop.wait(0.05)
 
     return threading.Thread(target=reading, daemon=True), reads
@@ -785,14 +786,18 @@ def test_a_read_outside_qkvm_costs_the_walls_own_reads_a_second_or_so_at_a_check
     writer, begun, ended, outcome, done = writer_with_a_checkpoint(kept, outside_holds)
     stop = threading.Event()
     reader, reads = reads_meanwhile(kept, stop)
+    stood = Standstills()
     try:
-        writer.start()
-        assert begun.wait(10), "the checkpoint never began"
-        began = time.monotonic()
-        reader.start()
-        assert ended.wait(history.CHECKPOINT_PATIENCE + 10), "the checkpoint never ended"
-        took = time.monotonic() - began
-        stop.wait(0.5)  # (and some reads after it)
+        with stood:
+            writer.start()
+            assert begun.wait(10), "the checkpoint never began"
+            began = time.monotonic()
+            reader.start()
+            assert ended.wait(history.CHECKPOINT_PATIENCE + 10), "the checkpoint never ended"
+            over = time.monotonic()
+            stop.wait(0.5)  # (and some reads after it)
+            stop.set()
+            reader.join(10)
     finally:
         stop.set()
         reader.join(10)
@@ -801,8 +806,11 @@ def test_a_read_outside_qkvm_costs_the_walls_own_reads_a_second_or_so_at_a_check
         done.set()
         writer.join(10)
     assert outcome == [False], "the read outside qKVM did not hold the checkpoint off"
-    refused = sorted({how for _, how in reads if how != "answered"})
-    longest = max(seconds for seconds, _ in reads)
+    # (Each without what the computer stood still in it: a read turned away for that was not turned away by the gate.)
+    took = over - began - stood.between(began, over)
+    seconds = [(until - since - stood.between(since, until), how) for since, until, how in reads]
+    refused = sorted({how for lasted, how in seconds if how != "answered" and lasted > history.READ_WAIT - 0.5})
+    longest = max(lasted for lasted, _ in seconds)
     assert reads and not refused, f"{len(reads)} reads, refused: {refused} (the checkpoint took {took:.1f} s)"
     assert took <= A_TRY_COSTS and longest <= A_TRY_COSTS, f"the checkpoint took {took:.1f} s, and a read {longest:.1f} s"
 
@@ -839,12 +847,12 @@ def test_a_trim_where_a_read_outside_qkvm_holds_the_file_costs_the_walls_own_rea
     # gate for its whole wait, some 32 s of reads told to come back at every trim (the review's probe).
     kept = History(tmp_path / history.FILE, limits=lambda: (365, 10))  # (the -wal file's share: 1 MB)
     checkpoint = History._checkpoint
-    tries: list[tuple[bool, float]] = []  # (got through, seconds) of each try
+    tries: list[tuple[bool, float, float]] = []  # (got through, from, until) of each try
 
     def counted(self: History) -> bool:
         began = time.monotonic()
         through = checkpoint(self)
-        tries.append((through, time.monotonic() - began))
+        tries.append((through, began, time.monotonic()))
         return through
 
     kept.start()
@@ -868,20 +876,27 @@ def test_a_trim_where_a_read_outside_qkvm_holds_the_file_costs_the_walls_own_rea
     monkeypatch.setattr(History, "_checkpoint", counted)
     stop = threading.Event()
     reader, reads = reads_meanwhile(kept, stop)
+    stood = Standstills()
     try:
-        reader.start()
-        kept.trim()
-        wait_until(lambda: kept._waiting.unfinished_tasks == 0, "the trim never ended", trim_ends_within())
-        stop.wait(0.5)
-        at_the_trim = list(tries)  # (and not the one at the stop below, which gets through: the read outside has ended)
+        with stood:
+            reader.start()
+            kept.trim()
+            wait_until(lambda: kept._waiting.unfinished_tasks == 0, "the trim never ended", trim_ends_within())
+            stop.wait(0.5)
+            tried = list(tries)  # (and not the one at the stop below, which gets through: the read outside has ended)
+            stop.set()
+            reader.join(10)
     finally:
         stop.set()
         reader.join(10)
         outside.rollback()
         outside.close()
     kept.stop()
-    refused = sorted({how for _, how in reads if how != "answered"})
-    longest = max(seconds for seconds, _ in reads)
+    # (Each without what the computer stood still in it, as above.)
+    at_the_trim = [(through, until - since - stood.between(since, until)) for through, since, until in tried]
+    seconds = [(until - since - stood.between(since, until), how) for since, until, how in reads]
+    refused = sorted({how for lasted, how in seconds if how != "answered" and lasted > history.READ_WAIT - 0.5})
+    longest = max(lasted for lasted, _ in seconds)
     said = f"tries {[(through, round(took, 1)) for through, took in at_the_trim]}; {len(reads)} reads, the longest {longest:.1f} s, refused: {refused}"
     assert len(at_the_trim) >= 2 and not any(through for through, _ in at_the_trim), said
     assert reads and not refused, said
@@ -1661,10 +1676,11 @@ def test_so_many_reads_at_once_and_the_next_is_told_to_come_back(tmp_path: Path,
         one = add(admin, fake.url)
         seen(admin, one)
         kept: History = admin.core.history  # type: ignore[attr-defined]
-        reads, hold = kept.read, threading.Event()
+        reads, hold, reading = kept.read, threading.Event(), threading.Event()
 
         def slowly(*given: Any, **more: Any) -> dict[str, Any]:
-            hold.wait(5)
+            reading.set()
+            hold.wait(60)
             return reads(*given, **more)
 
         monkeypatch.setattr(kept, "read", slowly)
@@ -1673,11 +1689,10 @@ def test_so_many_reads_at_once_and_the_next_is_told_to_come_back(tmp_path: Path,
         answers: list[int] = []
         first = threading.Thread(target=lambda: answers.append(admin.get(hist(one)).status_code))
         first.start()
-        wait_until(lambda: not kept._waiting.unfinished_tasks and hold is not None, "")  # (a moment for the first to get its thread)
-        time.sleep(0.3)
+        assert reading.wait(60)  # (the first has its turn: on a busy computer the second had it, 1 of 30)
         second = other.get(hist(one))
         hold.set()
-        first.join(10)
+        first.join(60)
         assert answers == [200] and (second.status_code, second.json()["code"]) == (503, "busy") and second.headers["Retry-After"] == "2"
         assert admin.get(hist(one)).status_code == 200  # the moment over, it is answered again
 

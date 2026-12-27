@@ -40,10 +40,11 @@ LINE_CODES = (
 
 
 def test_the_file_holds_what_it_is_for_and_nothing_else() -> None:
-    assert list(WORDS) == ["states", "server_states", "codes", "refusals", "kinds", "can"]
+    assert list(WORDS) == ["states", "server_states", "code_states", "codes", "refusals", "kinds", "can"]
     assert tuple(WORDS["states"]) == STATES
     assert set(WORDS["server_states"]) <= set(STATES)
-    for part in ("states", "server_states", "kinds", "can"):
+    assert set(WORDS["code_states"]) <= set(WORDS["codes"])  # (a trouble with a label of its own, in place of its state's)
+    for part in ("states", "server_states", "code_states", "kinds", "can"):
         assert all(isinstance(label, str) and label.strip() for label in WORDS[part].values()), part
     assert set(WORDS["codes"].values()) <= set(STATES)
     for code, statuses in WORDS["refusals"].items():

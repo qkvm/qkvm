@@ -18,6 +18,7 @@ import json
 import os
 import secrets
 import struct
+import threading
 import time
 import zlib
 from collections import deque
@@ -36,6 +37,7 @@ from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from starlette.requests import ClientDisconnect
 
+from qkvm import totp
 from tests import ServerThread, local_socket
 
 
@@ -48,8 +50,23 @@ class FakeState:
     # Set: its web server sends every request on to this address with 301, the path after it (nginx in front of kvmd, once
     # HTTPS is its only way in: the owner's Comet Pro on a new GLKVM firmware, 2026-11-15, at its plain address)
     https_at: str = ""
+    https_for: str = ""  # ...of the requests whose path begins so alone (a web server with a rule for one path)
     picture: bytes = b""  # set: sent as the picture, whatever it is
     login_status: int = 200  # another number: signing in fails with it, whatever the password
+    # Set (a key in base32): two-factor login is on, as kvmd has it (its public source, 2026-12-22): the six digits stand right
+    # behind the password in `passwd`, the last, this and the next step's are taken, a code is taken again as often as it comes
+    # within that time, and a code that is wrong or missing is answered as a wrong password is, with not a word of a code.
+    totp_secret: str = ""
+    offered: list[str] = field(default_factory=list)  # every `passwd` that was sent to it, in order
+    session_lasts: float = 0.0  # kvmd/auth/expire: seconds a session lasts, looked at when it is next used; 0: no limit
+    # GL.iNet's kvmd alone: after so many sign-ins refused, 429 with `remaining_time` for that long (0: never, as stock kvmd)
+    locks_out_after: int = 0
+    lockout_left: Any = 600
+    refused: int = 0
+    two_step: bool = False  # GL.iNet's "two-step login": 200 with `two_step_required` and no session, until its own screen says yes
+    signed_out: int = 0  # how often it was asked to sign out
+    forbids: set[str] = field(default_factory=set)  # paths it answers 403 whoever asks, with a session that holds
+    check_status: int = 200  # another number: /api/auth/check is answered with it (502: its web server, while kvmd restarts)
     width: int = 1920  # what the connected computer outputs
     height: int = 1080
     idle_until_viewer: bool = False  # like kvmd: snapshots fail with 503 until a websocket client connects
@@ -159,17 +176,20 @@ class FakeState:
     token_reply: str | None = None  # a session token of the device's choosing, instead of a sound one
     stall: float = 0.0  # seconds every request is left unanswered for; set back to 0 to let them go
     slow_snapshot: float = 0.0  # seconds a snapshot takes
-    # Set: the next pictures asked for are each held this many seconds more (one value a picture, in turn), and are the
-    # picture as it was when it was asked: a viewer's picture that a slow line hands back late.
-    snapshot_holds: list[float] = field(default_factory=list)
+    # Set: the next pictures asked for are each held this many seconds more, or until the event is set (one value a picture, in
+    # turn), and are the picture as it was when it was asked: a viewer's picture that a slow line hands back late.
+    snapshot_holds: list[float | threading.Event] = field(default_factory=list)
     snapshots_at: list[float] = field(default_factory=list)  # (time.monotonic()) when each request for a picture came
-    slow_login: float = 0.0  # seconds a login takes
+    slow_login: float = 0.0  # seconds a login takes (one under way ends as this is set to nothing)
     slow_action: float = 0.0  # seconds a power button takes to be answered
     slow: dict[str, float] = field(default_factory=dict)  # path -> seconds that one takes
     requests: int = 0  # how many requests arrived, answered or not
     asked: deque[str] = field(default_factory=lambda: deque(maxlen=4096))  # the last of them, as "GET /api/info"
     model: object = "RM10"  # what it claims to be
+    firmware: object = "V0.98.3 release7"  # and the version of its firmware (GLKVM; in the shape it says it, made up)
     version_fails: int = 0  # so many times its firmware's version is answered with a 500 first (GLKVM)
+    version_gone: int = 0  # so many times its firmware's version is answered with a 404 first (GLKVM)
+    kvmd_too: bool = False  # it says kvmd's own version and its platform in /api/info, as every kvmd does (GLKVM's says 4.82)
     version_moved: str = ""  # set: its firmware's version answers with a redirect to this (GLKVM)
     wol: list[dict[str, str]] = field(default_factory=list)
     # A multi-port KVM (Comet X): one colour per input, None for an input with nothing plugged in.
@@ -192,6 +212,7 @@ class FakeState:
     # real Comet, after the computer behind it came on.
     forgets_keyboard: bool = False
     tokens: set[str] = field(default_factory=set)
+    token_since: dict[str, float] = field(default_factory=dict)  # when each was given (time.monotonic())
     logins: int = 0
     viewers: int = 0  # /api/ws connections open right now: those that hold its streamer, and the lines for keys (stream=0)
     streams: int = 0  # ...of which hold its streamer
@@ -405,18 +426,28 @@ def make_fake_kvm(state: FakeState) -> FastAPI:
         while still_wanted() and time.monotonic() < until:
             await asyncio.sleep(0.02)
 
+    def session_of(token: str | None) -> bool:
+        """Whether that session is one of its own: one past the KVM's limit is dropped as it is next used, as kvmd does it."""
+        if token in state.tokens and state.session_lasts and time.monotonic() - state.token_since[token] >= state.session_lasts:
+            state.tokens.discard(token)
+        return token in state.tokens
+
     @app.middleware("http")
     async def auth(request: Request, call_next: Any) -> Any:
         state.requests += 1
         state.asked.append(f"{request.method} {request.url.path}")
-        if state.https_at:
+        if state.https_at and request.url.path.startswith(state.https_for):
             return PlainTextResponse("301 Moved Permanently", status_code=301, headers={"Location": state.https_at + request.url.path})
         await pause(state.stall, lambda: state.stall > 0)
         await pause(state.slow.get(request.url.path, 0), lambda: request.url.path in state.slow)
+        if request.url.path == "/api/auth/check" and state.check_status != 200:
+            return PlainTextResponse("Bad Gateway", status_code=state.check_status)
         if state.stock:
             return await stock_auth(request, call_next)
-        if request.url.path != "/api/auth/login" and request.cookies.get("auth_token") not in state.tokens:
+        if request.url.path != "/api/auth/login" and not session_of(request.cookies.get("auth_token")):
             return error("UnauthorizedError", 401)
+        if request.url.path in state.forbids:
+            return error("ForbiddenError", 403, "Forbidden")
         return await call_next(request)
 
     async def stock_auth(request: Request, call_next: Any) -> Any:
@@ -439,31 +470,53 @@ def make_fake_kvm(state: FakeState) -> FastAPI:
                 return error("ForbiddenError", 403, "Forbidden")
             return await call_next(request)
         if token := request.cookies.get("auth_token"):
-            return await call_next(request) if token in state.tokens else error("ForbiddenError", 403, "Forbidden")
+            return await call_next(request) if session_of(token) and path not in state.forbids else error("ForbiddenError", 403, "Forbidden")
         return error("UnauthorizedError", 401, "Unauthorized")
 
     @app.post("/api/auth/login")
     async def login(request: Request) -> Any:
         form = parse_qs((await request.body()).decode())
         state.logins += 1
-        await pause(state.slow_login)
+        state.offered.append((form.get("passwd") or [""])[0])
+        await pause(state.slow_login, lambda: state.slow_login > 0)
+        if state.locks_out_after and state.refused >= state.locks_out_after:
+            said = {"error": "RateLimitError", "error_msg": "Too many failed attempts", "remaining_time": state.lockout_left}
+            return Response(json.dumps({"ok": False, "result": said}), status_code=429, media_type="application/json")  # (NaN too)
         if state.login_status != 200:  # something is wrong with it, and not with the password
             return error("ServerError", state.login_status)
-        if form.get("user") != ["admin"] or form.get("passwd") != [state.password]:
+        passwd, coded = state.offered[-1], True
+        if state.totp_secret:
+            passwd, code = passwd[:-6], passwd[-6:]
+            coded = totp.matching_step(state.totp_secret, code) is not None
+        if form.get("user") != ["admin"] or passwd != state.password or not coded:
+            state.refused += 1
             return error("ForbiddenError", 403)
+        if state.two_step:
+            return ok({"two_step_required": True, "two_step_token": secrets.token_hex(32), "expires_in": 120})
         if state.stock:
             # Stock kvmd hands its session out as a cookie only, and the token is 64 hexadecimal digits.
             token = secrets.token_hex(32) if state.token_reply is None else state.token_reply
             state.tokens.add(token)
+            state.token_since[token] = time.monotonic()
             reply = JSONResponse(ok())
             reply.headers["Set-Cookie"] = f"auth_token={token}; HttpOnly; Path=/; SameSite=Strict"
             return reply
         token = secrets.token_hex(16) if state.token_reply is None else state.token_reply
         state.tokens.add(token)
+        state.token_since[token] = time.monotonic()
         return ok({"token": token})
 
     @app.get("/api/auth/check")
     async def auth_check() -> Any:
+        return ok()
+
+    @app.post("/api/auth/logout")
+    async def logout(request: Request) -> Any:
+        """Stock kvmd ends every session of the user who signs out, GL.iNet's the one."""
+        state.signed_out += 1
+        if state.stock:
+            state.tokens.clear()
+        state.tokens.discard(request.cookies.get("auth_token", ""))
         return ok()
 
     @app.get("/api/streamer/snapshot")
@@ -472,7 +525,10 @@ def make_fake_kvm(state: FakeState) -> FastAPI:
         state.snapshot_queries.append(query)
         state.snapshots_at.append(time.monotonic())
         picture, held = state.picture, state.snapshot_holds.pop(0) if state.snapshot_holds else None
-        await pause(state.slow_snapshot + (held or 0.0))
+        if isinstance(held, threading.Event):
+            await pause(60.0, lambda: not held.is_set())
+        else:
+            await pause(state.slow_snapshot + (held or 0.0))
         if held is None:
             picture = state.picture  # (as it is when it is answered; a held one is as it was when asked)
         if state.idle_until_viewer and not streaming():
@@ -518,6 +574,8 @@ def make_fake_kvm(state: FakeState) -> FastAPI:
                 "meta": {"server": {"host": state.server_host}}, "node": {"host": "0c0054417824"},
                 "system": {"kvmd": {"version": state.kvmd_version}, "streamer": {"app": "ustreamer", "version": "6.67"}},
             })  # fmt: skip
+        if state.kvmd_too:
+            return ok({"health": health, "hw": {"platform": state.platform}, "system": {"kvmd": {"version": "4.82"}}})
         return ok({"health": health})
 
     @app.get("/api/hid")
@@ -602,10 +660,13 @@ def make_fake_kvm(state: FakeState) -> FastAPI:
     async def version() -> Any:
         if state.version_moved:  # sends whoever asks on, to what may be no address at all
             return Response(status_code=302, headers={"Location": state.version_moved})
+        if state.version_gone > 0:
+            state.version_gone -= 1
+            return error("NotFoundError", 404)
         if state.version_fails > 0:  # one of its moments
             state.version_fails -= 1
             return error("ServerError", 500)
-        return ok({"model": state.model, "version": "V0.98.3 release7"})  # (in the shape GL.iNet's firmware says it; made up)
+        return ok({"model": state.model, "version": state.firmware})
 
     @app.get("/api/system/get_hostname")
     async def hostname() -> Any:
@@ -969,7 +1030,7 @@ def make_fake_kvm(state: FakeState) -> FastAPI:
         if state.ws_moved:  # "not here, over there": which a device has no business saying
             await websocket.send_denial_response(Response(status_code=302, headers={"Location": state.ws_moved}))
             return
-        if websocket.cookies.get("auth_token") not in state.tokens:
+        if not session_of(websocket.cookies.get("auth_token")):
             await websocket.close(code=1008)
             return
         await websocket.accept()
@@ -1069,7 +1130,7 @@ def make_fake_kvm(state: FakeState) -> FastAPI:
             # kvmd-media, which its test environment does not start, is not there behind it.
             await websocket.send_denial_response(Response(status_code=502 if state.stock else 404))
             return
-        if websocket.cookies.get("auth_token") not in state.tokens:
+        if not session_of(websocket.cookies.get("auth_token")):
             await websocket.send_denial_response(Response(status_code=401))
             return
         await websocket.accept()

@@ -594,6 +594,7 @@ class ProxmoxGuest(Device):
             found = Address("", None, None)
         self._origin, self._node, self._vmid = found.origin, found.node, found.vmid
         self._console = ProxmoxConsole(spec, self)
+        self.hands = self._console.hands  # (see VncDevice.hands)
         self._login_lock = asyncio.Lock()
         self._signed_in = False  # the token was taken, and has not been refused since
         self._version: str | None = None  # Proxmox's own, as it said it at the sign-in
@@ -1072,7 +1073,7 @@ class ProxmoxGuest(Device):
     async def input_ready(self) -> None:
         await self._screen_allowed()
         self._console._looking()  # (somebody is at its keyboard: the console is not let go of for nobody)
-        await self._console.ready(LIVE_WAIT)
+        await self._console.taking_input(LIVE_WAIT)
 
     def screen_size(self) -> tuple[int, int] | None:
         return self._console.size()

@@ -20,7 +20,9 @@ pytest.importorskip("playwright.sync_api", reason="the browser tests need Playwr
 
 from playwright.sync_api import Browser, expect
 
+from qkvm import store
 from tests.fake_kvm import FakeKvm, FakeState
+from tests.test_an_activity_log_behind_its_disk import Disk, disk  # noqa: F401  (a fixture, by name)
 from tests.test_in_a_browser import CSRF, a_wall, browser, fast, looking, settings, sign_in, tile, told, top  # noqa: F401  (fixtures, by name)
 
 OLGA = "a password for olga, long enough"
@@ -137,6 +139,60 @@ def test_the_activity_section_says_which_port_keys_were_for_or_that_they_went_as
     finally:
         switch.stop()
         desk.stop()
+
+
+def test_the_page_says_what_is_not_in_the_log_yet_and_what_never_will_be(
+    tmp_path: Path, browser: Browser, disk: Disk, monkeypatch: pytest.MonkeyPatch  # noqa: F811
+) -> None:
+    room, opened = [True], store.private
+
+    def private(path: Path, mode: str = "w", **how: object) -> object:
+        if not room[0] and Path(path).name == "audit.log" and "a" in mode:
+            raise OSError(28, "No space left on device")
+        return opened(path, mode, **how)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(store, "private", private)
+    monkeypatch.setattr(store, "FLUSH_WITHIN", 1.0)
+    first = FakeKvm(FakeState()).start()
+    try:
+        with a_wall(tmp_path, ("Build server", first)) as (live, _), looking(browser, live) as page:
+            log = live.core.audit
+            sign_in(page, live)
+            tile(page, "Build server").focus()
+            page.keyboard.press("Enter")
+            page.locator("#focus-details > summary").click()
+            done = page.locator("#focus-history .history-done")
+            expect(done).to_contain_text("KVM added")
+            expect(done.locator("[data-short]")).to_have_count(0)
+            # Entries that wait for the disk: said beside the machine's own, and over the whole log, as what is still to come.
+            assert log.flush(60) is None
+            disk.holds(log)
+            for _ in range(2):
+                log.write("device_changed", "")
+            expect(done.locator("[data-short]")).to_have_text(re.compile(r"^\d+ entries of the log not written yet$"), timeout=30_000)
+            done.get_by_role("button", name="All of it").click()
+            pane = top(page).locator("[role=tabpanel]")
+            said = pane.locator(".note", has_text="since")
+            expect(said).to_have_text(re.compile(r"^\d+ entries since .+ are not written yet: the disk or the computer is slow just now\. Look again in a moment\.$"))
+            expect(said).to_have_class("note warn")
+            top(page).get_by_role("button", name="Download CSV").click()
+            told(page, "A download would be without them: try again in a moment.")
+            # They are written, and nothing is said any more. Then two that a full disk refuses: missing for good, and said so.
+            disk.goes_on.set()
+            assert log.flush(60) is None
+            pane.locator("select[aria-label='What kind']").select_option("change")
+            expect(said).to_be_hidden()
+            room[0] = False
+            for _ in range(2):
+                log.write("device_changed", "")
+            pane.locator("select[aria-label='What kind']").select_option("")
+            expect(said).to_have_text(re.compile(r"^\d+ entries are missing from this log since .+: it could not be written \(No space left on device\)\. "))
+            expect(said).to_have_class("note bad")
+            with page.expect_download() as download:
+                top(page).get_by_role("button", name="Download CSV").click()
+            assert download.value.suggested_filename == "qkvm-activity-incomplete.csv"
+    finally:
+        first.stop()
 
 
 def test_what_was_done_to_a_machine_counts_its_ages_on_and_shows_a_new_entry_within_seconds(tmp_path: Path, browser: Browser) -> None:  # noqa: F811

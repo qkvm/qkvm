@@ -67,9 +67,10 @@ async def shown(device: jetkvm.JetKvmDevice, seconds: float) -> None:
 NO_ANSWER = "did not answer the request for video"
 
 
-async def first_came_to_nothing(device: jetkvm.JetKvmDevice, seconds: float = 30.0) -> None:
+async def first_came_to_nothing(device: jetkvm.JetKvmDevice, seconds: float = 120.0) -> None:
     """A tile on screen until its JetKVM's first video connection came to nothing (its look says why). Starting one takes its
-    time: the decoder's process is made first, seconds on a busy computer."""
+    time: the decoder's process is made first, and one that did not answer within its own fifteen seconds (a Windows test VM
+    with every processor busy) is tried again after a pause. Two minutes, room only, as every wait for a worker here."""
     until = time.monotonic() + seconds
     while NO_ANSWER not in str(((await device._read_status()).get("error") or {}).get("message")):
         assert time.monotonic() < until, "the first video connection never came to nothing"
@@ -447,7 +448,7 @@ def test_a_tile_offers_none_by_itself_while_the_jetkvms_own_page_has_its_viewer(
 
 
 @pytest.mark.parametrize("asked", ["a key", "the live view"])
-def test_a_key_or_the_live_view_offers_again_after_one_that_came_to_nothing(monkeypatch: pytest.MonkeyPatch, asked: str) -> None:
+def test_a_key_or_the_live_view_offers_again_after_one_that_came_to_nothing(monkeypatch: pytest.MonkeyPatch, asked: str, a_video_worker_first: None) -> None:
     state = JetState(answers_offers=False)
     jet = FakeJetKvm(state).start()
 
@@ -463,7 +464,7 @@ def test_a_key_or_the_live_view_offers_again_after_one_that_came_to_nothing(monk
                 await device.act("keys", keys="Enter")
                 assert state.typed == [(0, [0x28])]
             else:
-                deadline = time.monotonic() + 20
+                deadline = time.monotonic() + 120  # (room only)
                 while (await device.live_frame())[0] is None:
                     assert time.monotonic() < deadline, "the live view never got a picture"
                     await asyncio.sleep(0.05)
@@ -477,13 +478,13 @@ def test_a_key_or_the_live_view_offers_again_after_one_that_came_to_nothing(monk
         jet.stop()
 
 
-def test_the_wall_says_so_on_the_tile_and_its_enlarged_view_offers_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_wall_says_so_on_the_tile_and_its_enlarged_view_offers_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, a_video_worker_first: None) -> None:
     state = JetState(answers_offers=False)
     jet = FakeJetKvm(state).start()
     try:
         with wall(tmp_path / "wall") as client:
             device = add(client, jet.url)
-            wait_until(lambda: (client.get(snap(device)), NO_ANSWER in str(client.get("/api/v1/status").json()[device]["error"]))[1], "the first video connection never came to nothing", 30)
+            wait_until(lambda: (client.get(snap(device)), NO_ANSWER in str(client.get("/api/v1/status").json()[device]["error"]))[1], "the first video connection never came to nothing", 120)
             until = time.monotonic() + 4
             while time.monotonic() < until:
                 client.get("/api/v1/status")
@@ -493,13 +494,13 @@ def test_the_wall_says_so_on_the_tile_and_its_enlarged_view_offers_again(tmp_pat
             said = client.get("/api/v1/status").json()[device]
             assert said["state"] == "error" and "open it large" in said["error"]["message"], said
             comes_about(state, monkeypatch)
-            wait_until(lambda: client.get(snap(device), params={"big": 1}).status_code == 200, "the enlarged view never got a picture", 20)
+            wait_until(lambda: client.get(snap(device), params={"big": 1}).status_code == 200, "the enlarged view never got a picture", 120)
             assert len(state.video_offers) == 2
     finally:
         jet.stop()
 
 
-def test_while_a_tile_offers_no_other_its_look_and_the_alerts_say_the_same_of_the_jetkvm() -> None:
+def test_while_a_tile_offers_no_other_its_look_and_the_alerts_say_the_same_of_the_jetkvm(a_video_worker_first: None) -> None:
     # (Pulled back from 0.3.0.) Each look at the tile said "offline" (the code of its failure) while the look the alerts and the
     # history take, which makes no connection, found the JetKVM answering and said "online": the history went from one to
     # the other at every look, and no alert said a thing. The JetKVM answers and its picture does not come about: each says
@@ -534,7 +535,7 @@ def test_while_a_tile_offers_no_other_its_look_and_the_alerts_say_the_same_of_th
             jet.stop()
 
 
-def test_a_look_that_waited_for_the_connection_that_came_to_nothing_says_what_the_looks_after_it_say(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_look_that_waited_for_the_connection_that_came_to_nothing_says_what_the_looks_after_it_say(monkeypatch: pytest.MonkeyPatch, a_video_worker_first: None) -> None:
     # (0.2.2, a loaded Windows runner: the history of the test below went error, offline, error within a fifth of a second.) A
     # tile's look that came while the first video connection was being made waited for it. That connection came to nothing,
     # and the look said how it ended ("timeout": "offline") of a JetKVM that answers, where every look after it says that it
@@ -545,13 +546,13 @@ def test_a_look_that_waited_for_the_connection_that_came_to_nothing_says_what_th
     async def run() -> None:
         device = jetkvm.JetKvmDevice(DeviceSpec("j9", "jet", jet.url, "", "secret", kind="jetkvm"))
         try:
-            try:
-                await device.snapshot(640)  # (the tile's picture: it offers the connection)
-            except KvmError:
-                pass
-            until = time.monotonic() + 30  # (the decoder's process is made first: seconds on a busy computer)
+            # (The tile's picture offers the connection. Asked again until it did, as a tile asks: the decoder's process is made
+            # first, and one that took too long to start offered nothing. Two minutes, room only.)
+            until = time.monotonic() + 120
             while not state.video_offers:
                 assert time.monotonic() < until, "no video connection was offered"
+                with contextlib.suppress(KvmError):
+                    await device.snapshot(640)
                 await asyncio.sleep(0.01)
             await asyncio.sleep(0.2)  # (the offer's answer is waited for from now on, a second here)
             monkeypatch.setattr(jetkvm, "CONNECT_TIMEOUT", 5.0)  # (and the look waits longer than that)
@@ -570,7 +571,7 @@ def test_a_look_that_waited_for_the_connection_that_came_to_nothing_says_what_th
         jet.stop()
 
 
-def test_while_a_tile_offers_no_other_the_history_keeps_one_state_of_the_jetkvm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_while_a_tile_offers_no_other_the_history_keeps_one_state_of_the_jetkvm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, a_video_worker_first: None) -> None:
     # (The same, on a wall: the history keeps what every look at the tile says and what its own look says, once a second here.)
     from qkvm import server
 
@@ -580,7 +581,7 @@ def test_while_a_tile_offers_no_other_the_history_keeps_one_state_of_the_jetkvm(
     try:
         with wall(tmp_path / "wall") as client:
             device = add(client, jet.url)
-            wait_until(lambda: (client.get(snap(device)), NO_ANSWER in str(client.get("/api/v1/status").json()[device]["error"]))[1], "the first video connection never came to nothing", 30)
+            wait_until(lambda: (client.get(snap(device)), NO_ANSWER in str(client.get("/api/v1/status").json()[device]["error"]))[1], "the first video connection never came to nothing", 120)
             since = time.time()
             until = time.monotonic() + 3
             while time.monotonic() < until:
@@ -597,7 +598,7 @@ def test_while_a_tile_offers_no_other_the_history_keeps_one_state_of_the_jetkvm(
 
 
 @pytest.mark.parametrize("slow", ["past its own time", "past the connection's", "nearly the connection's"])
-def test_a_connection_whose_video_worker_is_slow_to_start_is_not_the_jetkvm_going_offline(monkeypatch: pytest.MonkeyPatch, slow: str) -> None:
+def test_a_connection_whose_video_worker_is_slow_to_start_is_not_the_jetkvm_going_offline(monkeypatch: pytest.MonkeyPatch, slow: str, a_video_worker_first: None) -> None:
     # (Found for 0.4.0 on the Windows test VM running 16 test files at a time, where a video worker took up to 18 s to start.)
     # A connection starts its video worker before anything is asked of the JetKVM. One that took longer than its own start is
     # given ("not yet": a computer under load; the next look tries again) ended the connection; one that took longer than the
@@ -627,7 +628,7 @@ def test_a_connection_whose_video_worker_is_slow_to_start_is_not_the_jetkvm_goin
                     time.sleep(max(0.0, jetkvm.CONNECT_TIMEOUT - 0.01 - (time.monotonic() - began)))
                     starts.append("started")
                     return
-                released.wait(30)
+                released.wait(300)
             super().__init__(*args, **kwargs)
             starts.append("started")
 
@@ -647,19 +648,30 @@ def test_a_connection_whose_video_worker_is_slow_to_start_is_not_the_jetkvm_goin
             await asyncio.sleep(0.05)
 
         try:
-            until = time.monotonic() + 60  # (room only: a busy computer's first worker)
+            until = time.monotonic() + 120  # (room only: a busy computer's first worker)
             while (await device.status())["state"] != "online":
                 assert time.monotonic() < until, "the JetKVM was never online"
                 await asyncio.sleep(0.05)
             slow_left[0] = 1
-            if slow == "past the connection's":
-                monkeypatch.setattr(jetkvm, "CONNECT_TIMEOUT", 0.5)
-            elif slow == "nearly the connection's":
+            if slow == "nearly the connection's":
                 monkeypatch.setattr(jetkvm, "CONNECT_TIMEOUT", 3.0)  # (and the JetKVM is to have all of it from then)
             assert device._session is not None
             device._make_anew(device._session, "a key it was sent was not answered in time")  # (the next one's worker is slow)
             if slow == "past the connection's":
-                until = time.monotonic() + 3  # (the looks' waits for the connection run out again and again meanwhile)
+                # The slow start first: the connection before it has to end, and that took more than three seconds on a busy
+                # computer. Then a look whose time ran out over it. (Two minutes for each, room only.)
+                until = time.monotonic() + 120
+                while starts[-1:] != ["slow"]:
+                    assert time.monotonic() < until, f"the next connection never began to start its video worker: {starts}"
+                    with contextlib.suppress(KvmError):
+                        await device.snapshot(640)  # (a tile's picture begins a connection, and waits for nothing)
+                    await asyncio.sleep(0.05)
+                monkeypatch.setattr(jetkvm, "CONNECT_TIMEOUT", 0.5)
+                until = time.monotonic() + 120
+                while {state for state, _ in said} <= {"online"} and (device._session is None or device._session.not_yet is None):
+                    assert time.monotonic() < until, f"no look's wait for the connection ever ran out: {said}"
+                    await look()
+                until = time.monotonic() + 3  # (the looks' waits for it run out again and again meanwhile)
                 while time.monotonic() < until:
                     await look()
                 assert starts[-1:] == ["slow"], starts
@@ -667,7 +679,7 @@ def test_a_connection_whose_video_worker_is_slow_to_start_is_not_the_jetkvm_goin
                 for _ in range(20):  # (a wait begun before runs out first)
                     await look()
                 released.set()
-            until = time.monotonic() + 60  # (room only)
+            until = time.monotonic() + 120  # (room only)
             while state.sessions < 2 or device._session is None or not device._session.live:
                 assert time.monotonic() < until, f"no connection again once a worker started: {said}, {starts}"
                 await look()

@@ -26,7 +26,7 @@ import _winapi
 from qkvm import _video_windows as windows
 from qkvm import _video_worker, video
 
-OWN = f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{windows.user_sid_text()})(A;OICI;GRGX;;;S-1-15-2-1)"  # (runtime_acl's)
+OWN = f"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{windows.user_sid_text()})(A;OICI;GRGX;;;S-1-15-2-1)"  # (a runtime's)
 # What tells a runtime's rights from any others', each a folder that is this account's own all the same.
 OTHERS_RIGHTS = {
     "as the temporary folder gives them": None,
@@ -281,6 +281,51 @@ def this_run_s(temporary: Path, installed: Path, monkeypatch: pytest.MonkeyPatch
     yield windows.bundle(installed, Path(_video_worker.__file__))
 
 
+def test_a_runtime_has_its_rights_from_its_first_instant(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """They came half a millisecond after it: until then it had what Python gives a new temporary folder, which is, in older
+    ones, what the temporary folder gives: where accounts share that, another could put a file in it. A real second process
+    looks through the temporary folder as fast as it can, and keeps the rights each new folder has as it first sees it."""
+    temporary, base, package = tmp_path / "shared", tmp_path / "base", tmp_path / "installed"
+    for folder in (temporary, base / "DLLs", base / "Lib", package / "av", package / "av.libs"):
+        folder.mkdir(parents=True)
+    (base / "python.exe").write_bytes(b"MZ")
+    give(temporary, OWN + "(A;CI;0x1200AF;;;BU)")  # (in which others may make files and folders)
+    script = (
+        "import ctypes, os, sys\nadvapi = ctypes.WinDLL('advapi32')\nseen, top = {}, sys.argv[1]\n"
+        "advapi.GetFileSecurityW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p]\n"
+        "print('looking', flush=True)\n"
+        "while not os.path.exists(os.path.join(top, 'enough')):\n"
+        "    for name in os.listdir(top):\n"
+        "        if name not in seen:\n"
+        "            data, needed = ctypes.create_string_buffer(4096), ctypes.c_uint32()\n"
+        "            if advapi.GetFileSecurityW(os.path.join(top, name), 4, data, 4096, ctypes.byref(needed)):\n"
+        "                seen[name] = data.raw[:needed.value].hex()\n"
+        "print(*(name + '=' + rights for name, rights in seen.items() if name != 'enough'), sep='\\n', flush=True)\n"
+    )
+    watching = subprocess.Popen([sys.executable, "-I", "-c", script, str(temporary)], stdout=subprocess.PIPE, text=True)
+    assert watching.stdout is not None and watching.stdout.readline().strip() == "looking"
+    monkeypatch.setattr(tempfile, "tempdir", str(temporary))
+    monkeypatch.setattr(sys, "base_prefix", str(base))
+    made = []
+    for _ in range(40):
+        monkeypatch.setattr(windows, "_bundle", None)
+        made.append(windows.bundle(package, Path(_video_worker.__file__)))
+    (temporary / "enough").write_bytes(b"")
+    first = dict(line.split("=") for line in watching.communicate(timeout=60)[0].splitlines())
+
+    def rights(folder: Path) -> str:
+        data, needed = ctypes.create_string_buffer(4096), ctypes.c_uint32()
+        asking = windows.api(windows.advapi, "GetFileSecurityW", [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p])
+        windows.checked(asking(str(folder), 4, data, 4096, ctypes.byref(needed)))
+        return data.raw[: needed.value].hex()
+
+    assert sorted(first) == sorted(root.name for root in made)
+    assert [name for name, had in first.items() if had != rights(temporary / name)] == []
+    for root in made:
+        with windows.surely_own(root) as own:
+            assert own, root
+
+
 def test_this_run_s_runtime_is_removed_as_it_ends(this_run_s: Path) -> None:
     with open(this_run_s / "python.exe", "rb"), pytest.raises(OSError):  # (a worker that is still ending: the caller lets it be)
         windows.cleanup_runtime()
@@ -314,3 +359,125 @@ def test_nothing_can_be_put_in_its_place_while_it_is_removed_as_the_run_ends(thi
     with contextlib.suppress(OSError):
         windows.cleanup_runtime()
     assert asked == ["refused 32"] and (elsewhere / "x").exists() and not this_run_s.exists()
+
+
+# --- a temporary folder on a drive that keeps no rights ----------------------------------------------------------------
+
+THE_WORLDS = "D:(A;OICI;FA;;;WD)"  # (what Windows answers for each file and folder of a FAT or exFAT drive)
+KEEPS_RIGHTS, HAS_LINKS = 0x8, 0x80
+A_DISK, A_NETWORK, A_RAM_DISK, REMOTE = 0x7, 0x14, 0x24, 0x10  # (kinds of device, and the mark of one that is another computer's)
+
+
+@pytest.fixture
+def drive(monkeypatch: pytest.MonkeyPatch) -> Callable[..., None]:
+    """What the drive says of itself, and Windows of the device it is on, is stood in for (no FAT or exFAT drive here); all
+    the rest is real."""
+
+    def says(system: str, flags: int, device: tuple[int, int] = (A_DISK, 0x220020)) -> None:
+        def on(handle: Any, status: Any, about: Any, size: int, kind: int) -> int:
+            assert (size, kind) == (8, 4)
+            about[0], about[1] = device
+            return 0
+
+        monkeypatch.setattr(windows, "volume_device", on, raising=False)
+
+        def answer(handle: Any, name: Any, size: int, serial: Any, longest: Any, said: Any, called: Any, length: int) -> int:
+            said._obj.value, called.value = flags, system
+            return 1
+
+        monkeypatch.setattr(windows, "volume_information", answer)
+
+    return says
+
+
+def as_on_fat(root: Path) -> None:
+    for path in (root, *(path for path in root.rglob("*") if path.is_dir())):
+        give(path, THE_WORLDS)
+
+
+@pytest.mark.parametrize("system", ["FAT", "FAT32", "exFAT"])
+def test_on_a_drive_that_keeps_no_rights_this_run_s_runtime_is_removed_as_it_ends(system: str, this_run_s: Path, drive: Callable[..., None]) -> None:
+    """It is nobody's there, as all is: each run left its 120 MB. Nor can anything there be a link that leads elsewhere."""
+    as_on_fat(this_run_s)
+    drive(system, 0x206)
+    assert windows.cleanup_runtime() is True
+    assert not this_run_s.exists()
+
+
+def test_and_what_earlier_runs_left_there_is_swept(temporary: Path, drive: Callable[..., None]) -> None:
+    ended, begun = left(temporary, "ended"), left(temporary, "begun" + video.RUNTIME_REMOVING)
+    held = left(temporary, "held")
+    for root in (ended, begun, held):
+        as_on_fat(root)
+    drive("exFAT", 0x206)
+    with open(held / video.RUNTIME_HELD, "rb"):  # (a running qKVM's)
+        assert sorted(video.sweep_runtimes(temporary)) == sorted([ended, begun])
+    assert list(temporary.iterdir()) == [held]
+
+
+@pytest.mark.parametrize(
+    ("system", "flags"),
+    [("NTFS", KEEPS_RIGHTS | HAS_LINKS), ("exFAT", KEEPS_RIGHTS), ("exFAT", HAS_LINKS), ("a system of another maker's", 0), ("", 0)],
+    ids=["NTFS", "rights after all", "links after all", "another system", "no name"],
+)
+def test_on_any_other_drive_the_world_s_rights_are_not_a_runtime_s(system: str, flags: int, temporary: Path, drive: Callable[..., None]) -> None:
+    root = left(temporary, "one")
+    as_on_fat(root)
+    before = all_in(root)
+    drive(system, flags)
+    assert video.sweep_runtimes(temporary) == [] and all_in(root) == before
+
+
+@pytest.mark.parametrize(
+    "device", [(A_DISK, REMOTE), (A_NETWORK, REMOTE), (A_NETWORK, 0), (0x2, 0), (0, 0)], ids=["a share as a disk", "a share", "a network", "a CD", "nothing told"]
+)
+def test_what_another_computer_calls_itself_is_not_taken_for_a_drive_without_links(device: tuple[int, int], temporary: Path, drive: Callable[..., None]) -> None:
+    """A share, or a drive that remote desktop brings along: its name is what the other side says, which may follow links of its own."""
+    root = left(temporary, "one")
+    as_on_fat(root)
+    before = all_in(root)
+    drive("exFAT", 0x206, device)
+    assert video.sweep_runtimes(temporary) == [] and all_in(root) == before
+
+
+def test_nor_is_a_drive_whose_device_cannot_be_asked(temporary: Path, drive: Callable[..., None], monkeypatch: pytest.MonkeyPatch) -> None:
+    root = left(temporary, "one")
+    as_on_fat(root)
+    drive("exFAT", 0x206)
+
+    def refused(handle: Any, status: Any, about: Any, size: int, kind: int) -> int:
+        about[0], about[1] = A_DISK, 0
+        return -1073741811  # STATUS_INVALID_PARAMETER
+
+    monkeypatch.setattr(windows, "volume_device", refused, raising=False)
+    assert video.sweep_runtimes(temporary) == [] and root.exists()
+
+
+def test_a_ram_disk_is_a_drive_of_this_computer_s(temporary: Path, drive: Callable[..., None]) -> None:
+    root = left(temporary, "one")
+    as_on_fat(root)
+    drive("FAT32", 0x206, (A_RAM_DISK, 0))
+    assert video.sweep_runtimes(temporary) == [root] and not root.exists()
+
+
+def test_a_link_is_none_whatever_the_drive_says_of_itself(temporary: Path, elsewhere: Path, drive: Callable[..., None]) -> None:
+    drive("exFAT", 0)
+    link, root = temporary / "qkvm-video-runtime-link", left(temporary, "one")
+    _winapi.CreateJunction(str(elsewhere), str(link))
+    _winapi.CreateJunction(str(elsewhere), str(root / "in" / "out"))
+    with windows.surely_own(link) as own:
+        assert not own
+    video.sweep_runtimes(temporary)
+    assert (elsewhere / "x").exists() and link.exists()
+
+
+def test_what_this_computer_s_own_drive_says_is_read(temporary: Path) -> None:
+    """The call itself, which is stood in for above: of a drive with rights here, by a handle to one of its folders."""
+    handle = windows._only_own(left(temporary, "one"), protected=True)
+    try:
+        flags, system = ctypes.c_uint32(), ctypes.create_unicode_buffer(64)
+        assert windows.volume_information(handle, None, 0, None, None, ctypes.byref(flags), system, 64)
+        assert system.value and flags.value & KEEPS_RIGHTS and not windows._no_rights_nor_links(handle)
+        assert windows._on_a_disk_of_this_computer_s(handle)
+    finally:
+        windows.close_handle(handle)

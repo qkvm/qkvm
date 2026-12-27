@@ -7,6 +7,7 @@ was text. So what a PC writes is the stand-in's here, and the hostile engine is 
 from __future__ import annotations
 
 import asyncio
+import itertools
 import socket
 import time
 from collections.abc import Awaitable, Callable, Iterator
@@ -19,6 +20,7 @@ from qkvm.amt import AmtDevice, Answered
 from qkvm.amtserial import Kept, SerialConsole
 from qkvm.kvm import REJECTED, DeviceSpec, KvmError
 from tests.fake_amt import OTHER_GUID, OTHER_REALM, AmtState, FakeAmt, FakeRedirection, V6Amt
+from tests.standstills import Standstills
 
 
 @pytest.fixture(autouse=True)
@@ -173,14 +175,13 @@ def test_only_the_newest_is_kept_and_each_byte_is_moved_once_at_the_most() -> No
 def test_an_engine_that_sends_what_no_serial_console_sends_is_said_to(pc: FakeAmt, odd: str, code: str, said: str) -> None:
     pc.state.sol_odd = odd
     console = console_of(pc)
-    lag: list[float] = []
+    turns: list[float] = []
 
     async def run() -> None:
         async def ticking() -> None:  # (the loop has its turn while the console is read)
             while True:
-                before = time.monotonic()
+                turns.append(time.monotonic())
                 await asyncio.sleep(0.01)
-                lag.append(time.monotonic() - before - 0.01)
 
         ticker = asyncio.create_task(ticking())
         try:
@@ -191,8 +192,10 @@ def test_an_engine_that_sends_what_no_serial_console_sends_is_said_to(pc: FakeAm
             ticker.cancel()
         assert (ended.value.code, said in ended.value.message) == (code, True), ended.value.message
 
-    asyncio.run(run())
+    with Standstills() as stood:
+        asyncio.run(run())
     assert len(console.kept._data) <= 2 * amtserial.MOST_KEPT
+    lag = [later - earlier - 0.01 - stood.between(earlier, later) for earlier, later in itertools.pairwise(turns)]  # (less what the computer stood still)
     assert max(lag, default=0.0) < 0.5, max(lag)
 
 

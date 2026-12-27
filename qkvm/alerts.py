@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -17,7 +18,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from . import destinations, egress
+from . import destinations, egress, m365
 from ._folders import private
 
 log = logging.getLogger("qkvm")
@@ -229,6 +230,9 @@ def describe(
     `code`: the code of the error it shows, which tells a changed certificate and a server's critical fault apart.
     """
     alert = _describe(name, address, previous, state, detail, server, off)
+    if state == "auth" and code == "code_needed":  # (nothing was rejected: its session is over, and only a person can begin another)
+        alert.title = f"{name} needs a two-factor code"
+        alert.text = "The KVM answers, and qKVM is not signed in to it any more. Type the code from its authenticator app in qKVM."
     alert.device_id, alert.event = device_id, event_of(state, previous, code)
     return alert
 
@@ -401,7 +405,9 @@ class Courier:
         self._waiting: dict[str, deque[Alert]] = {}
         self._workers: dict[str, asyncio.Task[None]] = {}
         self._dropping: set[str] = set()
+        self._turns = {kind: asyncio.Semaphore(most) for kind, most in destinations.AT_ONCE.items()}
         self.log: dict[str, deque[Delivery]] = {}
+        self._microsoft = m365.Sender()  # (its tokens are in memory only, one of each destination's)
         self.handed = 0  # alerts handed over so far, to any destination: what a switch turned off marks (Alert.handed)
 
     def put(self, destination_id: str, alert: Alert) -> None:
@@ -426,11 +432,21 @@ class Courier:
     def forget(self, destination_id: str) -> None:
         """A destination that is gone: what waits for it goes, its log too, and what is under way for it is let go of."""
         self._waiting.pop(destination_id, None)
+        self._microsoft.forget(destination_id)
         self.log.pop(destination_id, None)
         self._dropping.discard(destination_id)
         task = self._workers.pop(destination_id, None)
         if task is not None and task is not asyncio.current_task():
             task.cancel()
+
+    def forget_tokens(self, destination_id: str | None = None) -> None:
+        """The access token in memory for this destination is forgotten (it was switched off, or changed); None: every one (the
+        wall locks itself). The next mail signs in anew."""
+        self._microsoft.forget(destination_id)
+
+    def tidy(self) -> None:
+        """Access tokens that ended are forgotten."""
+        self._microsoft.tidy()
 
     def _logged(self, destination_id: str, delivery: Delivery) -> None:
         self.log.setdefault(destination_id, deque(maxlen=MOST_LOGGED)).appendleft(delivery)
@@ -470,14 +486,15 @@ class Courier:
             self._dropping.discard(destination_id)
 
     async def attempt(
-        self, target: Target, batch: list[Alert], still: Callable[[], str | None] | None = None, went: list[int] | None = None
+        self, target: Target, batch: list[Alert], still: Callable[[], str | None] | None = None, went: list[int] | None = None, mark: str = ""
     ) -> destinations.Outcome:
         """One attempt at delivering `batch` to a destination: each of its messages, until one does not arrive. `still`: why
         it may not go after all (None where it may), asked right before each message goes; withheld where it says so.
         `went`: how many of its messages arrived, counted on (PagerDuty's first of a change's two): those are not sent again
-        (a retry began at the first, and the resolve that went was sent twice: the outside review of 0.4.0, bugs round 2)."""
+        (a retry began at the first, and the resolve that went was sent twice: the outside review of 0.4.0, bugs round 2).
+        `mark`: what names this delivery to the service, the same at each try (destinations.outgoing)."""
         try:
-            return await self._attempt(target, batch, still, went)
+            return await self._attempt(target, batch, still, went, mark)
         except Exception as ex:
             # An error of qKVM's own: said where a delivery is said (its log, its last error, the activity log), not only in
             # the program's log, and not tried again (the review of 0.4.0's first wave, L2).
@@ -485,7 +502,7 @@ class Courier:
             return destinations.Outcome(False, False, f"Not sent: an error of qKVM's own ({type(ex).__name__}), in its log")
 
     async def _attempt(
-        self, target: Target, batch: list[Alert], still: Callable[[], str | None] | None = None, went: list[int] | None = None
+        self, target: Target, batch: list[Alert], still: Callable[[], str | None] | None = None, went: list[int] | None = None, mark: str = ""
     ) -> destinations.Outcome:
         own = await self._own()
         said = destinations.Outcome(True, False, "Nothing to send")
@@ -499,7 +516,7 @@ class Courier:
                 return False
             return True
 
-        messages = destinations.outgoing(target.kind, target.config, target.secrets, batch, link=target.link, minimal=target.minimal)
+        messages = destinations.outgoing(target.kind, target.config, target.secrets, batch, link=target.link, minimal=target.minimal, mark=mark)
         for message in messages[went[0] if went is not None else 0 :]:
             try:
                 if isinstance(message, destinations.Mail):
@@ -508,10 +525,12 @@ class Courier:
                         own=own.addresses, own_ports=own.ports, still=going,
                     )
                     said = destinations.Outcome(True, False, destinations.scrub(answer, target.secrets))
+                elif isinstance(message, m365.Letter):
+                    taken = await self._microsoft.send(target.id, message, own=own.addresses, own_ports=own.ports, still=going)
+                    said = destinations.letter_outcome(taken, target.secrets)
                 else:
-                    reply = await egress.post(
-                        message.url, message.body, message.headers, private_ok=target.private, own=own.addresses, own_ports=own.ports, still=going
-                    )
+                    async with self._turns.get(target.kind) or contextlib.nullcontext():  # (its time, SEND_TIMEOUT, begins with its turn)
+                        reply = await self._sent(message, private_ok=target.private, own=own.addresses, own_ports=own.ports, still=going)
                     said = destinations.outcome(target.kind, reply, target.secrets)
             except egress.Withheld as ex:
                 said = destinations.Outcome(False, False, why[-1] if why else str(ex), withheld=True)
@@ -524,6 +543,12 @@ class Courier:
             if went is not None:
                 went[0] += 1
         return said
+
+    @staticmethod
+    async def _sent(message: destinations.Post, **rules: Any) -> egress.Reply:
+        if message.method == "POST":
+            return await egress.post(message.url, message.body, message.headers, **rules)
+        return await egress.request(message.method, message.url, message.body, message.headers, **rules)
 
     def _stopped(self, destination_id: str, batch: list[Alert]) -> str | None:
         """Why any of `batch` may not go now (held_back), or None where all of it may."""
@@ -572,6 +597,7 @@ class Courier:
         # new key, which never heard of the trouble, and none to the one that took the resolve (the re-check of the outside
         # review's fixes, N1). Before a message went, an edit drops it anyway (held_back).
         first_receiver: str | None = None
+        mark = destinations.new_mark()
         try:
             while batch:
                 # Asked again before each attempt: a destination removed or changed meanwhile is sent nothing of what waited
@@ -601,10 +627,14 @@ class Courier:
                     return None if went[0] else self._stopped(destination_id, batch)
 
                 attempts += 1
-                said = await self.attempt(target, batch, still, went)
+                said = await self.attempt(target, batch, still, went, mark)
                 if said.withheld:
                     attempts -= 1  # (nothing went: what may not go is sorted from what may at the top, at once)
                     continue
+                if not said.ok:
+                    now = self._target(destination_id)
+                    if isinstance(now, Target) and destinations.receiver(now.kind, now.config, now.secrets) != reached:
+                        continue  # (changed to send elsewhere while this one was asked: no failure of the new one's, dropped at the top)
                 if said.ok or pause is None or not said.again:
                     if not said.ok:
                         log.warning("an alert was not delivered to a destination (%s): %s", destinations.KIND_NAMES.get(target.kind, target.kind), said.said)

@@ -29,7 +29,7 @@ from qkvm.security import proxy_networks
 from tests.fake_oidc import CLIENT, ISSUER, SECRET, FakeIdp
 from tests.test_a_program_signed_in_through_the_browser import shown_code
 from tests.test_hardening import LiveWall
-from tests.test_in_a_browser import PASSWORD, a_wall, browser, fast, looking, settings, sign_in  # noqa: F401  (fixtures, by name)
+from tests.test_in_a_browser import PASSWORD, a_wall, browser, fast, looking, settings, sign_in, wheeled_to  # noqa: F401  (fixtures, by name)
 from tests.test_sign_in_through_an_identity_provider_in_a_browser import ROLES, idp, provider_page  # noqa: F401  (a fixture, by name)
 from tests.test_users import OTHER
 from tests.test_wall import CSRF
@@ -224,6 +224,9 @@ def test_a_browser_signed_in_a_while_ago_types_the_password_again(tmp_path: Path
         expect(password).to_have_value("")
         assert poll()["state"] == "waiting"
 
+        # The notice that it is asked for lies over the button for some seconds. What the page does as a password is wrong is
+        # seen once it has gone: until then the button cannot be pressed, and looking for a way to it scrolls the page.
+        expect(page.locator("#toasts .toast")).to_have_count(0)
         before = where(page)
         code_box(page).fill(begun["code"])
         password.fill("not the password")
@@ -258,6 +261,24 @@ def test_a_program_at_another_address_than_the_page_is_asked_about_plainly(tmp_p
         assert poll()["state"] == "signed_in"
         [said] = [entry for entry in admin.get("/api/v1/audit").json()["entries"] if entry["event"] == "handoff_approved"]
         assert said["wall"] == "https://wall.example.net:8443"
+
+
+@pytest.mark.parametrize(("width", "height"), [(1366, 620), (844, 390)], ids=["a laptop", "a phone on its side"])
+def test_all_that_is_said_of_a_program_can_be_reached_in_a_low_window(tmp_path: Path, browser: Browser, program: Any, monkeypatch: pytest.MonkeyPatch, width: int, height: int) -> None:  # noqa: F811
+    # With all it can ask for the card is higher than these windows. Its top stood over the window's edge, with no way to it:
+    # what is asked, and on a phone the address the program is connected to.
+    monkeypatch.setattr(handoff, "TYPED_WITHIN", 0.0)
+    with a_wall(tmp_path) as (live, _), looking(browser, live, viewport={"width": width, "height": height}) as page:
+        sign_in(page, live)
+        begun, _ = program(live, at="https://wall.example.net:8443")
+        page.goto("about:blank")
+        page.goto(f"{live.url}/#handoff={begun['id']}")
+        expect(known(page)).to_be_visible()
+        expect(card(page).locator("input[type=password]")).to_be_visible()
+        wheeled_to(page, page.get_by_role("button", name="Sign it in"), 40)
+        for what in (card(page).locator("p", has_text="The program is connected to https://wall.example.net:8443"), card(page).locator("h2")):
+            wheeled_to(page, what, -40)
+        wheeled_to(page, page.get_by_role("button", name="Sign it in"), 40)
 
 
 def test_the_page_waits_for_a_program_that_has_not_reported(tmp_path: Path, browser: Browser) -> None:  # noqa: F811

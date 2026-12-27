@@ -880,9 +880,7 @@ def test_shutdown_also_waits_for_a_worker_its_reaper_was_still_waiting_for(monke
     """In a normal stop qKVM closes every device before atexit, so a worker slow to die is already with a daemon
     reaper, which shutdown() ignored and which is cut off at exit, leaving the worker's AppContainer profile behind.
     shutdown() now reaps those too, in place, within the same deadline."""
-    import time
-
-    began = time.monotonic()
+    dying = threading.Event()  # (set half a second into shutdown())
 
     class EndsLater:
         def __init__(self) -> None:
@@ -893,11 +891,8 @@ def test_shutdown_also_waits_for_a_worker_its_reaper_was_still_waiting_for(monke
             pass
 
         def wait(self, timeout: float | None = None) -> int:
-            left = 2.5 - (time.monotonic() - began)  # it ends 2.5 s after the test begins
-            if left > 0 and timeout is not None and timeout < left:
-                time.sleep(timeout)
-                raise subprocess.TimeoutExpired("isolated video worker", timeout)
-            time.sleep(max(0.0, left))
+            if not dying.wait(timeout):
+                raise subprocess.TimeoutExpired("isolated video worker", timeout or 0.0)
             self.cleaned = True  # a real worker's wait() frees its handles, job, profile and pair here
             return 0
 
@@ -910,6 +905,7 @@ def test_shutdown_also_waits_for_a_worker_its_reaper_was_still_waiting_for(monke
     worker._lock, worker._process = threading.Lock(), (process := EndsLater())
     worker.close()  # the device is closed in qKVM's own stop: 2 s, then it goes to a reaper
     assert video._reaping == {process} and not process.cleaned
+    threading.Timer(0.5, dying.set).start()
     video.shutdown()  # atexit
     assert process.cleaned, "the worker a reaper was waiting for was left to be cut off at exit"
     assert video._reaping == set()
@@ -1791,11 +1787,13 @@ def runtime(folder: Path, name: str, held_mark: bool = True) -> Path:
     """A runtime as a run of qKVM leaves one: some files and a folder, and the file that marks it held (`held_mark`), with a
     runtime's rights."""
     root = folder / name
-    root.mkdir(parents=True)
+    folder.mkdir(exist_ok=True)
     if sys.platform == "win32":
         from qkvm import _video_windows as windows
 
-        windows.runtime_acl(root)
+        windows.make_runtime_folder(root)
+    else:
+        root.mkdir()
     (root / "DLLs").mkdir()
     (root / "python.exe").write_bytes(b"MZ")
     (root / "DLLs" / "_ctypes.pyd").write_bytes(b"MZ")

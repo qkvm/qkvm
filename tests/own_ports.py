@@ -13,6 +13,7 @@ closed_port is bound by its socket all along, which no other process's bind gets
 from __future__ import annotations
 
 import atexit
+import contextlib
 import os
 import random
 import re
@@ -164,3 +165,13 @@ def _the_end() -> None:
             path.unlink()
         except OSError:
             pass
+
+
+def no_more_calls(listener: socket.socket) -> None:
+    """Closes a stand-in's listening socket under the thread that waits in its accept(), and ends that wait. Closed alone
+    the thread waits on, and by a number that is another socket's by then: where the process stood still for a moment
+    (stopped and let go on), its system began the call anew, and the thread of a test that was over took a connection meant
+    for the next one's device."""
+    with contextlib.suppress(OSError):
+        listener.shutdown(socket.SHUT_RDWR)
+    listener.close()

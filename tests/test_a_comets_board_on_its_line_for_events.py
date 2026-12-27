@@ -383,13 +383,14 @@ def test_a_board_that_says_the_same_again_on_its_line_has_the_tile_looked_at_no_
             monkeypatch.setattr(kvm, "STATUS_TTL", 4.0)
             looks = sum(1 for question in list(fake.state.asked) if question == "GET /api/streamer")
             sent = fake.state.atx_events_sent
-            until = time.monotonic() + 3.0
-            while time.monotonic() < until:
+            began, give_up = time.monotonic(), time.monotonic() + 60.0
+            while fake.state.atx_events_sent < sent + 20 and time.monotonic() < give_up:  # (two seconds of them, on a computer that runs)
                 watched(client, device)
                 time.sleep(0.1)
+            took = time.monotonic() - began
             assert fake.state.atx_events_sent >= sent + 20, "the stand-in did not say it again: the test proves nothing"
             more = sum(1 for question in list(fake.state.asked) if question == "GET /api/streamer") - looks
-            assert more <= 2, f"the tile was looked at {more} times in three seconds while the board said the same again"
+            assert more <= 2 + took / 4.0, f"the tile was looked at {more} times in {took:.1f} s while the board said the same again"
     finally:
         fake.stop()
 

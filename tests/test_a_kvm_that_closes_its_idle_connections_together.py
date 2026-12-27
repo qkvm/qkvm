@@ -11,6 +11,7 @@ and the like) is never sent twice.
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -22,10 +23,13 @@ from tests.fake_kvm import FakeKvm, FakeState
 class Closer:
     """Forwards each connection to the stand-in KVM. `close_kept()` makes every connection open now end at the next request
     that comes on it, unanswered: closed (`reset` False) or with a reset, as a KVM that closed its idle connections together
-    leaves a request that went out on one of them at that moment. Connections made after it pass."""
+    leaves a request that went out on one of them at that moment. Connections made after it pass; but for `goes_on` cleared:
+    then they are taken, and nothing of them is passed on until it is set (a TLS handshake that gets no answer)."""
 
     def __init__(self, port: int, reset: bool) -> None:
         self.port, self.reset = port, reset
+        self.goes_on = asyncio.Event()
+        self.goes_on.set()
         self.flows: list[list[bool]] = []
         self.ended = 0  # requests that came on a connection closed so, each ended unanswered
         self.tasks: set[asyncio.Task[Any]] = set()
@@ -41,6 +45,7 @@ class Closer:
 
     async def close(self) -> None:
         self.server.close()
+        self.goes_on.set()
         for transport in self.transports:
             transport.abort()
         await asyncio.gather(*self.tasks, return_exceptions=True)
@@ -53,6 +58,7 @@ class Closer:
         closed = [False]
         self.flows.append(closed)
         self.transports.append(writer.transport)
+        await self.goes_on.wait()
         up_reader, up_writer = await asyncio.open_connection("127.0.0.1", self.port)
         self.transports.append(up_writer.transport)
 
@@ -78,13 +84,14 @@ class Closer:
         up_writer.close()
 
 
-def behind_a_closer(reset: bool, test: Any, state: FakeState | None = None) -> FakeKvm:
-    fake = FakeKvm(state or FakeState()).start()
+def behind_a_closer(reset: bool, test: Any, state: FakeState | None = None, tls_dir: Path | None = None) -> FakeKvm:
+    fake = FakeKvm(state or FakeState(), tls_dir=tls_dir).start()
 
     async def inside() -> None:
         box = Closer(fake.port, reset)
         port = await box.start()
-        device = kvm.KvmDevice(kvm.DeviceSpec("desk", "desk", f"http://127.0.0.1:{port}", "admin", "secret"))
+        scheme = "http" if tls_dir is None else "https"
+        device = kvm.KvmDevice(kvm.DeviceSpec("desk", "desk", f"{scheme}://127.0.0.1:{port}", "admin", "secret"))
         try:
             await test(device, box)
         finally:

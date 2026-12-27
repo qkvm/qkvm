@@ -222,7 +222,12 @@ def test_the_list_is_well_formed() -> None:
         assert all(Version(version) > oldest for version in record.get("since", {}).values()), name
     shared = {*listed["every_request_may"], *listed["device_may"]}
     of_requests = {code for entry in promise.requests().values() for code in entry.get("codes", {})}
-    assert set(listed["codes_since"]) <= shared | of_requests and all(oldest < Version(since) <= Version(__version__) for since in listed["codes_since"].values())
+    # (The next version's codes are in the list before the program is called by its number, as its requests are: no later than those.)
+    newest = max(Version(__version__), *(Version(entry["since"]) for entry in promise.requests().values()))
+    assert set(listed["codes_since"]) <= shared | of_requests and all(oldest < Version(since) <= newest for since in listed["codes_since"].values())
+    for file in listed["files"]:
+        later = file.get("holds_since", {})
+        assert set(later) <= set(file["holds"]) and all(Version(file["since"]) < Version(since) <= newest for since in later.values()), file["path"]
     for request, entry in promise.requests().items():
         assert set(entry) <= {"method", "path", "who", "person", "since", "sends", "query", "answer", "variants", "status", "codes", "own", "headers", "optional_headers", "content", "carries", "asks_device", "also_in", "reads"}, request
         assert entry["who"] in ("nobody", "viewer", "operator", "admin") and Version(entry["since"]) >= oldest, request

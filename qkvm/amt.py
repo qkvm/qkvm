@@ -76,6 +76,7 @@ MAX_SOAP = 128 * 1024
 MAX_ITEMS = 64  # instances asked for in one Pull, and the most of one class that are gone through
 MOST_PULLS = 8  # an enumeration that never says it is at its end is not followed for ever
 LOOK_EVERY = 10.0  # seconds between looks: the engine is a small computer, and a PC's state changes slowly
+LOOK_APART = 2.0  # ...and from the beginning of one to that of an early one (see AmtDevice._screen_is_there)
 # Seconds a look at how the KVM is set up (control mode, consent, switched on) is taken to hold: the owner's standard
 # (2026-10-18), where it was 60. Consent is read at most that often; the engine enforces it itself, so where consent was
 # switched on since the last look, at most a few short sessions are begun (the engine refuses or shows its code for them)
@@ -111,7 +112,10 @@ HEALTH_ONLY = "This PC is set to health only: qKVM opens no KVM session to it. A
 SESSION_CAN = ("screen", "keys", "text", "live", "control")
 TIMEOUT_SLACK = 5.0  # seconds before the engine's SessionTimeout at which a session that ends is taken to have ended at its time
 BRIDGE = 20.0  # seconds after such an end during which the last picture stands in, while the next session opens
-INPUT_AFTER = 0.5  # seconds after the RFB handshake before the engine is sent keys or the pointer (see AmtScreen.taking_input)
+# Seconds after the RFB handshake before the engine is sent keys or the pointer. A real one dropped keys sent 0.05 and 0.15 s
+# after it and took those sent 0.3 s after it and later, with or without a request between (measured with a letter at each
+# moment, typed into the PC).
+INPUT_AFTER = 0.5
 FOLLOW_UP = (2.0, 4.0, 6.0, 8.0, 11.0, 15.0)  # moments after a power command at which the PC is looked at again
 HICCUP = 45.0  # a look that fails does not change what the tile says until the last good one is this old
 RETRY_LOOK = 4.0
@@ -1073,6 +1077,7 @@ class AmtScreen(VncDevice):
     GREETED_AS_38 = (b"RFB 004.000\n",)  # what the engine's KVM greets with (seen on a real one), speaking 3.8 after it
     LOOK_PACE = 1.0
     LIVE_PACE = 0.1
+    INPUT_AFTER = INPUT_AFTER
     LET_GO_AFTER = 60.0  # (the session is held only while live or input goes: see `_let_go_if_unwanted`)
     LOG_CONNECT = False  # (a short session again and again: a still every five minutes, a session per live view)
     STILL_EVERY = STILL_EVERY
@@ -1083,15 +1088,21 @@ class AmtScreen(VncDevice):
     STILL_RETRY = BAD_HOLD  # seconds before a still that came to nothing is tried again, doubling up to STILL_EVERY
 
     def __init__(
-        self, spec: DeviceSpec, checked: Callable[[], Awaitable[Answered]] | None = None, session_open: Callable[[], Awaitable[bool | None]] | None = None
+        self,
+        spec: DeviceSpec,
+        checked: Callable[[], Awaitable[Answered]] | None = None,
+        session_open: Callable[[], Awaitable[bool | None]] | None = None,
+        is_there: Callable[[], None] | None = None,
     ) -> None:
         """`checked`: asked before each session is opened whether the engine at the address is that of the tile's PC (the
         tile's AmtDevice._before_a_session): KvmError where it is not, or could not be told; else where that engine answered
         from and the realm it signs in in (see Answered), which the session goes to and compares. `session_open`: whether
-        the engine says its KVM has a session open (the tile's AmtDevice._kvm_session_open; see IN_USE_WORDS)."""
+        the engine says its KVM has a session open (the tile's AmtDevice._kvm_session_open; see IN_USE_WORDS). `is_there`:
+        told of each session that is let in (the tile's AmtDevice._screen_is_there)."""
         super().__init__(spec, None)  # (the certificate is the engine's, remembered by the tile on its first look)
         self._checked = checked
         self._session_open = session_open
+        self._is_there = is_there
         self._in_use = False  # another viewer has the engine's KVM, as the last session found (until one is let in)
         self._in_use_at = float("-inf")  # ...when that was found
         self._live_at = float("-inf")
@@ -1111,6 +1122,8 @@ class AmtScreen(VncDevice):
         self._refresh_still = False  # a power change was seen: take one at once (see `want_still`)
         self._taking: asyncio.Task[None] | None = None  # a still session in flight
         self._asking = False  # a session being opened is asking the tile which PC answers (see `_open`)
+        self._came_to: KvmError | None = None  # what the last session tried came to, until one is let in (see `came_to`)
+        self._came_to_at = float("-inf")  # ...and when
 
     async def close(self) -> None:
         await super().close()  # (closed first: nothing new is opened; the session the still used is stopped with it)
@@ -1211,6 +1224,10 @@ class AmtScreen(VncDevice):
             # A picture from a session that is still up, closed by qKVM and not by the engine: the port is well again (no
             # session of a still lasts SETTLED, so this is where a run of failures ends, and the next outage is logged).
             self._settled()
+            if opened_here and client is self._connected_or_none():
+                # (What a session before left down on the PC is let go of on this one: closed with the picture, it was gone before
+                # the engine takes keys. Not what somebody holds who came meanwhile: it is then not closed, below.)
+                await self._last_words(everything=False)
         except (KvmError, rfb.RfbError):
             pass  # (a refusal, a rejected password or a port that is down: recorded by the session itself, and counted below)
         finally:
@@ -1362,14 +1379,26 @@ class AmtScreen(VncDevice):
         tried BAD_HOLD after the refusal (sooner than the doubled wait; not at once, see IN_USE_WORDS)."""
         if not self._in_use:
             return
-        self._in_use = False
+        self._in_use, self._came_to = False, None
         self._refusal_until = min(self._refusal_until, self._in_use_at + BAD_HOLD)
         self._still_fails = 0  # (a still is due then, not at the end of its own ladder)
         self._keep_still_pace()
 
     def _let_in(self) -> None:
         super()._let_in()
-        self._in_use = False
+        self._in_use, self._came_to = False, None
+        if self._is_there is not None:
+            self._is_there()
+
+    async def _run(self, session: Any, urgent: bool) -> None:
+        try:
+            await super()._run(session, urgent)
+        finally:
+            # (Only what is noted as standing against the port. A try that never got to it, for which PC answers could not be
+            # asked just then, say, tells nothing new of it.)
+            error = session.error
+            if error is not None and any(error is noted for noted in (self._login_error, self._refusal, self._down_error)):
+                self._came_to, self._came_to_at = error, time.monotonic()
 
     async def _redirection_tls(self) -> ssl.SSLContext:
         return await redirection_tls(self.spec)
@@ -1403,46 +1432,47 @@ class AmtScreen(VncDevice):
             return self._left_alone(KvmError("bad_response", f"{self._the()} is not shown: {ex.message}"), most=BAD_HOLD)
         return super()._ended(session, offered, ex)
 
-    async def let_go_key(self, usage: int) -> None:
-        """A key let go of, on the session that is open; with none open, nothing (and none is opened for it). Never held
-        back by the tile's gate: what went down on the PC comes up again whatever the tile has found out since."""
-        client, keysym = self._connected_or_none(), rfb.keysym_for(usage)
-        if client is not None and keysym is not None:
-            try:
-                await client.key(keysym, False)
-            except rfb.RfbError:
-                pass  # (the session is ending, and the engine lets go of what it held with it)
-
-    async def let_go_pointer(self, x: int, y: int, buttons: int) -> None:
-        """Buttons let go of, on the session that is open; as `let_go_key`."""
-        client = self._connected_or_none()
-        if client is not None:
-            try:
-                await client.pointer(x, y, buttons)
-            except rfb.RfbError:
-                pass
-
     def refused_now(self, starting: bool = False) -> str | None:
         """What a session was refused with a moment ago, while it stands (see VncDevice._left_alone), or the password the
-        redirection port said no to; None where nothing stands. `starting`: the PC is starting (see STARTING)."""
+        redirection port said no to; None where nothing stands, and a picture may be asked for. `starting`: the PC is
+        starting (see STARTING)."""
         now = time.monotonic()
         if self._login_error is not None and now < self._login_retry_at:
-            if isinstance(self._login_error, Refusing):
-                return self._login_error.message
-            return f"Its redirection port does not take the saved password: {self._login_error.message}"
+            return self._said(self._login_error, starting)
         if self._refusal is not None and (now < self._refusal_until or self._in_use):
-            return self._refusal.message  # (another viewer's KVM: said until a session is let in, or a look finds it idle)
+            return self._said(self._refusal, starting)  # (another viewer's KVM: said until a session is let in, or a look finds it idle)
+        if self._down_error is not None and now < self._down_until:
+            return self._said(self._down_error, starting)
+        return None
+
+    def came_to(self, running: bool, started: float) -> str | None:
+        """What the last session tried came to, for as long as none was tried since: why there is still no screen, also once
+        the port may be asked again (`refused_now` says nothing then). None where the last was let in, or nothing is known.
+
+        Those pauses are seconds, and a tile that is only shown asks again after up to five minutes (see `_a_still`): said
+        only within them, a port with another certificate was nearly always "Waiting for the PC's screen".
+        `running`, `started`: whether the PC is, and since when its last start is over. An engine whose PC is off or
+        starting may refuse a session or not answer in time, which says nothing of the next; its certificate does."""
+        error = self._came_to
+        if error is None or (error.code not in ("cert_mismatch", "cert_invalid") and (not running or self._came_to_at < started)):
+            return None
+        return self._said(error)
+
+    def _said(self, error: KvmError, starting: bool = False) -> str | None:
+        """`error` (the password's, the refusal, or the port's own failure) as the tile says it; None where it is a moment's."""
+        if error is self._login_error and not isinstance(error, Refusing):
+            return f"Its redirection port does not take the saved password: {error.message}"
+        if error is self._login_error or error is self._refusal:
+            return error.message
         # Its redirection port alone failing while the engine answers on its own: said where it is no moment of its (another
-        # certificate there; or no answer, time after time), until it is time to ask again. Unsaid, the tile went on
-        # promising a screen that never came.
-        down = self._down_error
-        certificate = down is not None and down.code in ("cert_mismatch", "cert_invalid")
-        if down is not None and now < self._down_until and (certificate or self._failures >= 3):
-            if starting and not certificate:
+        # certificate there; or no answer, time after time). Unsaid, the tile went on promising a screen that never came.
+        if error.code not in ("cert_mismatch", "cert_invalid"):
+            if self._failures < 3:
+                return None
+            if starting:
                 # (A real engine answered no new session in time for the first half-minute of every start: no fault of the port's.)
                 return "The PC is starting, and its engine is too busy for a KVM session meanwhile"
-            return f"Its redirection port: {down.message}"
-        return None
+        return f"Its redirection port: {error.message}"
 
     def size(self) -> tuple[int, int] | None:
         """The screen's width and height, where a session has said them."""
@@ -1466,21 +1496,6 @@ class AmtScreen(VncDevice):
             raise session.error.with_traceback(None)
         return self._connected(urgent=True)
 
-    async def taking_input(self, within: float) -> rfb.Client:
-        """The session's client, once the engine takes keys on it. A real one dropped keys sent 0.05 and 0.15 s after
-        the RFB handshake and took those sent 0.3 s after it and later, with or without a request between (measured
-        with a letter at each moment, typed into the PC): keys and the pointer wait INPUT_AFTER from the handshake."""
-        deadline = time.monotonic() + within
-        while True:
-            client = await self.ready(max(0.1, deadline - time.monotonic()))
-            wait = (self._heard_at or 0.0) + INPUT_AFTER - time.monotonic()  # (_heard_at: the moment the handshake ended)
-            if wait > 0:
-                await asyncio.sleep(wait)
-            if client is self._connected_or_none():
-                return client
-            if time.monotonic() >= deadline:  # (the session ended meanwhile: the next one is waited for, within the time)
-                raise KvmError("no_stream", f"Waiting for {self.THING}", 503)
-
 
 class AmtDevice(Device):
     """A business PC with Intel AMT, over WS-Management."""
@@ -1493,7 +1508,10 @@ class AmtDevice(Device):
 
     def __init__(self, spec: DeviceSpec, on_pin: Any = None) -> None:
         super().__init__(spec, on_pin)
-        self._screen = AmtScreen(spec, self._before_a_session, self._kvm_session_open)
+        self._screen = AmtScreen(spec, self._before_a_session, self._kvm_session_open, self._screen_is_there)
+        self.hands = self._screen.hands  # (see VncDevice.hands)
+        self._look_began = float("-inf")  # when the last look at the PC began
+        self._look_due: asyncio.TimerHandle | None = None  # an early look, where one is due (see `_screen_is_there`)
         # Where the engine at the address is not that of the PC this tile was added for: what is said, until a look finds
         # the right one there again (see `_same_machine`). Nothing is sent to the PC meanwhile.
         self._other: KvmError | None = None
@@ -1549,6 +1567,8 @@ class AmtDevice(Device):
     async def close(self) -> None:
         if self._following is not None:
             self._following.cancel()
+        if self._look_due is not None:
+            self._look_due.cancel()
         await super().close()
         await self._screen.close()
 
@@ -2296,11 +2316,31 @@ class AmtDevice(Device):
         not what the tile goes on saying, nor kept as how its KVM is set up for a minute."""
         for _ in range(3):
             commanded = self._commanded
+            self._look_began = time.monotonic()
             await super()._refresh_status()
             if self._commanded == commanded or self._closed:
                 return
             self._kvm, self._kvm_at = {}, float("-inf")  # (meanwhile its screen is "looking at how its KVM is set up")
         self._status_at = 0.0  # (given up on: what it says is asked again at the next look, not ten seconds later)
+
+    def _screen_is_there(self) -> None:
+        """A session with the PC's screen was let in. Where the tile still says why there was none, the PC is looked at now
+        and not up to LOOK_EVERY later: until it is, the page shows that in place of the new still. Not sooner than LOOK_APART
+        after the last look began (its engine is slow, and may be somebody's only way in). A PC that lets in and refuses in
+        turn is looked at early once for each time it refused, and not every LOOK_APART: what sees to that is not here, it is
+        the pause after a refusal (BAD_HOLD at least), before which no session is asked for again."""
+        if self._look_due is None and self._says_no_screen():
+            wait = max(0.0, self._look_began + LOOK_APART - time.monotonic())
+            self._look_due = asyncio.get_running_loop().call_later(wait, self._look_early)
+
+    def _look_early(self) -> None:
+        self._look_due = None
+        if not self._closed and self._says_no_screen():  # (else a look since then has seen to it)
+            self._refresh_soon()
+
+    def _says_no_screen(self) -> bool:
+        """Whether the tile gives a reason of the PC's own, from the last look, why its screen is not shown."""
+        return self._own_no_screen is not None and self.spec.amt_view != "health"
 
     async def _read_status(self) -> dict[str, Any]:
         # Each read of a look holds `_quiet` by itself (its power with which PC answers, each detail of what the PC is and of
@@ -2357,8 +2397,10 @@ class AmtDevice(Device):
             how = ", ".join(part for part in (self.kvm_words(kvm), CONTROL_WORDS.get(kvm["control"] or ""), "over plain HTTP" if plain_http else "") if part)
             no_screen: str | None = f"{why} ({how})"
         else:
-            no_screen = refused
-        has_screen = on is not False and no_screen is None
+            # (And past its pause what the last session came to, until the next: the port may be asked for one then, and `screen`
+            # says so, or nothing would find out that it is well again.)
+            no_screen = refused or self._screen.came_to(on is not False, self._starting_at + STARTING)
+        has_screen = on is not False and why is None and refused is None
         size = self._screen.size()
         shutting = self._shutting_down() if on is not False else None
         found = {
@@ -2366,7 +2408,7 @@ class AmtDevice(Device):
             "error": None,
             "kind": self.kind,
             "picture": False,
-            "screen": has_screen,  # a picture of the PC's screen can be asked for (see `snapshot`); asked for, it may still not come
+            "screen": has_screen,  # a picture of the PC's screen can be asked for (see `snapshot`); asked for, it may still not come (`no_screen`)
             # (With the screen: keys and text through the KVM, and the live line with keyboard and mouse.)
             "can": can_do(
                 *self.can,
@@ -2391,7 +2433,7 @@ class AmtDevice(Device):
                 "fans": [],
                 "unwell": [],
                 "locator": None,
-                "no_screen": no_screen,  # why its screen is not shown, where it is not (and the PC is not simply off)
+                "no_screen": no_screen,  # why its screen is not shown, where it is not (and the PC is not simply off); also beside `screen`
                 "rfb_console": None,  # (a server's OpenBMC console; the same record for every machine said as a server)
                 "amt": {
                     "power": power,

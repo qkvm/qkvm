@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import random
+import socket
 import sqlite3
 import sys
 import threading
@@ -23,14 +24,16 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from qkvm import activity, cli, kvm, store, update, vault
 from qkvm.store import AuditLog
 from tests.fake_kvm import FakeKvm, FakeState
+from tests.standstills import Standstills
 from tests.test_users import account, browser
-from tests.test_wall import PASSWORD, add, wait_until, wall
+from tests.test_wall import CSRF, PASSWORD, add, wait_until, wall
 from tests.settings_file import settings_text, write_settings_text
 
 
@@ -658,7 +661,7 @@ def test_a_read_outside_qkvm_costs_the_indexs_own_reads_a_second_or_so_at_a_chec
 
     writer, begun, ended, outcome, done = index_with_a_checkpoint(index, outside_holds)
     stop = threading.Event()
-    reads: list[tuple[float, str]] = []  # (seconds it took, "index" or what it was told)
+    reads: list[tuple[float, float, str]] = []  # (from, until, "index" or what it was told)
 
     def reading() -> None:
         while not stop.is_set():
@@ -667,18 +670,22 @@ def test_a_read_outside_qkvm_costs_the_indexs_own_reads_a_second_or_so_at_a_chec
                 how = index.read(activity.Asked(), 10).by
             except activity.NotReadable as ex:
                 how = str(ex)
-            reads.append((time.monotonic() - began, how))
+            reads.append((began, time.monotonic(), how))
             stop.wait(0.05)
 
     reader = threading.Thread(target=reading, daemon=True)
+    stood = Standstills()
     try:
-        writer.start()
-        assert begun.wait(10), "the checkpoint never began"
-        began = time.monotonic()
-        reader.start()
-        assert ended.wait(activity.CHECKPOINT_PATIENCE + 10), "the checkpoint never ended"
-        took = time.monotonic() - began
-        stop.wait(0.5)  # (and some reads after it)
+        with stood:
+            writer.start()
+            assert begun.wait(10), "the checkpoint never began"
+            began = time.monotonic()
+            reader.start()
+            assert ended.wait(activity.CHECKPOINT_PATIENCE + 10), "the checkpoint never ended"
+            over = time.monotonic()
+            stop.wait(0.5)  # (and some reads after it)
+            stop.set()
+            reader.join(10)
     finally:
         stop.set()
         reader.join(10)
@@ -687,8 +694,11 @@ def test_a_read_outside_qkvm_costs_the_indexs_own_reads_a_second_or_so_at_a_chec
         done.set()
         writer.join(10)
     assert outcome == [False], "the read outside qKVM did not hold the checkpoint off"
-    other = sorted({how for _, how in reads if how != "index"})
-    longest = max(seconds for seconds, _ in reads)
+    # (Each without what the computer stood still in it: a read turned away for that was not turned away by the gate.)
+    took = over - began - stood.between(began, over)
+    seconds = [(until - since - stood.between(since, until), how) for since, until, how in reads]
+    other = sorted({how for lasted, how in seconds if how != "index" and lasted > activity.CATCH_UP - 0.5})
+    longest = max(lasted for lasted, _ in seconds)
     assert reads and not other, f"{len(reads)} reads, not from the index: {other} (the checkpoint took {took:.1f} s)"
     # (A second, with room for a busy computer, as for the history's: tests/test_history.py, A_TRY_COSTS.)
     assert took <= 2.5 and longest <= 2.5, f"the checkpoint took {took:.1f} s, and a read {longest:.1f} s"
@@ -1774,6 +1784,112 @@ def test_a_download_of_a_long_log_is_made_a_page_at_a_time_and_sent_whole(tmp_pa
         assert newest["event"] == "activity_exported"
         said = [(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(entry["time"])), entry["event"]) for entry in log]
         assert [(row[0], row[1]) for row in rows[1:]] == said and len(said) > 3 * activity.PAGE + 17
+
+
+class Download:
+    """A wall on a real connection, whose log is read for a download a page of fifty at a time, `takes` seconds a page: a page
+    can only leave a connection there is (the test client has none, and what asked for a page that left never saw one leave)."""
+
+    PAGES = 60
+
+    def __init__(self, folder: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.read = 0  # pages of the log, over all downloads
+        self.closed = 0  # files of downloads let go of
+        self.takes = 0.05
+        self.at_the_end: Callable[[], None] = lambda: None  # done when there is no further page, before that is said
+        written(folder, old_entries(1_760_000_000.0, ["rack-1"], 50 * self.PAGES), 3)
+        monkeypatch.setattr(activity, "PAGE", 50)
+        page, close = activity.Pager.next, activity.Spool.close
+
+        def next_page(pager: activity.Pager) -> list[dict[str, Any]] | None:
+            time.sleep(self.takes)
+            entries = page(pager)
+            if entries is None:
+                self.at_the_end()
+            else:
+                self.read += 1
+            return entries
+
+        def closing(spool: activity.Spool) -> None:
+            close(spool)
+            self.closed += 1
+
+        monkeypatch.setattr(activity.Pager, "next", next_page)
+        monkeypatch.setattr(activity.Spool, "close", closing)
+
+    @staticmethod
+    def asked(live: Any, admin: httpx.Client) -> socket.socket:
+        """The download asked for on a connection of its own, which the caller may close."""
+        page = socket.create_connection(("127.0.0.1", live.port), timeout=30)
+        cookies = "; ".join(f"{cookie.name}={cookie.value}" for cookie in admin.cookies.jar)
+        lines = ("GET /api/v1/audit/export HTTP/1.1", f"Host: 127.0.0.1:{live.port}", "X-QKVM: 1", f"Cookie: {cookies}", "", "")
+        page.sendall("\r\n".join(lines).encode())
+        return page
+
+    @staticmethod
+    def taken_away(admin: httpx.Client) -> int:
+        """How often the log says that somebody took it away."""
+        return sum(entry["event"] == "activity_exported" for entry in admin.get("/api/v1/audit").json()["entries"])
+
+
+def test_a_download_nobody_waits_for_is_made_no_further(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # It was made to its end, a file as large as the log for nobody, with the account's place taken all that time; and the log
+    # then said that it had been taken away. (The question whether the page is still there was asked in a way that never says
+    # no behind the guard: see server.page_gone.)
+    from tests.test_hardening import KEPT_AS_THE_PROGRAM, LiveWall
+
+    made = Download(tmp_path, monkeypatch)
+    with LiveWall(tmp_path, **KEPT_AS_THE_PROGRAM) as live, httpx.Client(base_url=live.url, headers=CSRF, timeout=60) as admin:
+        assert admin.post("/api/v1/setup", json={"password": PASSWORD}).status_code == 200
+        page = made.asked(live, admin)
+        wait_until(lambda: made.read >= 5, "the download never began")
+        page.close()
+        left_at = made.read
+        wait_until(lambda: made.closed == 1, "its file was never let go of", 30)
+        assert made.read <= left_at + 5 < made.PAGES, f"{made.read} pages read, and it was left at {left_at}"
+        assert made.taken_away(admin) == 0
+        made.takes = 0
+        assert admin.get("/api/v1/audit/export").status_code == 200  # (its place was given back)
+        assert made.taken_away(admin) == 1
+
+
+def test_a_download_left_as_its_last_page_is_read_is_not_written_down_as_taken_away(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tests.test_hardening import KEPT_AS_THE_PROGRAM, LiveWall
+
+    made = Download(tmp_path, monkeypatch)
+    made.takes = 0
+    with LiveWall(tmp_path, **KEPT_AS_THE_PROGRAM) as live, httpx.Client(base_url=live.url, headers=CSRF, timeout=60) as admin:
+        assert admin.post("/api/v1/setup", json={"password": PASSWORD}).status_code == 200
+        asked: list[socket.socket] = []
+
+        def leave() -> None:
+            wait_until(lambda: bool(asked), "nobody asked")
+            asked[0].close()
+            time.sleep(1.0)  # (the wall has time to see it, as it has for a page of a long log)
+
+        made.at_the_end = leave
+        asked.append(made.asked(live, admin))
+        wait_until(lambda: made.closed == 1, "its file was never let go of", 30)
+        assert made.read >= made.PAGES and made.taken_away(admin) == 0
+
+
+def test_a_download_that_is_waited_for_comes_whole_and_so_does_what_is_asked_after_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Whoever watches for the page to leave reads from its connection: nothing of what the page sends there later may go to it.
+    from tests.test_hardening import KEPT_AS_THE_PROGRAM, LiveWall
+
+    made = Download(tmp_path, monkeypatch)
+    made.takes = 0.02
+    with LiveWall(tmp_path, **KEPT_AS_THE_PROGRAM) as live, httpx.Client(base_url=live.url, headers=CSRF, timeout=60, limits=httpx.Limits(max_connections=1)) as admin:
+        assert admin.post("/api/v1/setup", json={"password": PASSWORD}).status_code == 200
+        came_by = set()
+        for again in range(3):
+            download = admin.get("/api/v1/audit/export", params={"format": "jsonl"})
+            assert download.status_code == 200 and int(download.headers["content-length"]) == len(download.content)
+            assert len(download.text.splitlines()) >= 50 * made.PAGES
+            came_by.add(download.extensions["network_stream"].get_extra_info("client_addr"))
+            assert admin.put("/api/v1/alerts", json={"enabled": bool(again % 2)}).status_code == 200  # (a request with a body)
+        assert len(came_by) == 1  # (all of it on one connection)
+        assert made.taken_away(admin) == 3
 
 
 def test_what_an_admin_wants_after_an_incident_is_written_down(tmp_path: Path, fake: FakeKvm) -> None:

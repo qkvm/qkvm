@@ -9,12 +9,12 @@
     "rate_limited": [429], "busy": [429, 503], "no_password": [409], "not_saved": [507], "locked": [503], "internal": [500]
   },
   "device_may": {
-    "unreachable": [502], "dropped": [502], "auth_failed": [502], "no_password": [502], "not_set_up": [502],
+    "unreachable": [502], "dropped": [502], "auth_failed": [502], "code_needed": [502], "no_password": [502], "not_set_up": [502],
     "cert_mismatch": [502], "cert_invalid": [502], "plain_only": [502], "https_only": [502], "another_machine": [502],
     "bad_response": [502], "action_failed": [502], "console_time_up": [502], "no_stream": [503], "no_sign_in": [503],
     "timeout": [504], "in_use": [409], "console_held": [409], "unknown_kind": [409], "missing_driver": [501], "no_video": [503]
   },
-  "codes_since": {"unknown_kind": "0.2.1", "https_only": "0.3.2", "no_video": "0.4.0", "machine_changed": "0.4.0", "input_changed": "0.4.0"},
+  "codes_since": {"unknown_kind": "0.2.1", "https_only": "0.3.2", "no_video": "0.4.0", "machine_changed": "0.4.0", "input_changed": "0.4.0", "code_needed": "0.6.0", "code_refused": "0.6.0"},
   "requests": [
     {"method": "GET", "path": "/healthz", "who": "nobody", "since": "0.2.0", "reads": true,
      "answer": "healthz"},
@@ -90,6 +90,9 @@
     {"method": "POST", "path": "/api/v1/devices/{id}/console", "who": "operator", "person": true, "since": "0.2.0", "reads": false, "asks_device": true,
      "query": {"fields": {}, "optional": {"target": "str"}},
      "answer": "console", "codes": {"not_allowed": [403], "not_found": [404], "no_console": [404], "same_host": [409], "machine_changed": [409]}},
+    {"method": "POST", "path": "/api/v1/devices/{id}/code", "who": "operator", "person": true, "since": "0.6.0", "reads": false, "asks_device": true,
+     "sends": {"fields": {"code": "str"}, "optional": {"target": "str|null"}},
+     "answer": "ok", "codes": {"not_allowed": [403], "stopped": [403], "not_found": [404], "machine_changed": [409], "not_offered": [409], "busy": [409], "code_refused": [422], "rate_limited": [429]}},
     {"method": "GET", "path": "/api/v1/devices/{id}/media", "who": "admin", "person": true, "since": "0.3.0", "reads": true, "asks_device": true,
      "query": {"fields": {}, "optional": {"target": "str"}},
      "answer": "media_list", "codes": {"not_allowed": [403], "not_found": [404], "no_virtual_media": [404], "machine_changed": [409], "another_machine": [502]}},
@@ -156,7 +159,7 @@
     {"path": "/api/v1/devices/{id}/live", "who": "the pass of POST /api/v1/devices/{id}/live", "since": "0.2.0", "first": {"t": "hello", "v": 2}}
   ],
   "files": [
-    {"path": "/static/words.json", "since": "0.2.0", "holds": ["states", "server_states", "codes", "refusals", "kinds", "can"]}
+    {"path": "/static/words.json", "since": "0.2.0", "holds": ["states", "server_states", "code_states", "codes", "refusals", "kinds", "can"], "holds_since": {"code_states": "0.6.0"}}
   ],
   "records": {
     "healthz": {"fields": {"status": "str", "version": "str", "api": "[str]", "page": "str", "locked": "bool"},
@@ -181,15 +184,18 @@
     "machine": {"described": "A machine, as the wall lists it",
       "fields": {"id": "str", "name": "str", "host": "str", "open_url": "str", "kind": "str", "picture": "bool", "group": "str", "same_as": "[twin]", "can": "[str]", "target": "str"},
       "optional": {"amt_view": "str", "open_in": "{str}"},
-      "admin": {"url": "str", "custom_open_url": "str", "username": "str", "tls": "str", "fingerprint": "str|null", "has_password": "bool", "alerts": "bool", "fingerbot_strength": "str", "no_signal_minutes": "int", "unchanged_minutes": "int"},
-      "since": {"amt_view": "0.3.0", "no_signal_minutes": "0.3.0", "unchanged_minutes": "0.3.0", "open_in": "0.4.0", "target": "0.4.0"}},
+      "admin": {"url": "str", "custom_open_url": "str", "username": "str", "tls": "str", "fingerprint": "str|null", "has_password": "bool", "alerts": "bool", "fingerbot_strength": "str", "no_signal_minutes": "int", "unchanged_minutes": "int", "two_factor": "bool"},
+      "since": {"two_factor": "0.6.0", "amt_view": "0.3.0", "no_signal_minutes": "0.3.0", "unchanged_minutes": "0.3.0", "open_in": "0.4.0", "target": "0.4.0"}},
     "twin": {"described": "A machine, as the wall lists it", "fields": {"id": "str", "name": "str", "host": "str"}},
     "status": {"described": "How a machine is",
       "fields": {"can": "[str]", "state": "str", "error": "trouble|null", "last_seen_ago": "int|null", "target": "str"},
       "seen": {"video": "video", "usb": "usb", "atx": "atx", "health": "health", "about": "device_about", "ports": "ports|null"},
       "seen_when": {"state": ["online", "no_signal"]},
       "optional": {"kind": "str", "picture": "bool", "fingerbot": "fingerbot|null", "media": "media_now|null", "screen": "bool", "console": "bool", "server": "server", "several_inputs": "bool"},
-      "since": {"media": "0.3.0", "several_inputs": "0.4.0", "target": "0.4.0"}},
+      "admin": {"firmware": "known_holes|null"},
+      "since": {"media": "0.3.0", "several_inputs": "0.4.0", "target": "0.4.0", "firmware": "0.6.0"}},
+    "known_holes": {"described": "How a machine is", "fields": {"update_to": "str|null", "how": "str", "holes": "[known_hole]"}},
+    "known_hole": {"described": "How a machine is", "fields": {"id": "str", "says": "str", "first": "str|null", "known_as": "[str]", "source": "str"}},
     "trouble": {"described": "How a machine is", "fields": {"code": "str", "message": "str"}},
     "video": {"described": "How a machine is", "fields": {"signal": "bool|null", "width": "int|null", "height": "int|null", "fps": "num|null"}},
     "usb": {"described": "How a machine is", "fields": {"keyboard": "bool|null", "mouse": "bool|null"}},

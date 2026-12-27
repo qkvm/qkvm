@@ -260,10 +260,7 @@ class Worker:
             if sys.platform == "win32":
                 from ._video_windows import AppProcess
                 _sweep_soon()  # (once a run, as its first worker makes its runtime: those of earlier runs nobody holds)
-                try:
-                    self._process = AppProcess(Path(package), script, avoid)
-                finally:
-                    _hold_runtime(getattr(sys.modules.get("qkvm._video_windows"), "_bundle", None))
+                self._process = AppProcess(Path(package), script, avoid)
                 self.pair = self._process._pair
             elif sys.platform == "linux":
                 environment = {"LANG": "C.UTF-8", "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1"}
@@ -956,10 +953,16 @@ STILL_COMES = 2.0  # seconds since a stream's newest packet, up to which it is s
 
 
 def held_back(receiver: Any) -> bool:
-    """Whether aiortc's receiver lets go of a stream that comes, up to its next key frame (after a packet that was lost for
-    good), as BoundedDecoderQueue does where decoding fell behind. Its video has not stopped, though no picture comes of it."""
+    """Whether aiortc's receiver lets go of what comes, up to the next key frame (after a packet that was lost for good), as
+    BoundedDecoderQueue does where decoding fell behind. Whether anything comes at all is `newest_packet`'s to say."""
+    return bool(receiver._RTCRtpReceiver__keyframe_required)
+
+
+def newest_packet(receiver: Any) -> float:
+    """When the stream's newest packet came (time.monotonic(); -inf where none has): of the receiver, which sees each, where the
+    decoder's queue is given whole units only."""
     newest = receiver._RTCRtpReceiver__last_packet
-    return bool(receiver._RTCRtpReceiver__keyframe_required) and newest is not None and time.monotonic() - newest[0] < STILL_COMES
+    return float("-inf") if newest is None else float(newest[0])
 
 
 class BoundedDecoderQueue(queue.Queue[Any]):
@@ -979,7 +982,42 @@ class BoundedDecoderQueue(queue.Queue[Any]):
         self.ask_key_frame = ask_key_frame
         self.awaiting_key_frame = False  # decoding fell behind: what comes is let go of until a key frame
         self.let_go = 0  # units let go of, in all
+        # What `waiting_since` answers from: the unit being decoded (when it was taken, and whether it is a key frame), when the
+        # last unit came that gave a picture (which bears that moment, and may not have reached its connection yet), and how
+        # many came to nothing since: units that need the one before, and key frames.
+        self._at_work: tuple[float, bool] | None = None
+        self._gave = float("-inf")
+        self._came_to_nothing = [0, 0]
         self._asked_at = float("-inf")
+
+    def waiting_since(self) -> float:
+        """Since when a picture is on its way out of what has come: since the unit at work was taken to be decoded, or the one
+        waiting to be taken came; -inf where none is. Not by the newest that came: a decoder that hangs would be at work for
+        ever, as key frames go on coming. After a unit that gave no picture a key frame alone may bring one, and after three of
+        those nothing is waited for (not after one: parameter sets sent by themselves pass for one, see `key_frame`)."""
+        with self.not_full:
+            now = self._at_work
+            if now is None and self.queue and self.queue[0] is not None:
+                now = (self.queue[0][2], key_frame(self.queue[0][1].data))
+            others, keys = self._came_to_nothing
+            if now is None or (keys >= 3 if now[1] else others or keys):
+                return self._gave
+            return max(self._gave, now[0])
+
+    def _get(self) -> Any:
+        item = super()._get()
+        if item is not None:
+            self._at_work = (time.monotonic(), key_frame(item[1].data))
+        return item
+
+    def decoded(self, came: float, picture: bool) -> None:
+        """The unit taken last, which came at `came`, is decoded: it gave a picture, or none."""
+        with self.not_full:
+            if picture:
+                self._gave, self._came_to_nothing = came, [0, 0]
+            elif self._at_work is not None:
+                self._came_to_nothing[self._at_work[1]] += 1
+            self._at_work = None
 
     def put(self, item: Any, block: bool = True, timeout: float | None = None) -> None:
         ask, kept, stopping = False, True, False
@@ -1050,9 +1088,12 @@ def decoder_worker(loop: asyncio.AbstractEventLoop, input_q: Any, output_q: Any,
                 raise VideoError("video codec is not permitted")
             if decoder is None:
                 decoder = H264Decoder(getattr(input_q, "worker", None))
-            for frame in decoder.decode(encoded):
+            pictures = decoder.decode(encoded)
+            for frame in pictures:
                 stamped = VideoFrame(frame.width, frame.height, frame.worker, frame.ident, received_at)
                 loop.call_soon_threadsafe(deliver, stamped)
+            if isinstance(input_q, BoundedDecoderQueue):
+                input_q.decoded(received_at, bool(pictures))
     except (VideoError, OSError, RuntimeError):
         # Fail closed and tell the track it ended; no alternate native decoder. (Said to be the decoder's doing, where the
         # queue says why decoding stopped and has not said so already.)
@@ -1102,6 +1143,9 @@ RUNTIME_REMOVING = ".removing"  # (what a runtime found nobody's is renamed to, 
 # A runtime without that file (made by a qKVM before 0.4.0, or one being made this moment) is removed only where it was
 # made before the computer last started, this long before at the least (the clock may have been set since).
 RUNTIME_BEFORE_BOOT = 600.0
+# Or, one that was never made to the end (its worker.py, copied last, is not there), this long after: until 0.6.0 what a
+# making that failed had made stayed, with no such file, and each try left another.
+HALF_MADE_FOR = 3600.0
 _held_runtimes: dict[Path, Any] = {}  # this run's runtimes, each with the file of it this run holds open
 _runtimes_lock = threading.Lock()
 _swept = False
@@ -1157,11 +1201,12 @@ def _runtimes_folder() -> Path:
 def sweep_runtimes(folder: Path) -> list[Path]:
     """Remove from `folder` the video runtimes of earlier runs that no running qKVM holds (Windows), and return them: each
     folder of qKVM's own naming whose RUNTIME_HELD can be removed (no process holds it open), or that has none and was made
-    before the computer last started (RUNTIME_BEFORE_BOOT), and that has nothing open in it: each is renamed first (to its
-    name and RUNTIME_REMOVING), which Windows refuses while anything in it is open (a running worker's program, its working
-    folder, the held file), and removed only once that rename went through. (Without it, an unmarked runtime of a wall that
-    runs, whose making a clock set forward since put before the start, was emptied but for the files open in it: the review
-    of the hold round, L1.) One left partly removed is said in the log, and removed by the next run that can. Nothing else:
+    before the computer last started (RUNTIME_BEFORE_BOOT) or never made to the end (HALF_MADE_FOR), and that has nothing
+    open in it: each is renamed first (to its name and RUNTIME_REMOVING), which Windows refuses while anything in it is open
+    (a running worker's program, its working folder, the held file), and removed only once that rename went through.
+    (Without it, an unmarked runtime of a wall that runs, whose making a clock set forward since put before the start, was
+    emptied but for the files open in it: the review of the hold round, L1.) One left partly removed is said in the log, and
+    removed by the next run that can. Nothing else:
     not a file, a link or a junction of that name, not one this run holds, and never one a running qKVM holds (a second
     wall's); and nothing that is not surely a runtime this account made (_video_windows.surely_own), looked at before
     anything in it is touched and again as it is removed: how many were left for that is said in the log. Elsewhere nothing
@@ -1202,7 +1247,8 @@ def sweep_runtimes(folder: Path) -> list[Path]:
                 marked = True
             except FileNotFoundError:
                 made = getattr(info, "st_birthtime", info.st_ctime)  # (on Windows before Python 3.12 st_ctime is when it was made)
-                if booted is None or made > booted - RUNTIME_BEFORE_BOOT:
+                half_made = not os.path.lexists(path / "worker.py") and max(made, info.st_mtime) < time.time() - HALF_MADE_FOR
+                if not half_made and (booted is None or made > booted - RUNTIME_BEFORE_BOOT):
                     continue  # (a running qKVM's may be such a one: an older one's, or one being made now)
             except OSError:
                 continue  # held open: a running qKVM's
@@ -1279,8 +1325,6 @@ def shutdown() -> None:
     finally:
         windows = sys.modules.get("qkvm._video_windows")
         if windows is not None:
-            # (Its held file first: a file held open cannot be removed, by this process either.)
-            _let_go_of_runtime(getattr(windows, "_bundle", None))
             try:
                 if windows.cleanup_runtime() is False:
                     log.info("Left this run's video runtime folder in the temporary folder: it is no longer as qKVM made it")

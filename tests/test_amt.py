@@ -17,6 +17,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -109,8 +110,9 @@ def test_an_amt_pc_is_recognised_from_its_address_and_shows_how_it_is(tmp_path: 
             "shutdown": None,  # (no shutdown of the wall's late: test_a_shutdown_that_has_not_come_about_in_time_...)
         }  # fmt: skip
         assert server["no_screen"] is None  # (nothing stands against its screen)
-        # Its screen, through its KVM: the first picture asked for opens a session, and the picture comes.
-        wait_until(lambda: client.get(snap(device)).status_code == 200, "no picture of the PC's screen came", 15)
+        # Its screen, through its KVM: the first picture asked for opens a session, and the picture comes. (Room for a second try
+        # on a busy computer: one that came to nothing is tried again after STILL_RETRY, fifteen seconds.)
+        wait_until(lambda: client.get(snap(device)).status_code == 200, "no picture of the PC's screen came", 45)
         assert client.get(snap(device)).headers["content-type"] == "image/jpeg" and pc.state.kvm_sessions == 1
         # Known by the number it gives for itself, so that the same PC under another address is one tile.
         twice = client.post("/api/v1/devices", json={"url": pc.url.replace("127.0.0.1", "localhost"), "password": "secret"})
@@ -641,16 +643,18 @@ def test_a_refusal_after_the_quiet_is_tried_once_more_before_the_password_is_tak
     asyncio.run(run())
 
 
-def test_the_stand_in_holds_its_refusal_of_an_address_while_it_is_tried_and_lets_go_after_a_quiet_time() -> None:
+def test_the_stand_in_holds_its_refusal_of_an_address_while_it_is_tried_and_lets_go_after_a_quiet_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(fake_amt, "time", SimpleNamespace(monotonic=lambda: clock.now))
     state = AmtState(block_after=2, block_quiet=1.0)
     fake_amt.refused(state, "192.0.2.1")
     assert not fake_amt.blocked(state, "192.0.2.1")
     fake_amt.refused(state, "192.0.2.1")
     assert fake_amt.blocked(state, "192.0.2.1") and not fake_amt.blocked(state, "192.0.2.2")  # (that address alone)
     for _ in range(3):
-        time.sleep(0.4)
+        clock.now += 0.4
         assert fake_amt.blocked(state, "192.0.2.1")  # each try starts the quiet again
-    time.sleep(1.1)
+    clock.now += 1.1
     assert not fake_amt.blocked(state, "192.0.2.1") and state.blocked_refusals == 4
 
 

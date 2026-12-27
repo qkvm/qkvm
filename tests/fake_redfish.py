@@ -17,6 +17,7 @@ console that page opens, which sends the server's screen (see qkvm/ami.py).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import secrets
 import threading
 import struct
@@ -1199,7 +1200,11 @@ def make_fake_bmc(state: BmcState) -> FastAPI:
                             for part in pieces(frame):
                                 await websocket.send_bytes(part)
         except WebSocketDisconnect:
-            pass
+            # Where this server was late, it may have been told of the hanging up by a "still there?" that did not go, with
+            # what was said before that not read yet: a goodbye, say.
+            with contextlib.suppress(RuntimeError):  # (it was told as it read, and there is nothing left)
+                while (left := await websocket.receive())["type"] == "websocket.receive":
+                    state.heard += [(one.kind, one.status, len(one.body)) for one in arriving.feed(left["bytes"])]
         finally:
             state.watching -= 1
 

@@ -18,6 +18,7 @@ from qkvm import discover, kvm, tailnet, update, vault
 from qkvm.discover import Target, Wanted
 from tests.fake_github import FakeGitHub
 from tests.fake_kvm import FakeKvm
+from tests.own_ports import closed_port
 from tests.test_users import OTHER, account, visitor
 from tests.test_wall import add, wall
 
@@ -155,6 +156,41 @@ def looked_for(targets: list[Target], monkeypatch: pytest.MonkeyPatch) -> dict[s
     return asyncio.run(discover.scan())
 
 
+async def counted(seconds: float, held_for: float = 0.0) -> tuple[float, float]:
+    """How much standing still a search of `seconds` counts, and how much there was as this test sees it: `held_for` of it is
+    the loop held by the test."""
+    held, seen = discover._HeldUp(), 0.0
+    watching = asyncio.create_task(held.watch())
+    try:
+        if held_for:
+            asyncio.get_running_loop().call_later(0.25, time.sleep, held_for)
+        until = time.monotonic() + seconds
+        while (looked := time.monotonic()) < until:
+            await asyncio.sleep(0.01)
+            took = time.monotonic() - looked
+            seen += took if took > 0.04 else 0.0  # (the whole of it: never less than the search may count of it)
+        return held.so_far(), seen
+    finally:
+        watching.cancel()
+
+
+def test_a_search_counts_no_standing_still_where_there_was_none() -> None:
+    # Found on 0.5.0's release day: Windows ends every sleep some milliseconds late, and a search added them up. Its log said that
+    # the program had stood still, for seconds in a long search, on a computer with nothing to do. (Red before on Windows with
+    # Python 3.13 and newer, whose clock shows them.)
+    told, seen = asyncio.run(counted(4.0))
+    assert told <= seen + 0.1, f"{told:.3f} s counted, {seen:.3f} s seen"
+
+
+@pytest.mark.parametrize("held_for", [0.3, 2.5])
+def test_a_search_counts_the_whole_of_a_real_standstill(held_for: float) -> None:
+    # The note that an address could not be heard rests on it: of the four seconds an address has, at least a second and a half
+    # must have been listened (LISTENED). As before, but for the part of the look it began in.
+    told, seen = asyncio.run(counted(held_for + 1.0, held_for))
+    assert seen >= held_for - 0.02
+    assert held_for - discover.LOOK_EVERY - 0.02 <= told <= seen + 0.1, f"{told:.3f} s counted, {seen:.3f} s seen"
+
+
 def test_a_kvm_is_found_though_the_program_stands_still_as_it_is_asked(fake: FakeKvm, monkeypatch: pytest.MonkeyPatch) -> None:
     held = held_as_it_connects(monkeypatch, 1.0, 1)
     result = looked_for([Target("127.0.0.1", fake.url, "http://127.0.0.1:9")], monkeypatch)
@@ -269,7 +305,7 @@ def test_a_vnc_server_is_listed_at_its_first_port_where_both_greet(monkeypatch: 
     under_way: set[int] = set()
     together: list[set[int]] = []
 
-    async def greeting(host: str, asked: int, within: float) -> str | None:
+    async def greeting(host: str, asked: int, within: float, **_: Any) -> str | None:
         under_way.add(asked)
         try:
             await asyncio.sleep(0.05)
@@ -292,7 +328,7 @@ def test_a_vnc_server_asked_while_the_program_stood_still_is_asked_once_more(mon
     monkeypatch.setattr(discover, "LISTENED", 0.3)
     asked: list[int] = []
 
-    async def greeting(host: str, port: int, within: float) -> str | None:
+    async def greeting(host: str, port: int, within: float, **_: Any) -> str | None:
         asked.append(port)
         if len(asked) > 2:
             return "3.8"
@@ -362,6 +398,39 @@ def test_a_computer_with_no_connection_to_give_a_question_is_not_taken_for_a_ref
     result = looked_for([Target("127.0.0.1", fake.url, "http://127.0.0.1:9")], monkeypatch)
     assert result["found"] == []
     assert result["notes"] == ["1 address could not be asked: the computer qKVM runs on had no connection to give just now (EMFILE). Search again in a moment."]
+
+
+@pytest.mark.parametrize("short_of_files", ["both ports", "the first alone", "the first alone, and the second greets"])
+def test_a_computer_with_no_connection_to_give_for_a_vnc_server_says_so(monkeypatch: pytest.MonkeyPatch, short_of_files: str) -> None:
+    # The questions over HTTP had their connections, and were refused: an address with nothing there, as far as they say. The
+    # one for a VNC server had none, and it was not said: the address looked as if nothing were there.
+    monkeypatch.setattr(discover, "AMT_PORTS", ())
+    connect = asyncio.open_connection
+
+    async def none_left(host: str, port: int, **given: Any) -> Any:
+        if port == 5900 or short_of_files == "both ports":
+            raise OSError(errno.EMFILE, "Too many open files")
+        if "greets" not in short_of_files:
+            raise ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
+        return await connect(host, greets.getsockname()[1], **given)
+
+    def greet() -> None:
+        taken, _ = greets.accept()
+        with taken:
+            taken.sendall(b"RFB 003.008\n")
+            taken.recv(1)
+
+    with socket.create_server(("127.0.0.1", 0)) as greets:
+        if "greets" in short_of_files:
+            threading.Thread(target=greet, daemon=True).start()
+        monkeypatch.setattr(asyncio, "open_connection", none_left)
+        nobody = f"http://127.0.0.1:{closed_port()}"
+        result = looked_for([Target("127.0.0.1", nobody, nobody)], monkeypatch)
+    if "greets" in short_of_files:
+        assert [entry["kind"] for entry in result["found"]] == ["vnc"] and result["notes"] == []
+    else:
+        assert result["found"] == []
+        assert result["notes"] == ["1 address could not be asked: the computer qKVM runs on had no connection to give just now (EMFILE). Search again in a moment."]
 
 
 def test_kvms_can_be_put_in_groups(tmp_path: Path, fake: FakeKvm) -> None:

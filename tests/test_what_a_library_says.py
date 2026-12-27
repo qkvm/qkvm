@@ -30,6 +30,7 @@ import pytest
 
 from qkvm import cli, kvm
 from qkvm.kvm import DeviceSpec, KvmDevice
+from tests.own_ports import no_more_calls
 from tests.test_device_limits import GUID, OddDevice, frame
 from tests.test_wall import port_to_listen_on
 
@@ -81,7 +82,7 @@ class InOneBreath:
             conn.close()
 
     def stop(self) -> None:
-        self._sock.close()
+        no_more_calls(self._sock)
 
 
 class Terminal(io.StringIO):

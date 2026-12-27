@@ -36,6 +36,7 @@ BEGIN, POLL, LOOK, ANSWER = (f"/api/v1/handoff/{each}" for each in ("begin", "po
 DESK = "192.0.2.20"  # the computer the program and its person's browser are on
 HERE = "http://testserver"  # the wall's address, as the program is connected to it and as a browser names the page's own
 AT_HOME = {"Origin": HERE}  # (which every browser says with a request of the page's)
+TOO_SOON = handoff.TOO_SOON  # (as the program has it: `fast` sets it aside)
 
 
 @pytest.fixture(autouse=True)
@@ -133,6 +134,22 @@ def another_code(than: str) -> str:
 
 
 # --- how it goes -------------------------------------------------------------------------------------------------------
+
+
+def test_the_seconds_left_are_never_more_than_a_code_has(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A time put forward by 300 s and taken from itself is a hair above 300 at some, and was said as 301 where the clock had
+    # not moved on between the two: on Windows, before Python 3.13, it moves in steps of 16 ms.
+    clock = [0.0]
+    monkeypatch.setattr(handoff, "_now", lambda: clock[0])
+    said = set()
+    for thousandths in range(2_035_000, 2_036_000):  # (a computer up for 34 minutes)
+        clock[0] = thousandths / 1000
+        said.add(handoff.Handoff(id="x", challenge="", wall="", address="", counted="192.0.2.1").left())
+    assert said == {300}
+    made = handoff.Handoff(id="x", challenge="", wall="", address="", counted="192.0.2.1")
+    for later, left in ((0.4, 300), (1.0, 299), (299.5, 1), (300.0, 0), (301.0, 0)):
+        clock[0] = made.at + later
+        assert made.left() == left, later
 
 
 def test_a_program_is_signed_in_by_a_person_who_types_its_code_in_the_browser(tmp_path: Path) -> None:
@@ -1080,15 +1097,16 @@ def test_what_is_kept_of_a_request_hands_nobody_a_sign_in(tmp_path: Path) -> Non
 
 
 def test_a_program_that_asks_too_fast_is_told_to_wait_and_still_gets_through(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, later: Callable[[float], None]) -> None:
-    monkeypatch.setattr(handoff, "TOO_SOON", 1.0)
+    assert TOO_SOON == 1.0
+    monkeypatch.setattr(handoff, "TOO_SOON", 30.0)  # (by the clock moved here: a computer that stands still for a second is in time)
     with wall(tmp_path) as admin:
         program = Program(admin).begin()
         hasty = program.poll()
         assert refused(hasty) == (429, "rate_limited") and hasty.headers["retry-after"] == "3"
         assert yes(admin, program).status_code == 200
-        later(0.6)
+        later(18.0)
         assert refused(program.poll()) == (429, "rate_limited")
-        later(0.6)  # (asked twice within the second: let through all the same once it is over)
+        later(18.0)  # (asked twice within the time: let through all the same once it is over)
         assert program.signed_in()["user"]["name"] == "admin"
 
 
