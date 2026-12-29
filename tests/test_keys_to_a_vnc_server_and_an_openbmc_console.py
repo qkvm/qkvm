@@ -152,14 +152,14 @@ def test_a_vnc_servers_screen_live_with_its_keys_and_pointer(tmp_path: Path, vnc
 
 @pytest.mark.parametrize("end", ENDS)
 def test_what_a_line_had_down_on_a_vnc_server_is_let_go_of_at_every_end(tmp_path: Path, vnc: FakeVnc, monkeypatch: pytest.MonkeyPatch, end: str) -> None:
-    if end == "idle":
-        monkeypatch.setattr(live, "IDLE_GIVE_BACK", 1.5)
     with Wall(tmp_path) as wall:
         admin = wall.browser()
         device = wall.add(admin, vnc.url)
         line = holder_of(wall, admin, device, end)
         assert line.picture(timeout=20).kind == 2
         held(line, vnc.state)
+        if end == "idle":  # (from here on: before, they had to be taken and pressed within it)
+            monkeypatch.setattr(live, "IDLE_GIVE_BACK", 1.5)
         if end != "wall_stopped":
             end_it(wall, admin, device, line, end)
             nothing_left_down(vnc.state, end)

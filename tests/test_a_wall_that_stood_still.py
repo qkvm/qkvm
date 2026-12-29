@@ -9,6 +9,7 @@ does a picture that has come and waits to be decoded; a JetKVM that falls silent
 from __future__ import annotations
 
 import asyncio
+import threading
 import time
 from types import SimpleNamespace
 from typing import Any
@@ -114,11 +115,12 @@ def test_a_jetkvm_whose_key_frame_has_come_and_is_being_decoded_is_not_said_to_h
     from aiortc.codecs import h264
 
     asked: list[Any] = []
-    slow_until, key_at, decoded_at = [0.0], [0.0], [0.0]
+    slow = threading.Event()  # (set until decoding has fallen behind, however many units may wait)
+    key_at, decoded_at = [0.0], [0.0]
     real = video.H264Decoder.decode
 
     def decode(self: Any, encoded: Any) -> Any:
-        if time.monotonic() < slow_until[0]:
+        if slow.is_set():
             time.sleep(0.3)
         elif key_at[0] and not decoded_at[0] and video.key_frame(encoded.data):
             time.sleep(1.0)
@@ -143,8 +145,10 @@ def test_a_jetkvm_whose_key_frame_has_come_and_is_being_decoded_is_not_said_to_h
 
     async def test(wall: jetkvm.JetKvmDevice, held: jetkvm._Session) -> None:
         failures = wall._failures
-        slow_until[0] = time.monotonic() + 1.5
-        await until(lambda: bool(asked), "decoding never fell behind", 10)
+        asked.clear()
+        slow.set()
+        await until(lambda: bool(asked), "decoding never fell behind", 60)
+        slow.clear()
         await until(lambda: time.monotonic() - held.frame_at > 6.0 or held.done.is_set(), "pictures went on", 15)
         assert not held.done.is_set(), (said_of(held), held.anew)
         last, key_at[0] = held.frame_at, time.monotonic()

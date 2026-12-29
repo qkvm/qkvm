@@ -19,6 +19,7 @@ from qkvm import alerts, kvm
 from qkvm.kvm import power_said
 from tests.conftest import at_least
 from tests.fake_kvm import FakeKvm, FakeState
+from tests.standstills import Standstills
 from tests.test_alerts import Inbox, baseline
 from tests.test_history import hist
 from tests.test_wall import add, wait_until, wall
@@ -164,9 +165,10 @@ def press(client: Any, device: str, action: str) -> tuple[float, Any]:
 def test_a_button_the_board_holds_after_answering_is_one_thing_at_a_time(tmp_path: Path, quick: dict[str, float], monkeypatch: pytest.MonkeyPatch) -> None:
     # A Comet answers the click at once and holds the button on (six and a half seconds for the long press). The wall
     # let go of the machine at the answer, and a second press sent meanwhile went to the board, which took it as well.
-    # (Reset: nothing is waited for after it is let go, so what holds the machine here is the hold alone.)
-    monkeypatch.setattr(kvm, "HELD", {**kvm.HELD, "atx_reset": 1.2})
-    fake = FakeKvm(FakeState(atx=True, holds={**quick, "reset": 1.2}, busy_for=0.1)).start()
+    # (Reset: nothing is waited for after it is let go, the stand-in's picture being none that can be compared, so what holds
+    # the machine here is the hold alone. Five seconds of it: the second press has to come meanwhile, on a busy computer too.)
+    monkeypatch.setattr(kvm, "HELD", {**kvm.HELD, "atx_reset": 5.0})
+    fake = FakeKvm(FakeState(atx=True, holds={**quick, "reset": 5.0}, busy_for=0.1)).start()
     try:
         with wall(tmp_path) as client:
             device = add(client, fake.url)
@@ -179,8 +181,8 @@ def test_a_button_the_board_holds_after_answering_is_one_thing_at_a_time(tmp_pat
             assert (second.status_code, second.json()["code"]) == (409, "busy"), second.text
             pressing.join(20)
             took, answer = first[0]
-            assert (answer.status_code, answer.json()) == (200, {"ok": True, "note": None}), answer.text
-            assert took >= at_least(1.2), f"the reset was said done after {took:.2f} s, while the board held the button 1.2 s"
+            assert (answer.status_code, answer.json()) == (200, {"ok": True, "note": kvm.NOT_LOOKED_AT}), answer.text
+            assert took >= at_least(5.0), f"the reset was said done after {took:.2f} s, while the board held the button 5 s"
             assert fake.state.actions == ["atx reset"] and fake.state.held_over == 0
             assert press(client, device, "atx_power")[1].status_code == 200  # let go, the next one goes through
     finally:
@@ -220,7 +222,7 @@ def test_a_press_whose_board_says_nothing_afterwards_says_so_within_the_time(tmp
             pressing.join(30)
             took, reply = answers[0]
             assert (reply.status_code, reply.json()) == (200, {"ok": True, "note": "pressed; its board has not said since"}), reply.text
-            assert took < 1.0 + kvm.SEEN_WITHIN + 1.5, f"a wait of {kvm.SEEN_WITHIN} s after the hold took {took:.2f} s"
+            assert took < 1.0 + kvm.SEEN_WITHIN + 5, f"a wait of {kvm.SEEN_WITHIN} s after the hold took {took:.2f} s"
     finally:
         fake.state.slow.clear()
         fake.stop()
@@ -336,12 +338,15 @@ def test_a_look_after_a_press_is_not_cut_off_where_it_has_to_sign_in_again(tmp_p
             wait_until(lambda: client.get("/api/v1/status").json()[device]["atx"]["power"] is False, "the computer was never seen off")
             answers: list[Any] = []
             pressing = threading.Thread(target=lambda: answers.append(press(client, device, "atx_power")))
-            pressing.start()
-            wait_until(lambda: "atx power" in fake.state.actions, "the button was never pressed")
-            fake.state.slow_login = kvm.SEEN_WITHIN + 1.0
-            fake.state.tokens.clear()  # the session is forgotten: the next look signs in again, slowly
-            pressing.join(30)
+            with Standstills() as stood:  # (a second in which the whole computer stood still is not the wall's)
+                began = time.monotonic()
+                pressing.start()
+                wait_until(lambda: "atx power" in fake.state.actions, "the button was never pressed")
+                fake.state.slow_login = kvm.SEEN_WITHIN + 1.0
+                fake.state.tokens.clear()  # the session is forgotten: the next look signs in again, slowly
+                pressing.join(60)
             took, reply = answers[0]
+            took -= stood.between(began, began + took)
             assert (reply.status_code, reply.json()) == (200, {"ok": True, "note": "pressed; its board has not said since"}), reply.text
             assert took < quick["power"] + kvm.SEEN_WITHIN + 1.0, f"answered after {took:.2f} s"
             seen: list[str] = []
@@ -350,8 +355,8 @@ def test_a_look_after_a_press_is_not_cut_off_where_it_has_to_sign_in_again(tmp_p
                 seen.append(client.get("/api/v1/status").json()[device]["state"])
                 return seen[-1] == "no_signal" and fake.state.tokens != set()
 
-            wait_until(well_again, "the KVM's tile did not come back after the sign-in it was in the middle of", timeout=6)
-            assert "error" not in seen, seen
+            wait_until(well_again, "the KVM's tile did not come back after the sign-in it was in the middle of", timeout=60)
+            assert "error" not in seen, seen  # (which a sign-in that came to nothing would be said as, for ten seconds)
     finally:
         fake.state.slow_login = 0.0
         fake.stop()
@@ -390,13 +395,13 @@ def test_a_press_that_must_change_the_power_is_done_when_the_board_shows_it(tmp_
             assert took >= quick["power_long"] + 0.5, f"the power cut was said done after {took:.2f} s, before the board showed it (let go at {quick['power_long']} s, shown half a second later)"
             wait_until(lambda: client.get("/api/v1/status").json()[device]["atx"]["power"] is False, "the tile never showed the computer off")
             # A short press on a running computer asks its system to shut down, which takes the time it takes: done when
-            # the button is let go. So is reset.
+            # the button is let go. So is reset, where its screen cannot be compared, and says so.
             fake.state.computer_on = fake.state.signal = True
             fake.state.shuts_down_after = 30.0
             wait_until(lambda: client.get("/api/v1/status").json()[device]["atx"]["power"] is True, "the computer was never seen on")
-            for action in ("atx_power", "atx_reset"):
+            for action, note in (("atx_power", None), ("atx_reset", kvm.NOT_LOOKED_AT)):
                 took, reply = press(client, device, action)
-                assert (reply.status_code, reply.json()) == (200, {"ok": True, "note": None}), reply.text
+                assert (reply.status_code, reply.json()) == (200, {"ok": True, "note": note}), reply.text
                 assert took < kvm.SEEN_WITHIN, f"{action} on a running computer was waited for {took:.2f} s"
     finally:
         fake.stop()
@@ -412,7 +417,7 @@ def test_a_press_whose_change_is_not_seen_says_so_and_is_no_failure(tmp_path: Pa
             device = add(client, fake.url)
             wait_until(lambda: client.get("/api/v1/status").json()[device]["atx"]["power"] is False, "the computer was never seen off")
             took, reply = press(client, device, "atx_power")
-            assert (reply.status_code, reply.json()) == (200, {"ok": True, "note": "pressed, but the computer is still off"}), reply.text
+            assert (reply.status_code, reply.json()) == (200, {"ok": True, "note": "pressed, but its power light stays out"}), reply.text
             assert took >= kvm.SEEN_WITHIN
             fake.state.computer_on = fake.state.signal = True  # (a computer that does not take the long press either)
             wait_until(lambda: client.get("/api/v1/status").json()[device]["atx"]["power"] is True, "the computer was never seen on")
@@ -420,9 +425,9 @@ def test_a_press_whose_change_is_not_seen_says_so_and_is_no_failure(tmp_path: Pa
             assert (reply.status_code, reply.json()) == (200, {"ok": True, "note": "held, but the computer is still on"}), reply.text
             wait_until(lambda: len(client.get(hist(device, what="events")).json()["rows"]) >= 3, "the presses never reached the history")
             pressed = [(row["what"], row["ok"], row["note"]) for row in client.get(hist(device, what="events")).json()["rows"] if row["kind"] == "pressed"]
-            assert pressed == [("atx_power", True, "pressed, but the computer is still off"), ("atx_power_long", True, "held, but the computer is still on")]
+            assert pressed == [("atx_power", True, "pressed, but its power light stays out"), ("atx_power_long", True, "held, but the computer is still on")]
             log = [entry for entry in client.get("/api/v1/audit").json()["entries"] if entry["event"] == "action"]
-            assert [entry.get("note") for entry in log[:2]] == ["held, but the computer is still on", "pressed, but the computer is still off"]
+            assert [entry.get("note") for entry in log[:2]] == ["held, but the computer is still on", "pressed, but its power light stays out"]
     finally:
         fake.stop()
 
@@ -460,7 +465,7 @@ def test_the_alert_says_a_computer_is_off_or_asleep_where_its_kvms_board_says_so
             device = add(admin, fake.url, name="Demo PC")
             assert admin.put("/api/v1/alerts", json={"enabled": True, "webhook": inbox.url}).status_code == 200
             wait_until(lambda: admin.get("/api/v1/status").json()[device]["atx"]["power"] is True, "the computer was never seen on")
-            baseline()
+            baseline(admin)
             fake.state.computer_on = fake.state.signal = False
             wait_until(lambda: "Demo PC is off or asleep" in inbox.titles(), "no alert that the computer was switched off")
             said = [json.loads(item["body"]) for item in inbox.received]

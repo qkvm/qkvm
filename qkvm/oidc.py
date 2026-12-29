@@ -28,6 +28,7 @@ wall's own; a refusal says why in words of this program's own.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
 import hashlib
@@ -37,9 +38,10 @@ import math
 import re
 import secrets
 import time
-from collections.abc import Awaitable, Callable, Collection
+from collections import Counter
+from collections.abc import Awaitable, Callable, Collection, Coroutine
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from cryptography.exceptions import InvalidSignature
@@ -82,6 +84,7 @@ MOST_UNDER_WAY_OF_ONE = 20  # ...and from one address (an IPv6 network counts as
 KEYS_AGAIN_AFTER = 300.0  # seconds before the provider's keys are fetched again for a token whose key they do not have
 KEPT_FOR = 3600.0  # seconds what the provider says of itself, and its keys, are kept before they are asked for anew
 TRIED_AGAIN_AFTER = 10.0  # seconds a provider that could not be asked is not asked again (everybody's button says why)
+MOST_WAITING = 50  # who wait at once, by the button, for what the provider says of itself: one more is told that it has not answered yet
 MOST_DOCUMENT = 64 * 1024  # bytes of what a provider says of itself (/.well-known/openid-configuration)
 MOST_KEY_SET = 256 * 1024  # bytes of its set of keys
 MOST_TOKENS = 256 * 1024  # bytes of the token endpoint's answer, and of userinfo's (an ID token with many groups is long)
@@ -647,6 +650,7 @@ def domain_refusal(claims: dict[str, Any], settings: OidcSettings) -> Refusal | 
 
 
 Own = Callable[[], Awaitable[egress.Own]]
+Answer = TypeVar("Answer")
 
 
 class Client:
@@ -656,12 +660,44 @@ class Client:
         self._own = own  # this wall's own addresses, which nothing is sent to (egress.judge)
         self._provider: tuple[str, float, Provider] | None = None  # (issuer, when it was asked, what it said)
         self._keys: tuple[str, float, list[Key]] | None = None  # (where they were fetched, when, what they are)
-        self._failed: tuple[str, float, Refusal] | None = None  # (issuer, when, why) of the last ask that failed
+        self._failed: tuple[str, float, str, str] | None = None  # (issuer, when, why: a Refusal's two) of the last ask that failed
+        self._asking: dict[tuple[str, ...], asyncio.Task[Any]] = {}  # what is being asked just now
+        self._waiting: Counter[tuple[str, ...]] = Counter()  # ...and how many wait for it
         self.fetches = 0  # how often its keys were fetched (for the tests: no more than KEYS_AGAIN_AFTER lets)
 
     def forget(self) -> None:
         """The settings changed: nothing is taken from the provider as it was."""
         self._provider = self._keys = self._failed = None
+        self._asking = {}
+
+    async def _once(self, what: tuple[str, ...], most: int, ask: Callable[[], Coroutine[Any, Any, Answer]]) -> Answer:
+        """Asked once for all who want it now, by a task of its own: anybody may press the button, and a provider that is slow
+        had a request of ours for each. Whoever hangs up ends it for nobody else."""
+        if self._waiting[what] >= most:
+            raise Refusal("not_reached", "The provider was asked and has not answered yet. Try again in a moment")
+        asking = self._asking.get(what)
+        if asking is None:
+
+            def answered(asked: asyncio.Task[Any]) -> None:
+                if self._asking.get(what) is asked:
+                    del self._asking[what]
+                if not asked.cancelled():
+                    asked.exception()  # (looked at, or Python writes it into the log where nobody waits for it any more)
+
+            asking = self._asking[what] = asyncio.get_running_loop().create_task(ask())
+            asking.add_done_callback(answered)
+        self._waiting[what] += 1
+        try:
+            await asyncio.wait({asking})
+        finally:
+            self._waiting[what] -= 1
+            if not self._waiting[what]:
+                del self._waiting[what]
+        failed = asking.exception()
+        if isinstance(failed, Refusal):
+            raise Refusal(failed.code, failed.said)  # (one each: raised again, the same one would hold on to all who had it before)
+        answer: Answer = asking.result()
+        return answer
 
     async def _get(self, url: str, settings: OidcSettings, most: int, what: str, headers: dict[str, str] | None = None) -> egress.Reply:
         try:
@@ -676,20 +712,25 @@ class Client:
             raise Refusal("unreadable", f"What {what} sent is larger than it can be")
         return reply
 
-    async def provider(self, settings: OidcSettings) -> Provider:
-        """What the provider says of itself: asked once in a while (KEPT_FOR), and not again for a while where that failed."""
+    async def provider(self, settings: OidcSettings, began: bool = False) -> Provider:
+        """What the provider says of itself: asked once in a while (KEPT_FOR), and not again for a while where that failed.
+        `began`: for a sign-in on its way back. What was good as it began is good for it still, whatever became of it since."""
         now = time.monotonic()
-        if self._provider is not None and self._provider[0] == settings.issuer and now - self._provider[1] < KEPT_FOR:
+        kept = KEPT_FOR + (STARTED_WITHIN if began else 0)
+        if self._provider is not None and self._provider[0] == settings.issuer and now - self._provider[1] < kept:
             return self._provider[2]
         if self._failed is not None and self._failed[0] == settings.issuer and now - self._failed[1] < TRIED_AGAIN_AFTER:
-            raise self._failed[2]
+            raise Refusal(*self._failed[2:])
+        return await self._once(("provider", settings.issuer, str(settings.private)), MOST_WAITING, lambda: self._ask_provider(settings))
+
+    async def _ask_provider(self, settings: OidcSettings) -> Provider:
         try:
             reply = await self._get(settings.issuer.rstrip("/") + "/.well-known/openid-configuration", settings, MOST_DOCUMENT, "The provider")
             if reply.status != 200:
                 raise Refusal("discovery", f"The provider answered HTTP {reply.status} where it says what it is (/.well-known/openid-configuration)")
             found = provider_from(_object(reply.body, "the provider"), settings.issuer)
         except Refusal as ex:
-            self._failed = (settings.issuer, time.monotonic(), ex)
+            self._failed = (settings.issuer, time.monotonic(), ex.code, ex.said)
             raise
         self._provider, self._failed = (settings.issuer, time.monotonic(), found), None
         return found
@@ -703,6 +744,10 @@ class Client:
             known = kid is None or any(key.kid == kid for key in self._keys[2])
             if age < KEPT_FOR and (known or age < KEYS_AGAIN_AFTER):
                 return self._keys[2]
+        # (Whoever needs them was just signed in at the provider: nobody is sent away here for how many wait.)
+        return await self._once(("keys", provider.jwks_uri, str(settings.private)), MOST_UNDER_WAY, lambda: self._ask_keys(provider, settings))
+
+    async def _ask_keys(self, provider: Provider, settings: OidcSettings) -> list[Key]:
         reply = await self._get(provider.jwks_uri, settings, MOST_KEY_SET, "The provider's set of keys")
         self.fetches += 1
         if reply.status != 200:

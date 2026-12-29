@@ -67,8 +67,15 @@ class Syslog:
         if self._sender is None:
             with self._starting:
                 if self._sender is None:
-                    self._sender = threading.Thread(target=self._send_on, name="activity-forward", daemon=True)
-                    self._sender.start()
+                    try:
+                        sender = threading.Thread(target=self._send_on, name="activity-forward", daemon=True)
+                        sender.start()
+                    except (RuntimeError, MemoryError) as ex:  # (no thread to be had: what waits is sent once the next entry finds one)
+                        if time.monotonic() - self._told > 60:
+                            self._told = time.monotonic()
+                            log.warning("the activity log cannot be sent on just now: no thread could be started for it (%s); the file has every entry", ex)
+                        return
+                    self._sender = sender  # (once it runs: one that never did was taken for one, and nothing was sent any more)
 
     def message(self, line: str) -> bytes:
         """One entry as a syslog message."""
@@ -86,10 +93,14 @@ class Syslog:
         return f"<{FACILITY * 8 + severity}>1 {when} {self._name} qkvm - {event} - {line.strip()}".encode()
 
     def _send_on(self) -> None:
+        with self._starting:
+            if self._sender is not threading.current_thread():
+                return  # (its start was said to have failed, though it runs: another is started in its place)
         link: socket.socket | None = None
         while True:
-            message = self.message(self._waiting.get())
+            line = self._waiting.get()
             try:
+                message = self.message(line)
                 if self.how == "udp":
                     family = socket.getaddrinfo(self.host, self.port, type=socket.SOCK_DGRAM)[0]
                     if link is None:
@@ -99,10 +110,10 @@ class Syslog:
                     if link is None:
                         link = socket.create_connection((self.host, self.port), timeout=CONNECT_WITHIN)
                     link.sendall(message + b"\n")  # one message a line, as collectors take it over TCP
-            except (OSError, ValueError) as ex:  # (the second: a name no lookup takes. It ended this thread, and the sending with it.)
+            except Exception as ex:  # (a name no lookup takes, no memory: whatever it is, it does not end this thread, and the sending with it)
                 if link is not None:
                     link.close()
                     link = None
                 if time.monotonic() - self._told > 60:
                     self._told = time.monotonic()
-                    log.warning("the activity log could not be sent on to %s:%s (%s); the file has every entry", self.host, self.port, ex)
+                    log.warning("the activity log could not be sent on to %s:%s (%s); the file has every entry", self.host, self.port, ex if str(ex) else type(ex).__name__)

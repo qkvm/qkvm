@@ -382,19 +382,19 @@ def test_the_token_goes_in_a_header_and_into_no_log(tmp_path: Path, pve: FakePro
 
 
 def test_one_console_is_held_while_somebody_looks_and_let_go_of_after(pve: FakeProxmox, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(proxmox.ProxmoxConsole, "LET_GO_AFTER", 1.0)
+    monkeypatch.setattr(proxmox.ProxmoxConsole, "LET_GO_AFTER", 4.0)  # (a computer that stands still for one second lets go of nothing)
 
     async def run() -> None:
         device = a_guest(pve)
         try:
             await device.status()
             await picture_of(device)
-            for _ in range(30):  # three seconds of a tile that is looked at: one console all along
+            for _ in range(60):  # six seconds of a tile that is looked at: one console all along
                 await device.snapshot(640)
                 await asyncio.sleep(0.1)
             assert consoles_opened(pve) == 1 and pve.state.consoles == 1
-            deadline = time.monotonic() + 5
-            while pve.state.consoles and time.monotonic() < deadline:  # nobody looks: let go of a second after
+            deadline = time.monotonic() + 15
+            while pve.state.consoles and time.monotonic() < deadline:  # nobody looks: let go of four seconds after
                 await asyncio.sleep(0.05)
             assert pve.state.consoles == 0 and consoles_opened(pve) == 1
             await device.status()

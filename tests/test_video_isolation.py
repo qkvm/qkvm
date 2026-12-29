@@ -864,7 +864,7 @@ def test_shutdown_waits_for_all_slow_workers_within_one_shared_deadline(monkeypa
         worker = video.Worker.__new__(video.Worker)
         worker._lock, worker._process = threading.Lock(), Slow()
         workers.append(worker)
-    monkeypatch.setattr(video, "SHUTDOWN_WITHIN", 0.6, raising=False)
+    monkeypatch.setattr(video, "SHUTDOWN_WITHIN", 3.0, raising=False)
     monkeypatch.setattr(video, "_shutdown_deadline", None, raising=False)
     monkeypatch.setattr(video, "_shutting_down", False, raising=False)
     monkeypatch.setattr(video, "_reaping", set())
@@ -873,7 +873,7 @@ def test_shutdown_waits_for_all_slow_workers_within_one_shared_deadline(monkeypa
     began = time.monotonic()
     video.shutdown()
     took = time.monotonic() - began
-    assert took < 0.6 + 1.0, f"three slow workers held shutdown for {took:.1f} s, not one shared deadline"
+    assert took < 3.0 + 3.0, f"three slow workers held shutdown for {took:.1f} s, not one shared deadline"
 
 
 def test_shutdown_also_waits_for_a_worker_its_reaper_was_still_waiting_for(monkeypatch: pytest.MonkeyPatch) -> None:

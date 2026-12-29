@@ -947,7 +947,9 @@ class FakeAmt:
             try:
                 if first.getsockname()[1] + 2 > 65535:
                     raise OSError("no port two above it")  # (the system handed out 65534 or 65535: bind() would raise OverflowError)
-                second = local_socket(first.getsockname()[1] + 2)
+                # (Chosen by its number, it may be one the system would hand to nobody: another test's stand-in is away from it.
+                # That one, back a moment later, was refused: "Address already in use".)
+                second = local_socket(first.getsockname()[1] + 2, nobodys=not port)
                 # (Listening at once: a socket bound with SO_REUSEADDR that does not listen yet can share its port with another
                 # test process's, and then the second to listen is refused. Listening, the port is this one's alone.)
                 first.listen(128)

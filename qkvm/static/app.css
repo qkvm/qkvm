@@ -221,6 +221,7 @@ select { height: 32px; padding: 0 8px; cursor: pointer; }
 /* Password box with its show/hide button */
 .password-box { position: relative; display: block; }
 .password-box input { padding-right: 38px; }
+.password-box input::-ms-reveal { display: none; }  /* (Edge has an eye of its own, beside the one that is there) */
 .reveal {
   position: absolute;
   inset: 1px 1px 1px auto;
@@ -325,7 +326,7 @@ select { height: 32px; padding: 0 8px; cursor: pointer; }
   border-radius: 6px;
   box-shadow: var(--shadow-lg);
   overflow: hidden;
-  overflow: clip;  /* (cut at its corners as before, and as high as what is in it: beside "hidden" alone a card higher than the window stood out over its top, where nothing scrolls to) */
+  overflow: clip;  /* (cut at its corners as before, and as high as what is in it: beside "hidden" alone a card higher than the window stood out over its top, where nothing scrolls to. And no box that scrolls: what sticks in it sticks to the window) */
   animation: rise .4s var(--ease) both;
 }
 .hero {
@@ -417,6 +418,10 @@ select { height: 32px; padding: 0 8px; cursor: pointer; }
 .card > .theme-toggle { position: absolute; top: 14px; right: 14px; }
 .card > :not(.theme-toggle) { animation: rise .35s var(--ease) both; }
 .card h2 { margin: 6px 44px 8px 0; font-size: 18px; }
+/* The buttons of a step that is higher than the window: at its foot, and in sight all the while. (Down to the window's edge, over
+   the page's own 16 px: what scrolls showed again under them.) */
+.card .foot { position: sticky; bottom: -16px; z-index: 1; margin: 16px -28px -32px; padding: 14px 28px; background: var(--panel); border-top: 1px solid var(--line); }
+.auth:has(.foot) { scroll-padding-bottom: 72px; }  /* (what is brought into sight, by the Tab key too, is brought over it: 61 px of it) */
 /* Signing in through the team's identity provider: its button first, as wide as the form, and the password's way under it. */
 .provider-sign-in { display: grid; gap: 8px; margin: 6px 0 4px; }
 .provider-sign-in > button { width: 100%; justify-content: center; }
@@ -481,11 +486,20 @@ button.brand-mini:hover .wordmark { color: var(--accent-text); }
 .display-bar .check[hidden] { display: none; }
 .shell.display.awake .display-bar, .shell.display .display-bar:focus-within { opacity: 1; pointer-events: auto; }
 
-/* KVMs found on the network, in the Add KVMs dialog */
-.found { padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--inset); }
-.found[hidden] { display: none; }
-.found .picklist { margin-left: 0; }
-.found p { margin: 0 0 8px; }
+/* Find KVMs: one box that holds still. What is searched, with Stop and Search at its right, the line for what is said and
+   the buttons at its foot keep their size and place; only the list between them scrolls (the networks, then what was found).
+   The field for another network stands under the list, always in sight. */
+dialog.dialog.finder { width: min(660px, calc(100vw - 24px)); height: min(720px, calc(100vh - 24px)); }
+dialog.finder .dialog-body { display: flex; flex-direction: column; flex: 1; gap: 14px; min-height: 0; overflow: hidden; }
+dialog.finder .dialog-body > * { flex: none; margin: 0; }
+.find-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px 24px; }
+.find-head .section-does { flex: none; }
+.find-what { height: calc(3 * 1.5em); margin: 0; overflow-y: auto; overflow-wrap: anywhere; line-height: 1.5; }
+dialog.finder .dialog-body > .find-list { flex: 1 1 0; min-height: 80px; overflow-y: auto; }
+.find-list .lines:not(:last-child) { margin-bottom: 14px; }
+.find-list > .muted { margin: 0 0 8px; }
+.find-list .pick-twice > .check { flex: 1; }
+@media (max-width: 560px) { .find-head { flex-direction: column; align-items: stretch; } }
 .actions.left { justify-content: flex-start; }
 
 /* A button that reads as a link: for a way out that should not compete with the main button */
@@ -1011,9 +1025,23 @@ pre.wrap { white-space: pre-wrap; word-break: break-all; margin: 0 0 14px; }
   white-space: nowrap;
   border-top: 1px solid var(--line);
 }
-.name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
-.host { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+/* The name comes first: whole, up to two thirds of the line. The rest shares what it leaves, and where that is too little it
+   gives way in this order: the address, the model, the numbers. What stays goes last (a warning, "over plain HTTP",
+   "Stills, 3 min ago"). Of the first three nothing is left rather than less than 36 px: each has a line under the one that
+   can be seen, for what does not fit beside its strut. The whole line is its title. (The desktop app has the same numbers.) */
+.name { flex: 1 0 calc((100% - 16px) * 2 / 3); max-width: max-content; font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+.host { flex: 0 1e9 auto; margin-left: -8px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.host > span { padding-left: 8px; }
 .meta { margin-left: auto; padding-left: 6px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.tile .meta { display: flex; min-width: 0; }
+.meta > .model { flex: 0 1e12 auto; }
+.meta > .known { flex: 0 1e6 auto; }
+.meta > .stays { flex: 0 1 auto; }
+.host, .meta > span { display: flex; flex-wrap: wrap; align-content: flex-start; min-width: 0; height: 1.5em; overflow: hidden; }
+.host::before, .meta > span::before { content: ""; height: 1.5em; }
+.host > span, .meta > span > span { flex: 1 1 36px; max-width: max-content; white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+.host > span { flex-basis: 44px; }
+.meta > .stays > span { flex-basis: 0; }
 
 /* The bar that appears while KVMs are being picked for a bulk action */
 .bulkbar {
@@ -1454,6 +1482,7 @@ dialog.settings .dialog-body { display: grid; grid-template-columns: 212px minma
 /* --- toasts ------------------------------------------------------------------ */
 
 .toasts { position: fixed; right: 16px; bottom: 16px; z-index: 2147483647; display: grid; gap: 8px; max-width: min(400px, calc(100vw - 32px)); }
+.toasts.up { top: 16px; bottom: auto; }  /* (where it would lie over the button that was pressed) */
 .toast {
   display: flex;
   align-items: flex-start;
@@ -1470,6 +1499,7 @@ dialog.settings .dialog-body { display: grid; grid-template-columns: 212px minma
 .toast.ok .icon { color: var(--ok); }
 .toast.error .icon { color: var(--bad); }
 .toast.working .spinner { margin-top: 3px; color: var(--accent-text); }
+.toast:not(.working) { cursor: pointer; }
 .toast.leaving { animation: toast-out .25s var(--ease) forwards; }
 @keyframes toast-in { from { opacity: 0; transform: translateX(24px); } }
 @keyframes toast-out { to { opacity: 0; transform: translateX(24px); } }
@@ -1529,6 +1559,7 @@ dialog.settings .dialog-body { display: grid; grid-template-columns: 212px minma
   .hero h1 { margin-top: 8px; font-size: 22px; }
   .hero-wall, .features { display: none; }
   .card { padding: 22px; }
+  .card .foot { margin: 16px -22px -22px; padding: 12px 22px; }
   .bulkbar { left: 12px; right: 12px; bottom: 12px; flex-wrap: wrap; transform: none; animation: rise .3s var(--ease) both; }
 }
 @media (max-width: 560px) {

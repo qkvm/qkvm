@@ -60,8 +60,9 @@ def factory() -> Callable[[], asyncio.AbstractEventLoop] | None:
 
 
 def options() -> dict[str, Any]:
-    """The same for the web server (uvicorn.Config)."""
-    return {"loop": f"{__name__}:{make.__name__}"} if factory() is not None else {}
+    """The same for the web server (uvicorn.Config). Python's own by its name: as it comes, the web server takes uvloop where
+    that happens to be installed beside it, which qKVM was never run on."""
+    return {"loop": f"{__name__}:{make.__name__}" if factory() is not None else "asyncio"}
 
 
 def run(work: Coroutine[Any, Any, T]) -> T:

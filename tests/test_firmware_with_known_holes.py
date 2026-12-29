@@ -210,6 +210,7 @@ def test_what_is_told_says_what_to_do_and_where_it_is_from() -> None:
         assert hole["first"] == listed.get("first")
     # What is to be done before an update is with the hole it is about, and nowhere else.
     assert [hole["id"] for hole in found["holes"] if hole["first"]] == ["glinet-2026-11"]
+    assert [hole["known_as"] for hole in found["holes"] if hole["first"]] == [["CVE-2026-156900"]]  # (the number it was given on 2026-12-22)
 
 
 # --- the file ----------------------------------------------------------------------------------------------------

@@ -29,7 +29,7 @@ import weakref
 from collections import OrderedDict
 from operator import attrgetter
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ClassVar
+from typing import TYPE_CHECKING, Any, ClassVar, cast
 from urllib.parse import urlsplit
 
 import uvicorn
@@ -38,7 +38,7 @@ from uvicorn.protocols.websockets.websockets_sansio_impl import WebSocketsSansIO
 from websockets.exceptions import InvalidState
 from websockets.frames import Frame
 
-from . import _loop, activity, backup, history, live, unlock, vault_migration
+from . import _loop, activity, backup, doors, history, live, unlock, vault_migration
 from ._version import __version__
 from ._folders import GENERAL, READ, folder_judged, for_consoles, in_powershell, judged as one_judged, keeps_no_permissions, not_alone, not_ours, open_above, open_private, own_folder, private, private_folder, setowner_line
 from ._where import default_data_dir
@@ -223,6 +223,7 @@ def idle_kept_most() -> int:
 
 HEADERS_WITHIN = 20.0  # seconds a connection has to say what it wants: a request's first line and its headers
 STALLED_AFTER = 20.0  # seconds an answer may wait for its caller to take some more of it
+IN_LUMPS = 4  # ...and so many times as long where that is only seen a lump at a time (Http._wait_for_the_taker)
 TAKEN_AT_LEAST = 4096  # bytes of a waiting answer that have to be taken in that time for the wait to go on
 # Connections kept between requests (answered, and waiting for their next request: timeout_keep_alive) at once, at the most;
 # past it, the one kept longest is let go (Http). One cheap request that nobody has to sign in for keeps a connection, an open
@@ -259,6 +260,24 @@ def lacks(connection: H11Protocol) -> list[str]:
     except (AttributeError, TypeError):
         missing.append("server_state")
     return missing
+
+
+class _Ended(asyncio.Transport):
+    """In place of the transport of a connection that is gone: nothing goes out by it, and it is closed."""
+
+    def is_closing(self) -> bool:
+        return True
+
+    def close(self) -> None:
+        pass
+
+    abort = close
+
+    def write(self, data: object) -> None:
+        pass
+
+
+_ENDED = _Ended()
 
 
 class Http(H11Protocol):
@@ -299,6 +318,7 @@ class Http(H11Protocol):
 
     def connection_made(self, transport: asyncio.Transport) -> None:  # type: ignore[override]
         super().connection_made(transport)
+        doors.made(self, transport)
         sent_at_once(transport)
         if Http._counting is None:
             missing = lacks(self)
@@ -316,6 +336,8 @@ class Http(H11Protocol):
                     "connections kept between requests are not held to %d at once: uvicorn %s has not got %s, which that uses",
                     idle_kept_most(), uvicorn.__version__, ", ".join(missing),
                 )  # fmt: skip
+        if not Http._ahead_timed:
+            self.timeout_keep_alive = KEPT_SHORT  # type: ignore[assignment]
         if Http._counting:
             self._kept = Http._KEPT.setdefault(self.server_state, OrderedDict())
         self._expect_a_request()
@@ -333,10 +355,41 @@ class Http(H11Protocol):
             self._expect_a_request()
 
     def connection_lost(self, exc: Exception | None) -> None:
+        doors.lost(self, exc)
         self._in_use()
         self._stop_the_clock()
         self._taken()
         super().connection_lost(exc)
+        # The web server stops its own clock, of a connection kept for its next request, only where the connection was closed as
+        # it should be. Where it was reset the clock ran on, for the whole keep-alive, and held the connection: some 300 KB over
+        # HTTPS, for 130 s, for every request with a reset after it. (Not one of those kept any more, so no number held them.)
+        if hasattr(self, "timeout_keep_alive_task"):
+            if self.timeout_keep_alive_task is not None:
+                self.timeout_keep_alive_task.cancel()
+        else:
+            # A later web server that calls that clock something else (the log says so, see lacks, and tests/test_hardening.py is
+            # red): it runs on, for KEPT_SHORT there, and what is large of what it holds is let go of.
+            self.transport, self.flow, self.cycle = _ENDED, None, None  # type: ignore[assignment]
+
+    def send_400_response(self, msg: str) -> None:
+        """What came is no HTTP request. The web server's own line says neither who sent it nor why it is none: said here, in a
+        line of the same log (its lines are written once a minute, _OnceAMinute), and nothing of what came, which may hold a
+        session or a password."""
+        failed = sys.exc_info()[1]  # (called where the web server catches h11's error)
+        why = str(failed or "")
+        doors.without_traces(failed)  # (h11's holds itself by its trace, and so the connection)
+        if self.cycle is None:
+            before = "the first on it"
+        elif self.cycle.response_complete:
+            before = "after a request that was answered"
+        else:
+            before = "after a request that was not answered yet"
+        # (In h11's words what came stands behind a colon, or as b'...': what is left of the first of either is its reason.)
+        reason = re.split(r":|\bb['\"]|\bbytearray\b", why, maxsplit=1)[0].strip()[:80]
+        self.logger.warning(
+            "a connection from %s was closed, as what came on it is no HTTP request: %s, %s", self.client[0] if self.client else "a local socket", reason or "no reason given", before
+        )
+        super().send_400_response(msg)
 
     def pause_writing(self) -> None:
         super().pause_writing()  # more is waiting than is kept ready: the answer stops until some of it is taken
@@ -424,7 +477,12 @@ class Http(H11Protocol):
     def _wait_for_the_taker(self) -> None:
         if self._handing_over is None:
             self._still_to_take = self.transport.get_write_buffer_size()
-            self._handing_over = self.loop.call_later(STALLED_AFTER, self._taken_anything)
+            # Over HTTPS, and on Windows, that number stands still until up to 115 KB beneath it are taken. An answer to somebody
+            # who is not signed in goes out in pieces, so some of it always waits here: at 3 KB a second they were let go of
+            # while they took it steadily. (What takes nothing is held to a number meanwhile, see doors.py.)
+            in_lumps = sys.platform == "win32" or self.transport.get_extra_info("ssl_object") is not None
+            within = STALLED_AFTER * (IN_LUMPS if in_lumps and doors.nobodys(self) else 1)
+            self._handing_over = self.loop.call_later(within, self._taken_anything)
 
     def _taken(self) -> None:
         if self._handing_over is not None:
@@ -440,7 +498,7 @@ class Http(H11Protocol):
             return
         if 0 <= self._still_to_take - left < TAKEN_AT_LEAST:
             # Dropped, not closed: closing waits for what is left to be taken, which is what does not happen.
-            self.transport.abort()
+            doors.dropped(self)
             return
         self._wait_for_the_taker()  # slow, and getting somewhere (or there is more to take than before: it asked again)
 
@@ -501,6 +559,10 @@ class Line(WebSocketsSansIOProtocol):
         # is dropped there, unformatted, whether or not it found out at its making that the web server's logger is finer.
         self.conn.logger = _LINE_FRAMES
         self.conn.debug = False
+
+    def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        super().connection_made(transport)
+        doors.made(self, cast("asyncio.Transport", transport))
 
     def data_received(self, data: bytes) -> None:
         if self._hung_up:
@@ -569,10 +631,10 @@ class Line(WebSocketsSansIOProtocol):
         try:
             super().shutdown()
         except InvalidState:
-            self.transport.abort()
+            doors.dropped(self)
         except Exception:
             log.debug("saying goodbye on a live line as the web server stopped failed", exc_info=True)
-            self.transport.abort()
+            doors.dropped(self)
 
     def keepalive_timeout(self) -> None:
         # The viewer answered none of the pings: it is gone. Dropped as the connection stands, and not closed: closing waits
@@ -600,6 +662,7 @@ class Line(WebSocketsSansIOProtocol):
         self.writable.set()
 
     def connection_lost(self, exc: Exception | None) -> None:
+        doors.lost(self, exc)
         super().connection_lost(exc)
         self.writable.set()  # (a send that waits is let go, and finds the line gone: a lost connection is never resumed)
 
@@ -609,7 +672,7 @@ class Line(WebSocketsSansIOProtocol):
 
     def _hang_up(self) -> None:
         self._hung_up = True
-        self.transport.abort()  # the connection is lost, and the program is told so (a disconnect), as for a viewer that went away
+        doors.dropped(self)  # the connection is lost, and the program is told so (a disconnect), as for a viewer that went away
 
 
 SERVER_OPTIONS: dict[str, Any] = {
@@ -1195,8 +1258,10 @@ def _serve(core: Core, running: InstanceLock | None) -> int:
                 say("  Whoever opens it first chooses that password, so do it now. (Started with --setup-code, qKVM asks for a code printed here first.)")
 
         config = uvicorn.Config(create_app(core), **served_as(core, certfile, keyfile), **SERVER_OPTIONS, **_loop.options())
-        server = uvicorn.Server(config)
+        # (By the wall's own doors, which hold those on whom nobody has signed in to a number: doors.py.)
+        server = doors.Server(config, files_allowed, doors.passes_on(core.trusted_proxies))
         core.stop = lambda server=server: setattr(server, "should_exit", True)
+        core.deaf = server.deaf
         core.restart_requested = False
         try:
             server.run(sockets=sockets)

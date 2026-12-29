@@ -277,7 +277,11 @@ def test_a_kvm_with_a_power_board_is_restarted_for_its_firmware_to_find_the_imag
             wait_until(lambda: admin.get(media(device)).json()["offers"]["restart"] is True, "the power board was never found")
             reply = mount(admin, device, restart=True)
             assert reply.status_code == 200, reply.text
-            assert "reset button" in reply.json()["note"] and "boot menu" in reply.json()["note"]
+            # (The stand-in's picture is none that can be compared: said "restarted" until 0.6.1, which nobody had seen.)
+            assert reply.json()["note"] == (
+                "Its reset button was pressed; qKVM did not see what became of it: look at the machine before pressing again; "
+                "then pick the KVM's drive in its boot menu where it does not start from it by itself."
+            ), reply.json()["note"]
             assert "atx reset" in fake.state.actions and "atx power" not in fake.state.actions, fake.state.actions
             assert [entry["event"] for entry in entries(admin, "media_mounted", "media_restarted")] == ["media_mounted", "media_restarted"]
             # A way of starting from it is still none of a KVM's: refused before anything is mounted.
@@ -289,18 +293,33 @@ def test_a_kvm_with_a_power_board_is_restarted_for_its_firmware_to_find_the_imag
 
 THEN = "then pick the KVM's drive in its boot menu where it does not start from it by itself."
 UNSEEN = "pressed; qKVM did not see what became of it: look at the machine before pressing again"
-UNKNOWN = f"Its reset button was {UNSEEN} (whether it was on was not known: if it was off, it is off still); {THEN}"
+PERHAPS_OFF = "(whether it was on was not known: if it was off, it is off still)"
+UNKNOWN = f"Its reset button was {UNSEEN} {PERHAPS_OFF}; {THEN}"
+DARK = "pressed; its screen stayed dark, so a restart was not seen: look at it before pressing again"
 # How the machine is, what the KVM says of its picture (None: nothing), the button that is pressed, and what is said.
 RESTARTS: dict[str, tuple[dict[str, Any], bool | None, str, str]] = {
     "it runs, its light not wired": ({"computer_on": False}, True, "atx reset", UNKNOWN),
     "its light is off, and its picture not known": ({"computer_on": False, "signal": False, "streamer_answers_left": 0}, None, "atx reset", UNKNOWN),
     "it is off": (
         {"computer_on": False, "signal": False, "computer_follows": True}, False, "atx power",
-        f"It was off, and was switched on with its power button: {THEN.removeprefix('then ')}",
+        f"Its power light was out, and came on after its power button was pressed: {THEN.removeprefix('then ')}",
     ),
     "it is off, and does not come on": (
         {"computer_on": False, "signal": False}, False, "atx power",
-        f"It was off, and its power button was pressed, but the computer is still off; {THEN}",
+        f"Its power light was out, and its power button was pressed, but its power light stays out; {THEN}",
+    ),
+    # (A lit disk light is a machine that is on; not where the board has GLKVM's word, which decides.)
+    "its disk light is lit, its power light not": (
+        {"computer_on": False, "signal": False, "atx_words": False, "atx_disk": True}, False, "atx reset", f"Its reset button was {DARK}; {THEN}",
+    ),
+    "its word says off, its disk light is lit": (
+        {"computer_on": False, "signal": False, "computer_follows": True, "atx_disk": True}, False, "atx power",
+        f"Its power light was out, and came on after its power button was pressed: {THEN.removeprefix('then ')}",
+    ),
+    # (Its board may be wired to another computer than the one whose screen is dark.)
+    "it has several inputs, and a dark screen": (
+        {"computer_on": False, "signal": False, "ports": [(32, 74, 135), (135, 74, 32)]}, False, "atx reset",
+        f"Its reset button was {DARK} {PERHAPS_OFF}; {THEN}",
     ),
     "it is on, its screen nothing to judge by": ({}, True, "atx reset", f"Its reset button was {UNSEEN}; {THEN}"),
     "it is on, and seen to restart": (
@@ -316,7 +335,7 @@ def test_a_restart_for_an_image_never_presses_a_running_machine_off_and_says_wha
     # picture beside it says so, and where it is not known whether there is one, neither is the power. (Found in the review
     # of 0.6.1: such a machine was pressed off, and "It was off, and was switched on" said of it, since 0.3.0.)
     how, signal, button, note = RESTARTS[machine]
-    monkeypatch.setattr(kvm, "SEEN_WITHIN", 2.0 if "does not come on" in machine else 20.0)
+    monkeypatch.setattr(kvm, "SEEN_WITHIN", 2.0 if "stays out" in note or DARK in note else 20.0)
     fake = FakeKvm(FakeState(msd=True, msd_images=images({DEBIAN: 700_000}), atx=True, **how)).start()
     try:
         with wall(tmp_path) as admin:
@@ -333,6 +352,103 @@ def test_a_restart_for_an_image_never_presses_a_running_machine_off_and_says_wha
             assert [one for one in fake.state.actions if one.startswith("atx")] == [button], fake.state.actions
             assert reply.json()["note"] == note
             assert entries(admin, "media_restarted")[-1]["note"] == note
+    finally:
+        fake.stop()
+
+
+CAME_ON = f"Its power light was out, and came on after its power button was pressed: {THEN.removeprefix('then ')}"
+
+
+@pytest.mark.parametrize(("was", "then", "button", "note"), [
+    (False, {"signal": True}, "atx reset", UNKNOWN),
+    (False, {"streamer_answers_left": 0}, "atx reset", UNKNOWN),
+    (True, {"signal": False, "computer_on": False}, "atx power", CAME_ON),
+], ids=["its screen woke", "its streamer stopped", "it was switched off"])  # fmt: skip
+def test_a_restart_for_an_image_goes_by_the_picture_there_is_then(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, was: bool, then: dict[str, Any], button: str, note: str) -> None:
+    # It went by the last look's, from before the mount (seconds, or a minute where no page was open): a running machine whose
+    # power light is not wired, its screen dark at that look and awake by the restart, was pressed off.
+    fake = FakeKvm(FakeState(msd=True, msd_images=images({DEBIAN: 700_000}), atx=True, computer_on=was, signal=was, computer_follows=True)).start()
+    try:
+        with wall(tmp_path) as admin:
+            device = a_kvm(admin, fake)
+            wait_until(lambda: (state_of(admin, device).get("atx") or {}).get("power") is was and state_of(admin, device)["video"]["signal"] is was, "never seen so")
+            monkeypatch.setattr(kvm, "STATUS_TTL", 3600)  # (what the last look saw stays what is known, until the mount)
+            for name, value in then.items():
+                setattr(fake.state, name, value)
+            reply = mount(admin, device, restart=True)
+            assert reply.status_code == 200, reply.text
+            assert [one for one in fake.state.actions if one.startswith("atx")] == [button], fake.state.actions
+            assert reply.json()["note"] == note
+    finally:
+        fake.stop()
+
+
+@pytest.mark.parametrize(("then", "known"), [
+    ({"computer_on": True}, ""), ({"atx_disk": True}, ""), ({"atx_none_next": 99}, f" {PERHAPS_OFF}"),
+], ids=["it is on", "its disk light is lit", "its board says nothing"])  # fmt: skip
+def test_a_machine_that_is_not_off_any_more_as_its_button_goes_is_reset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, then: dict[str, Any], known: str) -> None:
+    # The board said off, and its power button was chosen. The press asks the board once more: what it said then was used to judge
+    # the press alone, and a machine switched on in between (at its front panel, at the KVM's own page) was pressed off.
+    monkeypatch.setattr(kvm, "SEEN_WITHIN", 2.0)
+    fake = FakeKvm(FakeState(msd=True, msd_images=images({DEBIAN: 700_000}), atx=True, atx_words=False, computer_on=False, signal=False)).start()
+    act, chosen = kvm.KvmDevice.act, []
+
+    async def as_it_goes(device: kvm.KvmDevice, action: str, **more: Any) -> None:
+        for name, value in (then if not chosen else {"atx_none_next": 0}).items():
+            setattr(fake.state, name, value)
+        chosen.append(action)
+        await act(device, action, **more)
+
+    monkeypatch.setattr(kvm.KvmDevice, "act", as_it_goes)
+    try:
+        with wall(tmp_path) as admin:
+            device = a_kvm(admin, fake)
+            wait_until(lambda: (state_of(admin, device).get("atx") or {}).get("power") is False and state_of(admin, device)["video"]["signal"] is False, "never seen to be off")
+            reply = mount(admin, device, restart=True)
+            assert reply.status_code == 200, reply.text
+            assert [one for one in fake.state.actions if one.startswith("atx")] == ["atx reset"], fake.state.actions
+            assert chosen == ["atx_power", "atx_reset"]
+            assert reply.json()["note"] == entries(admin, "media_restarted")[-1]["note"] == f"Its reset button was {DARK}{known}; {THEN}"
+    finally:
+        fake.stop()
+
+
+@pytest.mark.parametrize("meanwhile", ["nothing more", "its tile is edited", "a look finds the light on"])
+def test_a_power_light_found_not_wired_is_no_word_of_the_power_once_the_screen_is_dark(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, meanwhile: str) -> None:
+    # A machine that runs with its screen asleep, or its video cable out, and its power light not wired: its board says off, and
+    # there is no picture, as of one that is off. Its power button was pressed, which shut it down (0.6.0 warned of it). The
+    # looks before had found its light out beside a picture: that is remembered, by the KVM's address, through an edit of its
+    # tile too, until a look finds the light on.
+    monkeypatch.setattr(kvm, "LIGHT_OUT_FOR", 0.5)
+    monkeypatch.setattr(kvm, "SEEN_WITHIN", 2.0)
+    fake = FakeKvm(FakeState(msd=True, msd_images=images({DEBIAN: 700_000}), atx=True, computer_on=False, signal=True)).start()
+
+    def found(admin: Any, device: str, power: bool, signal: bool, unwired: bool) -> bool:
+        now = state_of(admin, device)
+        return bool(now.get("atx") and now["atx"]["power"] is power and now["video"]["signal"] is signal and bool(kvm.UNWIRED_LIGHTS) is unwired)
+
+    try:
+        with wall(tmp_path) as admin:
+            device = a_kvm(admin, fake)
+            wait_until(lambda: found(admin, device, False, True, True), "its light was never found to be not wired", 20)
+            if meanwhile == "a look finds the light on":
+                fake.state.computer_on = True
+                wait_until(lambda: found(admin, device, True, True, False), "the light that is on was never seen", 20)
+            fake.state.computer_on = fake.state.signal = False
+            wait_until(lambda: found(admin, device, False, False, meanwhile != "a look finds the light on"), "the dark screen was never seen", 20)
+            if meanwhile == "its tile is edited":
+                assert admin.put(f"/api/v1/devices/{device}", json={"url": fake.url, "name": "glkvm", "group": "rack 2"}).status_code == 200
+                wait_until(lambda: found(admin, device, False, False, True), "the edited tile was never looked at", 20)
+                wait_until(lambda: admin.get(media(device)).json().get("offers", {}).get("restart") is True, "its power board was never found", 20)
+            reply = mount(admin, device, restart=True)
+            assert reply.status_code == 200, reply.text
+            pressed = [one for one in fake.state.actions if one.startswith("atx")]
+            if meanwhile == "a look finds the light on":  # (it is wired: a machine that is off is switched on)
+                assert pressed == ["atx power"], fake.state.actions
+                assert reply.json()["note"] == f"Its power light was out, and its power button was pressed, but its power light stays out; {THEN}"
+            else:
+                assert pressed == ["atx reset"], fake.state.actions
+                assert reply.json()["note"] == f"Its reset button was {DARK} {PERHAPS_OFF}; {THEN}"
     finally:
         fake.stop()
 

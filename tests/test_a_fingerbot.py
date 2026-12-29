@@ -292,7 +292,6 @@ def test_where_nobody_has_watched_its_picture_the_kvm_is_asked_before_a_press(tm
     # The Comet says whether a Fingerbot is paired only on a line to its events, which the wall holds while somebody watches
     # the picture. A script that presses after qKVM started, with nobody watching: a line is opened to ask (the press goes
     # to the machine anyway), and the press goes where it says one is.
-    monkeypatch.setattr(kvm, "FINGERBOT_ASK_WITHIN", 1.5, raising=False)
     fake = FakeKvm(FakeState(fingerbot=True, fingerbot_event_after=0.5)).start()
     quiet = FakeKvm(FakeState(fingerbot=True, fingerbot_events=False)).start()
     try:
@@ -304,6 +303,7 @@ def test_where_nobody_has_watched_its_picture_the_kvm_is_asked_before_a_press(tm
             assert fake.state.ws_streams == ["0"] and fake.state.presses == [("500", "2")]
             wait_until(lambda: "fingerbot" in status_of(client, device)["can"], "what the line said was not kept for the tile")
             # A KVM that says nothing of it within the time: nothing is pressed, and that is a failure (nothing went out).
+            monkeypatch.setattr(kvm, "FINGERBOT_ASK_WITHIN", 1.5)
             took, reply = press(client, other, "fingerbot_power")
             assert reply.status_code == 502 and reply.json()["code"] == "action_failed", reply.text
             assert "Nothing was pressed" in reply.json()["message"] and took >= kvm.FINGERBOT_ASK_WITHIN - 0.5
@@ -311,8 +311,9 @@ def test_where_nobody_has_watched_its_picture_the_kvm_is_asked_before_a_press(tm
             wait_until(lambda: quiet.state.viewers == 0, "the line opened to ask was never closed")
             # Asked again at once, it would have a line opened at every press of a script that tries again (a line can wake
             # the computer): refused without one for a while.
+            monkeypatch.setattr(kvm, "FINGERBOT_ASK_WITHIN", 10.0)
             took, reply = press(client, other, "fingerbot_power")
-            assert reply.status_code == 502 and "a moment ago" in reply.json()["message"] and took < 1.0, reply.text
+            assert reply.status_code == 502 and "a moment ago" in reply.json()["message"] and took < 8.0, reply.text
             assert quiet.state.ws_streams.count("0") == 1
     finally:
         fake.stop()
@@ -677,7 +678,7 @@ def test_a_battery_answer_that_trickles_holds_a_press_up_for_seconds_at_most(tmp
             began = time.monotonic()
             _, reply = press(client, device, "fingerbot_power")
             assert reply.status_code == 200, reply.text
-            assert fake.state.presses_at[0] - began < 9.0, f"the press went {fake.state.presses_at[0] - began:.1f} s after it was asked for"
+            assert fake.state.presses_at[0] - began < 15.0, f"the press went {fake.state.presses_at[0] - began:.1f} s after it was asked for"
     finally:
         fake.state.fingerbot_battery_trickle = 0.0
         fake.stop()
@@ -750,7 +751,8 @@ def test_a_press_waits_for_no_connection_that_a_slow_picture_holds(tmp_path: Pat
         with wall(tmp_path) as client:
             device = add(client, fake.url)
             wait_until(lambda: offered(client, device), "the Fingerbot was never offered")
-            fake.state.slow["/api/streamer/snapshot"] = 3.0  # the one connection to the KVM held by a picture that takes long
+            monkeypatch.setattr(kvm, "PICTURE_PATIENCE", 20.0)  # (whoever asks for it waits for it)
+            fake.state.slow["/api/streamer/snapshot"] = 7.0  # the one connection to the KVM held by a picture that takes long
             looking = threading.Thread(target=lambda: client.get(f"/api/v1/devices/{device}/snapshot", params={"w": 640, "fresh": 0}))
             asked = fake.state.asked.count("GET /api/streamer/snapshot")
             looking.start()
@@ -760,7 +762,7 @@ def test_a_press_waits_for_no_connection_that_a_slow_picture_holds(tmp_path: Pat
             assert looking.is_alive(), "the picture did not hold the connection for as long"
             assert len(fake.state.presses) == 1
             del fake.state.slow["/api/streamer/snapshot"]
-            looking.join(10)
+            looking.join(20)
             assert [(row["what"], row["ok"]) for row in events_once_there(client, device)] == [("fingerbot_power", True)]
     finally:
         fake.state.slow.clear()

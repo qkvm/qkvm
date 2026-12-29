@@ -29,10 +29,13 @@ import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Any, BinaryIO, NamedTuple
+from typing import Any, BinaryIO, NamedTuple, TypeVar
 from urllib.parse import urlsplit
 
 from .kvm import IMAGE_NAME, MOST_DEVICE_IMAGES
+from .security import NO_THREAD
+
+T = TypeVar("T")
 
 SUFFIX = ".iso"  # a server's virtual CD-ROM drive takes an ISO image (AMI's: "Only CD MediaType is supported in Redfish")
 # A mount whose end was not seen (no answer to it, or the controller shows nothing in its drive yet) keeps its image served
@@ -43,6 +46,11 @@ MOST_AT_ONCE = 8  # requests for one mounted image answered at once (a controlle
 # up, and nothing else of the wall's (a file's close waits for the read that holds it, as long as the share stalls).
 READERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="served")
 PIECE = 256 * 1024  # bytes read from the file at a time
+# Seconds the folder has to answer: as the Media box or a mount lists its images (some hundred of them over a slow line take
+# long, and worked before there was a bound), and as the setting is saved, for which every other change waits.
+LISTED_WITHIN = 30.0
+THERE_WITHIN = 10.0
+MOST_LOOKS = 4  # looks of a kind under way at once, each into another folder (a kind has its own: wrong names tried in the settings stop no listing)
 MOST_REFUSED_SAID = 8  # other addresses that asked for one mounted image, each said in the log once
 ADDRESS_WAIT = 5.0  # seconds the controller's name may take to be looked up, where its tile has a name and not an address
 TOKEN = re.compile(r"[A-Za-z0-9_-]{43}")  # what secrets.token_urlsafe(32) makes: 256 bits
@@ -302,6 +310,64 @@ def listing(folder: str) -> tuple[list[FolderImage], list[str], int]:
     return images, [], left_out
 
 
+class NoAnswer(Exception):
+    """The folder for server images could not be looked into: why, for a person."""
+
+
+class Looks:
+    """Looks into the folder an admin names for server images: each in a thread of its own, a few at the most, and never in
+    the pool the rest of the wall works in. On a share whose server is gone a look stands for minutes, or for good: each opening
+    of the Media box left one standing in that pool, until nobody could sign in and no setting be saved. (Backups have
+    threads of their own for the same reason: backup.FolderThreads.) Whoever asks for what is being looked at already waits
+    for that look, and nobody longer than they said."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._under_way: dict[tuple[Callable[[str], Any], str], Future[Any]] = {}
+
+    async def into(self, folder: str, look: Callable[[str], T], within: float) -> T:
+        """`look(folder)`; NoAnswer where the folder does not answer `within` those seconds, or cannot be asked now."""
+        asked = (look, folder)
+        with self._lock:
+            found: Future[T] | None = self._under_way.get(asked)
+            if found is None:
+                if sum(kind is look for kind, _ in self._under_way) >= MOST_LOOKS:
+                    raise NoAnswer(f"qKVM cannot look into {folder} now: other folders it was asked for have not answered yet")
+                found = Future()
+                found.set_running_or_notify_cancel()  # (one who stops waiting for it does not end it for the others)
+                self._under_way[asked] = found
+                try:
+                    threading.Thread(target=self._look, args=(asked, found), name="server-images", daemon=True).start()
+                except (RuntimeError, MemoryError):
+                    del self._under_way[asked]
+                    raise NoAnswer(f"qKVM cannot look into {folder} now: {NO_THREAD}") from None
+        bound = asyncio.timeout(within)
+        try:
+            async with bound:
+                return await asyncio.wrap_future(found)
+        except TimeoutError:
+            if not bound.expired():
+                raise  # (the look's own)
+            raise NoAnswer(f"The folder for server images ({folder}) did not answer within {within:g} s (a share whose server is gone, or still waking up?)") from None
+
+    def _look(self, asked: tuple[Callable[[str], Any], str], found: Future[Any]) -> None:
+        look, folder = asked
+        answer, error = None, None
+        try:
+            answer = look(folder)
+        except BaseException as ex:  # (handed to whoever waits)
+            error = ex
+        # (Its place is given back first, and nothing is made until it is: whoever asks from here on has a look of its own, also
+        # where the memory has run out.)
+        with self._lock:
+            if self._under_way.get(asked) is found:
+                del self._under_way[asked]
+        if error is None:
+            found.set_result(answer)
+        else:
+            found.set_exception(error)
+
+
 class Superseded(Exception):
     """A mount that is not served as it was asked: its tile was changed while it was being mounted (Served.changed), or the
     address servers reach the wall at was."""
@@ -408,6 +474,7 @@ class Served:
         identity: Callable[[str], tuple[str | None, str, str]] | None = None, https: Callable[[], bool] | None = None,
     ) -> None:
         self._folder = folder
+        self.looks = Looks()  # (the setting is looked at by them too, as it is saved)
         self._address = address
         # A tile's controller as it is known now (its saved record's pinned certificate, `machine` and `ident`): what a
         # mount is bound to (Lending.identity)
@@ -430,10 +497,16 @@ class Served:
         return self._address()
 
     async def images(self) -> tuple[list[FolderImage], list[str], int]:
-        return await asyncio.to_thread(listing, self._folder())
+        """The images in the folder, as `listing` gives them. NoAnswer: Looks."""
+        folder = self._folder()
+        return await self.looks.into(folder, listing, LISTED_WITHIN) if folder else listing(folder)
+
+    async def there(self, folder: str) -> bool:
+        """Whether `folder`, about to be the setting, is one. NoAnswer: Looks."""
+        return await self.looks.into(folder, os.path.isdir, THERE_WITHIN)
 
     async def image(self, name: str) -> FolderImage | None:
-        """The image of that name in the folder, as it is now; None where it is not there (or is no image qKVM serves)."""
+        """The image of that name in the folder, as it is now; None where it is not there (or is no image qKVM serves). NoAnswer: Looks."""
         images, _, _ = await self.images()
         return next((one for one in images if one.name == name), None)
 

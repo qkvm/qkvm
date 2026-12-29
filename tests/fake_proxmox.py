@@ -162,6 +162,9 @@ class PveState:
     # answer; 597: reading its body), or a proxy's in front of it (502, 503, 504). 595: the node could not be connected to,
     # and nothing is carried out.
     power_answer: int = 0
+    slow: dict[str, float] = field(default_factory=dict)  # what a path ends with -> seconds until that is answered
+    config_answers: list[int] = field(default_factory=list)  # what the next reads of a guest's settings are answered with (an HTTP status; 0: as ever)
+    refuses_once: str = ""  # the next request whose path ends so is answered 401 (Proxmox restarted: the token is taken again after that)
     # What happened, for the tests to look at.
     requests: list[str] = field(default_factory=list)  # "GET /path" of every request that carried the token
     refused: int = 0  # requests answered 401
@@ -249,13 +252,18 @@ def make_fake_proxmox(state: PveState, stopping: asyncio.Event | None = None) ->
         if state.secret in str(request.url):
             state.in_the_clear.append(str(request.url.path))
         if request.url.path.startswith(API):
-            if not signed(request.headers):
+            if again := bool(state.refuses_once) and request.url.path.endswith(state.refuses_once):
+                state.refuses_once = ""
+            if again or not signed(request.headers):
                 state.refused += 1
                 state.refused_paths.append(f"{request.method} {request.url.path[len(API):]}")
                 if state.refuse_after:
                     await asyncio.sleep(state.refuse_after)
                 return Response(status_code=401)
             state.requests.append(f"{request.method} {request.url.path[len(API):]}")
+            for ends, seconds in list(state.slow.items()):
+                if request.url.path.endswith(ends):
+                    await asyncio.sleep(seconds)
             if time.monotonic() < state.unwell_until:
                 return refusal(500, "unable to read file: busy")
             if state.hostile == "echo" and request.url.path.endswith(("/status/current", "/vncproxy")):
@@ -347,6 +355,8 @@ def make_fake_proxmox(state: PveState, stopping: asyncio.Event | None = None) ->
 
     @app.get(API + "/nodes/{node}/qemu/{vmid}/config")
     async def config(node: str, vmid: int) -> Response:
+        if state.config_answers and (answer := state.config_answers.pop(0)):
+            return refusal(answer, "the answer did not come back")
         guest = guest_at(node, vmid, "VM.Audit")
         if isinstance(guest, Response):
             return guest

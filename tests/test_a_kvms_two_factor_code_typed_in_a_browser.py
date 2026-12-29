@@ -515,7 +515,8 @@ def test_the_activity_log_shows_an_alert_of_it_by_the_same_label(tmp_path: Path,
         added = admin.post("/api/v1/devices", json={"url": fake.url, "password": DEVICE_PASSWORD, "name": "Rack KVM", "two_factor": True, "code": code()})
         assert added.status_code == 201, added.text
         assert admin.put("/api/v1/alerts", json={"enabled": True, "webhook": "http://127.0.0.1:9/nobody"}).status_code == 200
-        page.wait_for_timeout(1500)  # (what is usual for it is known after two looks)
+        known = live.core.watcher.state  # (what it knows first is no news: it takes two looks)
+        until(page, lambda: known(added.json()["device"]["id"]) == "online", "the watcher never knew what is normal")
         fake.state.tokens.clear()
 
         def told_of() -> bool:

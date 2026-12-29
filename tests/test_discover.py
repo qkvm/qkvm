@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import errno
+import gc
+import ipaddress
 import logging
 import socket
 import sys
@@ -14,8 +17,9 @@ from typing import Any
 import httpx
 import pytest
 
-from qkvm import discover, kvm, tailnet, update, vault
+from qkvm import discover, kvm, networks, tailnet, update, vault
 from qkvm.discover import Target, Wanted
+from qkvm.networks import Interface
 from tests.fake_github import FakeGitHub
 from tests.fake_kvm import FakeKvm
 from tests.own_ports import closed_port
@@ -82,20 +86,24 @@ def peers(*found: tuple[str, str]) -> object:
 
 
 def test_only_this_computers_own_network_is_searched(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(discover, "lan_ip", lambda: "192.168.7.20")
+    def at(address: str) -> None:
+        monkeypatch.setattr(networks, "interfaces", lambda: [Interface(ipaddress.IPv4Address(address), 24, "Ethernet", way_out=25)])
+
+    at("192.168.7.20")
     monkeypatch.setattr(tailnet, "tailscale_peers", peers(("100.64.0.9", "nas"), ("192.168.7.30", "dup")))
     monkeypatch.setattr(tailnet, "netbird_peers", peers())
     asked = asyncio.run(discover.targets())
-    wanted, networks = asked.targets, asked.networks
+    wanted = asked.targets
     hosts = [target.host for target in wanted]
-    assert networks == ["192.168.7.0/24", "Tailscale"]
+    assert asked.networks == ["192.168.7.0/24", "Tailscale"]
     assert len(hosts) == 254 and "192.168.7.20" not in hosts  # the /24 without this computer, plus one peer
     assert hosts.count("192.168.7.30") == 1 and hosts[-1] == "100.64.0.9"
     assert next(t for t in wanted if t.host == "100.64.0.9") == Target("100.64.0.9", "https://100.64.0.9", "http://100.64.0.9", "nas")
 
-    monkeypatch.setattr(discover, "lan_ip", lambda: "8.8.8.8")  # a public address: its neighbours are not ours to ask
+    at("8.8.8.8")  # a public address: its neighbours are not ours to ask
     monkeypatch.setattr(tailnet, "tailscale_peers", peers())
-    assert asyncio.run(discover.targets()) == Wanted([], [], [])
+    nobody = asyncio.run(discover.targets())
+    assert (nobody.targets, nobody.networks) == ([], []) and nobody.notes[0].startswith("The main network of the computer qKVM runs on (8.8.8.0/24) is not looked through")
 
 
 def test_an_error_of_the_programs_own_in_a_search_is_said_and_the_search_is_made(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
@@ -111,7 +119,6 @@ def test_an_error_of_the_programs_own_in_a_search_is_said_and_the_search_is_made
 
     monkeypatch.setattr(tailnet, "tailscale_peers", broken)
     monkeypatch.setattr(tailnet, "netbird_peers", peers(("100.92.0.7", "rack-kvm"), ("100.92.0.8", "odd")))
-    monkeypatch.setattr(discover, "_own_addresses", lambda: [])
     monkeypatch.setattr(discover, "_what_is", what_is)
     with wall(tmp_path) as admin:
         reply = admin.post("/api/v1/discover")
@@ -189,6 +196,28 @@ def test_a_search_counts_the_whole_of_a_real_standstill(held_for: float) -> None
     told, seen = asyncio.run(counted(held_for + 1.0, held_for))
     assert seen >= held_for - 0.02
     assert held_for - discover.LOOK_EVERY - 0.02 <= told <= seen + 0.1, f"{told:.3f} s counted, {seen:.3f} s seen"
+
+
+def test_a_kvm_is_asked_once_more_where_the_program_stood_still_as_it_looked_whether_anybody_is_there(
+    fake: FakeKvm, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(discover, "CONNECT_WITHIN", 0.5)
+    monkeypatch.setattr(discover, "LISTENED", 0.3)
+    looked: list[OSError | None] = []
+    real = discover._Asked._connected
+
+    async def connected(host: str, port: int) -> OSError | None:
+        if not fake.url.endswith(f":{port}"):
+            return await real(host, port)
+        if not looked:
+            asyncio.get_running_loop().call_soon(time.sleep, 1.0)  # (as the connection is on its way)
+        looked.append(await real(host, port))
+        return looked[-1]
+
+    monkeypatch.setattr(discover._Asked, "_connected", staticmethod(connected))
+    result = looked_for([Target("127.0.0.1", fake.url, "http://127.0.0.1:9")], monkeypatch)
+    assert [type(each) for each in looked] == [TimeoutError, type(None)]
+    assert [entry["url"] for entry in result["found"]] == [fake.url] and result["notes"] == []
 
 
 def test_a_kvm_is_found_though_the_program_stands_still_as_it_is_asked(fake: FakeKvm, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -281,10 +310,126 @@ def test_a_kvm_among_many_silent_addresses_is_asked_and_not_left_waiting_for_a_c
     assert [entry["name"] for entry in result["found"]] == ["last"] and result["notes"] == []
 
 
+def test_a_search_leaves_the_program_to_its_other_work(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Everybody's live video goes through the same event loop. The 64 addresses asked at once were begun in one turn of it, some
+    # five hundred questions, and so ran out of time together as well, round after round: the program stood still for up to
+    # a tenth of a second at a time, longer on a small computer, and the video with it. (Counted, not timed: a busy runner
+    # stands still by itself. Each address lasts until as many are under way as may be, however long it takes to begin them,
+    # and half a second longer, in which one too many would begin.)
+    begun = under_way = most_under_way = most_in_a_turn = 0
+    all_under_way = asyncio.Event()
+
+    async def what_is(asked: Any, target: Target) -> None:
+        nonlocal begun, under_way, most_under_way
+        begun += 1
+        under_way += 1
+        most_under_way = max(most_under_way, under_way)
+        if under_way >= discover.AT_ONCE:
+            all_under_way.set()
+        try:
+            with contextlib.suppress(TimeoutError):
+                async with asyncio.timeout(60):
+                    await all_under_way.wait()
+            all_under_way.set()  # (fewer than that in a minute: said below, and none waits for it again)
+            await asyncio.sleep(0.5)
+        finally:
+            under_way -= 1
+
+    async def other_work() -> None:
+        nonlocal most_in_a_turn
+        while True:
+            before = begun
+            await asyncio.sleep(0)
+            most_in_a_turn = max(most_in_a_turn, begun - before)
+
+    async def beside() -> dict[str, Any]:
+        working = asyncio.create_task(other_work())
+        try:
+            return await discover.scan()
+        finally:
+            working.cancel()
+
+    monkeypatch.setattr(discover, "_what_is", what_is)
+    monkeypatch.setattr(discover, "targets", searched([Target(f"127.0.1.{number}", "", "") for number in range(100)], ["test network"]))
+    result = asyncio.run(beside())
+    assert result["scanned"] == 100 and result["notes"] == []
+    assert most_in_a_turn == 1, f"{most_in_a_turn} addresses were begun in one turn of the event loop"
+    assert most_under_way == discover.AT_ONCE  # (as many at once as ever)
+
+
+def test_all_the_questions_to_a_port_find_out_with_one_connection_that_nobody_is_there(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Six connections of the HTTP library's to each address that answers nothing were most of what a search had to do.
+    monkeypatch.setattr(discover, "CONNECT_WITHIN", 30.0)  # (Windows takes two seconds to say that a port refuses, a busy one longer)
+    requests: list[str] = []
+    connections: list[int] = []
+    connected = discover._Asked._connected
+
+    async def counted(host: str, port: int) -> OSError | None:
+        connections.append(port)
+        return await connected(host, port)
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        return httpx.Response(200, stream=httpx.ByteStream(b"{}"))
+
+    async def three_questions(port: int) -> list[httpx.Response | BaseException]:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as client:
+            asked = discover._Asked(client, discover._HeldUp())
+            return await asyncio.gather(*(asked.get(f"http://127.0.0.1:{port}/{number}") for number in range(3)), return_exceptions=True)
+
+    monkeypatch.setattr(discover._Asked, "_connected", staticmethod(counted))
+    with socket.create_server(("127.0.0.1", 0)) as somebody:
+        port = somebody.getsockname()[1]
+        answers = asyncio.run(three_questions(port))
+    assert [getattr(each, "status_code", each) for each in answers] == [200] * 3
+    assert sorted(requests) == ["/0", "/1", "/2"] and connections == [port]
+    requests.clear()
+    connections.clear()
+    nobodys = closed_port()  # (not the one above, let go of: any other program on this computer may have it by now)
+    refused = asyncio.run(three_questions(nobodys))
+    assert [type(each) for each in refused] == [httpx.ConnectError] * 3 and requests == [] and connections == [nobodys]
+    monkeypatch.setattr(discover, "CONNECT_WITHIN", 0.0)
+    late = asyncio.run(three_questions(nobodys))
+    assert [type(each) for each in late] == [httpx.ConnectTimeout] * 3 and requests == []
+
+
+@pytest.mark.parametrize("silent", [False, True], ids=["refuses", "is silent"])
+def test_an_address_with_nobody_there_leaves_nothing_to_the_garbage_collector(monkeypatch: pytest.MonkeyPatch, silent: bool) -> None:
+    # The collector looks through much of what a program has at once, and the oftener the more there is for it: each question
+    # left a ring of twenty to forty objects, its error and the list or the task it was put in, each leading to the other.
+    async def nothing_comes(host: str, port: int, **given: Any) -> Any:
+        await asyncio.sleep(60)
+
+    async def left() -> int:
+        port = closed_port()  # (held: one let go of was another test's before the second question, once in thirty on Windows)
+        async with httpx.AsyncClient() as client:
+
+            async def asks() -> None:
+                asked = discover._Asked(client, discover._HeldUp())
+                assert not await asked.greeted("127.0.0.1", port)
+                with pytest.raises(httpx.ConnectTimeout if silent else httpx.ConnectError):
+                    await asked.get(f"http://127.0.0.1:{port}")
+
+            await asks()
+            gc.collect()
+            gc.disable()
+            try:
+                await asks()
+                return gc.collect()
+            finally:
+                gc.enable()
+
+    monkeypatch.setattr(discover, "CONNECT_WITHIN", 0.05 if silent else 30.0)  # (Windows takes two seconds to say that a port refuses)
+    if silent:
+        monkeypatch.setattr(discover, "ANSWER_WITHIN", 0.05)
+        monkeypatch.setattr(asyncio, "open_connection", nothing_comes)
+    assert asyncio.run(left()) == 0
+
+
 def test_silent_addresses_cost_one_wait_for_a_vnc_server_and_not_one_for_each_of_its_ports(monkeypatch: pytest.MonkeyPatch) -> None:
     # The two ports were asked one after the other, four seconds each: 32 s for a /24 of silent addresses, 40 s with a tailnet
     # beside it, and the page had given up on the search after 30 s, though it found what was there.
-    monkeypatch.setattr(discover, "ANSWER_WITHIN", 3.0)
+    monkeypatch.setattr(discover, "ANSWER_WITHIN", 6.0)
     monkeypatch.setattr(discover, "AMT_PORTS", ())
     with socket.create_server(("127.0.0.1", 0), backlog=100) as first, socket.create_server(("127.0.0.1", 0), backlog=100) as second:
         monkeypatch.setattr(discover, "VNC_PORTS", (first.getsockname()[1], second.getsockname()[1]))
@@ -293,7 +438,7 @@ def test_silent_addresses_cost_one_wait_for_a_vnc_server_and_not_one_for_each_of
         result = looked_for([Target("127.0.0.1", nowhere, nowhere)] * discover.AT_ONCE, monkeypatch)
         took = time.monotonic() - began
     assert result["scanned"] == 64 and result["found"] == [] and result["notes"] == []
-    assert 2.9 < took < 5.5, f"{took:.1f} s for 64 addresses that take the connection and say nothing: one wait is 3 s, two are 6"
+    assert 5.9 < took < 11.5, f"{took:.1f} s for 64 addresses that take the connection and say nothing: one wait is 6 s, two are 12"
 
 
 @pytest.mark.parametrize(("greets_after", "port"), [({5900: 0.4, 5901: 0.0}, 5900), ({5900: 0.0, 5901: None}, 5900), ({5900: None, 5901: 0.0}, 5901)])
@@ -408,6 +553,8 @@ def test_a_computer_with_no_connection_to_give_for_a_vnc_server_says_so(monkeypa
     connect = asyncio.open_connection
 
     async def none_left(host: str, port: int, **given: Any) -> Any:
+        if port not in discover.VNC_PORTS:
+            return await connect(host, port, **given)
         if port == 5900 or short_of_files == "both ports":
             raise OSError(errno.EMFILE, "Too many open files")
         if "greets" not in short_of_files:

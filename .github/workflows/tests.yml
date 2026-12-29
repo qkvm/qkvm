@@ -24,7 +24,7 @@ concurrency:
 jobs:
   tests:
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 165  # (the whole suite: 89 minutes on Windows on 2026-11-05, and reckoned at 137 to 152 for 0.6.0)
+    timeout-minutes: 200  # (the whole suite on Windows: 89 minutes on 2026-11-05, 122 to 146 for 0.6.0, 145 to over 165 for 0.6.1)
     strategy:
       fail-fast: false
       matrix:

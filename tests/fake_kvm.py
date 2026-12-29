@@ -80,6 +80,7 @@ class FakeState:
     computer_on: bool = True
     asleep: bool = False
     atx_words: bool = True
+    atx_disk: bool = False  # the board's disk light
     # A Comet's board answers one asker at a time, a fifth of a second each, and tells whoever asks meanwhile that there
     # is no board and the computer is off. The seconds each answer takes here (0: at once, and nobody overlaps).
     atx_answer: float = 0.0
@@ -212,6 +213,7 @@ class FakeState:
     # real Comet, after the computer behind it came on.
     forgets_keyboard: bool = False
     tokens: set[str] = field(default_factory=set)
+    forgets_at: str = ""  # "POST /api/atx/click", say: the next time that is asked, it knows none of its sessions any more
     token_since: dict[str, float] = field(default_factory=dict)  # when each was given (time.monotonic())
     logins: int = 0
     viewers: int = 0  # /api/ws connections open right now: those that hold its streamer, and the lines for keys (stream=0)
@@ -227,6 +229,14 @@ class FakeState:
     fps: float = 15.0
     unit_bytes: int = 2000
     media_clients: int = 0  # lines open on it right now
+    media_opened: int = 0  # ...and ever
+    media_refused: int = 0  # how many were refused as `media_next` says
+    # What becomes of the next lines to it, one after the other, before they are as ever again: "HTTP 502", say: refused so, as by
+    # kvmd's web server while kvmd starts behind it; "cut": closed before it has said anything; a number: closed after so many pictures; "no h264": it offers none any more; "silent": it says nothing until
+    # `media_says` is set.
+    media_next: list[str | int] = field(default_factory=list)
+    media_says: threading.Event = field(default_factory=threading.Event)
+    media_waits: bool = False  # every line is as one that is "silent"; what else becomes of it does so after
     key_requests: int = 0  # how often a line asked for a key frame
     hid: list[dict[str, Any]] = field(default_factory=list)  # the keyboard and mouse events that arrived on /api/ws, as sent
     ws_streams: list[str | None] = field(default_factory=list)  # what each websocket client said with `stream`
@@ -440,6 +450,9 @@ def make_fake_kvm(state: FakeState) -> FastAPI:
             return PlainTextResponse("301 Moved Permanently", status_code=301, headers={"Location": state.https_at + request.url.path})
         await pause(state.stall, lambda: state.stall > 0)
         await pause(state.slow.get(request.url.path, 0), lambda: request.url.path in state.slow)
+        if state.forgets_at == f"{request.method} {request.url.path}":
+            state.forgets_at = ""
+            state.tokens.clear()
         if request.url.path == "/api/auth/check" and state.check_status != 200:
             return PlainTextResponse("Bad Gateway", status_code=state.check_status)
         if state.stock:
@@ -634,7 +647,7 @@ def make_fake_kvm(state: FakeState) -> FastAPI:
         there = state.atx and not overlapping
         on = there and (state.word_was if time.monotonic() < state.word_until else state.computer_on)
         busy = time.monotonic() < busy_until[0]
-        said: dict[str, Any] = {"enabled": there, "busy": busy, "leds": {"power": on and not state.atx_words, "hdd": False}}
+        said: dict[str, Any] = {"enabled": there, "busy": busy, "leds": {"power": on and not state.atx_words, "hdd": there and state.atx_disk}}
         if state.stock:
             said["acts"] = {"power": False, "reset": False}
         if state.atx_words:
@@ -1133,15 +1146,28 @@ def make_fake_kvm(state: FakeState) -> FastAPI:
         if not session_of(websocket.cookies.get("auth_token")):
             await websocket.send_denial_response(Response(status_code=401))
             return
+        fate = state.media_next.pop(0) if state.media_next else ""
+        if isinstance(fate, str) and fate.startswith("HTTP "):
+            state.media_refused += 1
+            await websocket.send_denial_response(Response(status_code=int(fate[5:])))
+            return
         await websocket.accept()
+        state.media_opened += 1
+        if fate == "cut":
+            await websocket.close(1011)
+            return
         state.media_clients += 1
         pictures = state.film or made_up_film(state.unit_bytes)
         started, wants_key = asyncio.Event(), asyncio.Event()
 
         async def send_pictures() -> None:
             await started.wait()
-            at, due = 0, time.monotonic()
+            at, due, sent = 0, time.monotonic(), 0
             while True:
+                if sent == fate:
+                    await websocket.close(1011)
+                    return
+                sent += 1
                 if wants_key.is_set():
                     wants_key.clear()
                     while not pictures[at][0]:
@@ -1154,7 +1180,10 @@ def make_fake_kvm(state: FakeState) -> FastAPI:
 
         sending = asyncio.create_task(send_pictures())
         try:
-            await websocket.send_text(json.dumps({"event_type": "media", "event": {"video": {"h264": {"profile_level_id": "42E01F"}}}}))
+            while (fate == "silent" or state.media_waits) and not state.media_says.is_set():
+                await asyncio.sleep(0.02)
+            offered = {} if fate == "no h264" else {"h264": {"profile_level_id": "42E01F"}}
+            await websocket.send_text(json.dumps({"event_type": "media", "event": {"video": offered}}))
             while True:
                 message = await websocket.receive()
                 if message["type"] == "websocket.disconnect":

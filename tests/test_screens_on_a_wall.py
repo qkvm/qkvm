@@ -14,7 +14,7 @@ import pytest
 from qkvm import alerts, exchange, kvm, screens, update, vault
 from qkvm.video import RGBFrame, encode_jpeg
 from tests.fake_kvm import FakeKvm, FakeState
-from tests.test_alerts import Inbox
+from tests.test_alerts import Inbox, baseline
 from tests.test_users import account, browser
 from tests.test_wall import PASSWORD, add, snap, wait_until, wall
 
@@ -104,7 +104,7 @@ def test_a_screen_that_looks_the_same_is_told_with_its_picture_and_again_when_it
         fake.stop()
 
 
-def test_no_signal_is_told_after_its_minutes_and_not_at_once(tmp_path: Path, inbox: Inbox) -> None:
+def test_no_signal_is_told_after_its_minutes_and_not_at_once(tmp_path: Path, inbox: Inbox, monkeypatch: pytest.MonkeyPatch) -> None:
     watched, plain = FakeKvm(FakeState(picture=picture(90), picture_type="image/jpeg")).start(), FakeKvm().start()
     try:
         with wall(tmp_path) as admin:
@@ -125,28 +125,28 @@ def test_no_signal_is_told_after_its_minutes_and_not_at_once(tmp_path: Path, inb
 
             wait_until(kept, "the wall kept no picture of the tile with a signal", 30)
             admin.get(snap(other))
-            # (The round's looks after which it knows what is normal for each, and has kept the last picture with a signal: two
-            # were given 0.6 s, and on GitHub's Windows runner, 3.13, the alert twice went out before one was kept.)
-            time.sleep(2.0)
+            baseline(admin)
+            went = time.time()  # (the clock of the activity log's entries)
             watched.state.signal = plain.state.signal = False
             wait_until(lambda: "Lab PC has no video signal" in inbox.titles(), "no alert for the machine without the watch")
             wait_until(lambda: "Office PC has had no video signal for 2 min" in inbox.titles(), "no alert for the dark screen", 20)
             assert "Office PC has no video signal" not in inbox.titles()  # what is told at once is left to the watch
             [entry] = alert_entries(admin)
-            # Two minutes after the round settled on "no signal", the look at which the other machine's alert went out.
-            at_once = next(e for e in admin.get("/api/v1/audit", params={"kind": "alert"}).json()["entries"] if e["device"] == "Lab PC")
-            # (The other machine's alert is written a moment after that look, later on a loaded computer: on Linux 3.14 with
-            # four whole suites at once, 0.054 s after it, past the 0.05 s this allowed. A quarter of a minute still tells
-            # "after its two minutes" from "at once", which is the point.)
-            assert entry["time"] - at_once["time"] >= 2 * screens.MINUTE - screens.MINUTE / 4, (entry, at_once)
+            # Two minutes after the round settled on "no signal", which it does after the signal went: on no computer sooner than
+            # two minutes after that. (It was measured from the other machine's alert, and a busy computer saw that one's signal
+            # go a look later.) A quarter of a minute still tells "after its two minutes" from "at once", which is the point.
+            assert entry["time"] - went >= 2 * screens.MINUTE - screens.MINUTE / 4, (entry, went)
             assert admin.get(f"/api/v1/devices/{office}/alert-picture/{entry['picture']}").content == picture(90)
             watched.state.signal = plain.state.signal = True
             wait_until(lambda: "Office PC has a picture again" in inbox.titles() and "Lab PC has a picture again" in inbox.titles(), "no alert for the signal back")
             time.sleep(0.5)
             assert inbox.titles().count("Office PC has a picture again") == 1
-            # A screen dark for less than its minutes is nobody's news.
+            # A screen dark for less than its minutes is nobody's news. (Ten seconds are its two minutes from here on: it is lit
+            # again well before them on a slow computer too.)
+            monkeypatch.setattr(screens, "MINUTE", 5.0)
             watched.state.signal = False
-            time.sleep(screens.MINUTE * 0.8)
+            wait_until(lambda: admin.core.watcher.state(office) == "no_signal", "it was never seen dark")
+            time.sleep(0.4)
             watched.state.signal = True
             time.sleep(0.8)
             assert inbox.titles().count("Office PC has a picture again") == 1 and len([t for t in inbox.titles() if t.startswith("Office")]) == 2

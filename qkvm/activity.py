@@ -434,6 +434,7 @@ class Index:
         self._writer: threading.Thread | None = None
         self._starting = threading.Lock()
         self._again = False  # started again while a thread told to stop had not ended: that one starts the next as it ends
+        self._owed = False  # started, and no thread was to be had for it: the next entry written tries again (wake)
         self._conn: sqlite3.Connection | None = None
         self._opened: tuple[int, int] | None = None  # the writer's: (device, inode) of the file it has open
         self._newest: tuple[str, int] | None = None  # the writer's: (mark, seq) of the newest text file as last read
@@ -461,22 +462,33 @@ class Index:
             self._launch()
 
     def _launch(self) -> None:
-        """(Holding _starting.) A thread of its own, from now on."""
+        """(Holding _starting.) A thread of its own, from now on. Where none is to be had, that is said in the log and owed: the
+        activity log is read from its files meanwhile. (Raised instead, it was the wall that did not start.)"""
         self._halt.clear()
         self._again = False
-        self._writer = threading.Thread(target=self._run, name="activity-index", daemon=True)
-        self._writer.start()
+        try:
+            writer = threading.Thread(target=self._run, name="activity-index", daemon=True)
+            writer.start()
+        except (RuntimeError, MemoryError) as ex:
+            self._writer, self._owed = None, True
+            self._say("thread", "the activity log's index waits: no thread could be started for it (%s); the activity log is read from its files meanwhile", ex)
+        else:
+            self._writer, self._owed = writer, False
 
     def wake(self) -> None:
         """There is more in the text files (told by their writer: it must not wait, and does not)."""
         self._wake.set()
+        if self._owed:
+            with self._starting:
+                if self._owed:
+                    self._launch()
 
     def stop(self, within: float = 5.0) -> None:
         """End the thread, within a time (in a worker thread: the wall stopping). What it was taking in stays as far as it
         got, its file is closed, and what is in its -wal file goes into it; the next start reads on from there."""
         with self._starting:
             writer = self._writer
-            self._again = False
+            self._again = self._owed = False
             self._halt.set()
             self._wake.set()
         if writer is None:
@@ -678,6 +690,9 @@ class Index:
             (log.exception if traceback else log.error)(line, *values)
 
     def _run(self) -> None:
+        with self._starting:
+            if self._writer is not threading.current_thread():
+                return  # (its start was said to have failed, though it runs: another is started in its place)
         try:
             while not self._halt.is_set():
                 self._wake.wait(TICK)
@@ -703,6 +718,8 @@ class Index:
             with self._starting:
                 if self._again and self._writer is threading.current_thread():
                     self._launch()  # (started again while this one was being stopped: see start)
+                elif self._writer is threading.current_thread():
+                    self._writer = None  # (started again before this one has quite ended, another is started: nobody looks at _again any more)
 
     def _pause(self) -> None:
         """After a refusal: tried again in a while, a longer one each time up to a minute (only being told to end cuts it short)."""

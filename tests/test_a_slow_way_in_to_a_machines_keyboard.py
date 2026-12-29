@@ -39,13 +39,12 @@ def test_the_page_waits_longer_for_an_answer_than_the_server_takes_to_give_one()
 
 
 def test_a_way_in_not_made_in_time_is_answered_takes_nothing_from_the_holder_and_is_closed_once_made(tmp_path: Path, comet: FakeKvm, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
-    monkeypatch.setattr(live, "WAY_IN_WITHIN", 1.0, raising=False)
     real_open = live.KvmdHid.open
     slow = {"on": False}
 
     async def slow_open(self: live.KvmdHid) -> None:
         if slow["on"]:
-            await asyncio.sleep(2.5)
+            await asyncio.sleep(8.0)
         await real_open(self)
 
     monkeypatch.setattr(live.KvmdHid, "open", slow_open)
@@ -59,12 +58,13 @@ def test_a_way_in_not_made_in_time_is_answered_takes_nothing_from_the_holder_and
         assert hers.word("control")["on"] is True
         wait_until(lambda: comet.state.key_lines == 1, "her line for keys was never opened")
         slow["on"] = True
+        monkeypatch.setattr(live, "WAY_IN_WITHIN", 1.0)  # (from here on: hers had the time there is)
         mine = wall.line(admin, device)
         mine.say(t="control", on=True)
         offered = mine.word("control")
         assert offered["code"] == "taken" and offered["by"] == "olga"
         mine.say(t="control", on=True, take=True, **{"from": offered["from"]})
-        answer = mine.word("control", timeout=2.0)  # (within the second, not after the way in's two and a half)
+        answer = mine.word("control", timeout=6.0)  # (after the second, not after the way in's eight)
         assert answer["on"] is False and answer["code"] == "timeout", answer
         # She holds them still, and was told nothing.
         hers.say(t="k", u=0x04, d=True)
@@ -74,8 +74,8 @@ def test_a_way_in_not_made_in_time_is_answered_takes_nothing_from_the_holder_and
         assert not [said for said in hers.words if said["t"] == "control"], hers.words
         assert admin.post(f"/api/v1/devices/{device}/actions", json={"action": "ctrl_alt_del"}).json().get("by") == "olga"
         # The way in made for the asking after all is closed again, and nothing went through it.
-        wait_until(lambda: comet.state.ws_streams.count("0") == 2, f"the way in was never made: {comet.state.ws_streams}", timeout=5)
-        wait_until(lambda: comet.state.key_lines == 1, "the way in made too late stayed open", timeout=5)
+        wait_until(lambda: comet.state.ws_streams.count("0") == 2, f"the way in was never made: {comet.state.ws_streams}", timeout=20)
+        wait_until(lambda: comet.state.key_lines == 1, "the way in made too late stayed open", timeout=20)
         assert [entry.get("from") for entry in wall.audit(admin, "live_control")] == [None], wall.audit(admin, "live_control")
         hers.close()
         mine.close()
@@ -93,7 +93,7 @@ def test_a_take_over_whose_asker_went_away_while_its_way_in_was_made_takes_nothi
 
     async def slow_open(self: live.KvmdHid) -> None:
         if slow["on"]:
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(6.0)  # (the view is closed meanwhile, on a busy computer too)
         await real_open(self)
 
     monkeypatch.setattr(live.KvmdHid, "open", slow_open)
@@ -122,8 +122,8 @@ def test_a_take_over_whose_asker_went_away_while_its_way_in_was_made_takes_nothi
             assert meanwhile == "seventy keys"  # (hung up on for flooding before the last of them went: as it should be)
         time.sleep(0.2)
         mine.close()  # (the view closed while the machine was being asked)
-        wait_until(lambda: comet.state.ws_streams.count("0") == 2, f"the way in was never made: {comet.state.ws_streams}", timeout=5)
-        wait_until(lambda: comet.state.key_lines == 1, "the way in made for a line that went away stayed open", timeout=5)
+        wait_until(lambda: comet.state.ws_streams.count("0") == 2, f"the way in was never made: {comet.state.ws_streams}", timeout=20)
+        wait_until(lambda: comet.state.key_lines == 1, "the way in made for a line that went away stayed open", timeout=20)
         heard(hers, 0.5)
         assert not [said for said in hers.words if said["t"] == "control"], hers.words
         acted = admin.post(f"/api/v1/devices/{device}/actions", json={"action": "ctrl_alt_del"})

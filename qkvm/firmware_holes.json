@@ -1,6 +1,6 @@
 {
   "format": 1,
-  "read": "2026-12-22",
+  "read": "2026-12-26",
   "families": {
     "glinet": {
       "name": "GL.iNet Comet", "kind": "kvmd",
@@ -53,7 +53,7 @@
       "id": "glinet-2026-11",
       "says": "Whoever could change how its remote terminal is started could have it connect to a server of their own, which then controls the KVM completely.",
       "first": "If it was ever connected to GL.iNet's GoodCloud, through which strangers got into some KVMs in November 2026, do any check for signs of misuse before you restart, reset or update it, as those can remove them.",
-      "known_as": ["vdb-submit-1112986"],
+      "known_as": ["CVE-2026-156900"],
       "sources": [
         "https://www.gl-inet.com/en-us/blogs/blog/glinet-security-notice-2026-11-20",
         "https://www.gl-inet.com/blogs/security-updates/security-advisories-vulnerabilities-and-cves-nov-24-2026",

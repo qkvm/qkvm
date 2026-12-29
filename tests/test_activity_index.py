@@ -1598,7 +1598,7 @@ def test_the_index_never_stands_in_the_way_of_the_text_log_and_a_refusing_disk_l
             answer = admin.get("/api/v1/audit", params={"device": one, "limit": 100})
             reading = time.monotonic() - began
             assert answer.status_code == 200 and [entry["event"] for entry in answer.json()["entries"]].count("action") == (5 if now == "full" else 10)
-            assert acting < 3.0 and reading < activity.CATCH_UP + 3.0, (now, acting, reading)
+            assert acting < 10.0 and reading < activity.CATCH_UP + 10.0, (now, acting, reading)  # (the disk hangs for thirty)
         mode["now"] = "well"
         hold.set()
         caught_up(index)

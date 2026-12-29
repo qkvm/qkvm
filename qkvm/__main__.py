@@ -346,6 +346,13 @@ def version_of(package: Path) -> tuple[int, ...] | None:
     return tuple(int(part or 0) for part in match.groups()) if match else None
 
 
+def newer(version: str) -> bool:
+    """Whether a version, by its name (VERSION), is newer than this copy."""
+    shipped = version_of(Path(__file__).parent)
+    named = [int(part) for part in version.split(".")]
+    return shipped is None or tuple(named + [0] * (3 - len(named))) > shipped
+
+
 def note(data: Path) -> dict[str, object] | None:
     """What `updates/current.json` says, as far as it is plain values; None where it cannot be read ({}: read, and no record).
 
@@ -445,7 +452,9 @@ def held_update(data: Path, tell: bool = True) -> Path | None:
         inside = Path("updates", version, "qkvm", "_version.py")
         try:
             held = os.open(data / inside, os.O_RDONLY | os.O_BINARY)
-        except OSError:
+        except OSError as ex:
+            if isinstance(ex, FileNotFoundError) and not newer(version):
+                break  # (deleted by hand, and older than this copy: it would not be run, and nothing is missed)
             missed = data / inside, "cannot be opened"
             continue
         update = None

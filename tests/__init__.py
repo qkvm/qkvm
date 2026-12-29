@@ -17,15 +17,20 @@ from collections.abc import Callable
 PREPARING = 60.0
 
 
-def local_socket(port: int = 0) -> socket.socket:
-    """A socket bound on this computer to `port` (0: any that is free), for a stand-in to listen on."""
+def local_socket(port: int = 0, nobodys: bool = False) -> socket.socket:
+    """A socket bound on this computer to `port` (0: any that is free), for a stand-in to listen on.
+
+    `nobodys`: a port that is chosen by its number and not by whose it was. Refused where any other socket is bound to it, also
+    one that only keeps it for a stand-in that is away (below), which the option would let through."""
     sock = socket.socket()
-    if os.name == "posix":
+    if os.name == "posix" and not nobodys:
         # A stand-in that comes back where it was, like a KVM after its reboot: without this, Linux keeps a
         # port from being bound again for a while after its last connection closed. On Windows the option
         # means something else (two programs on one port), and nothing there needs it.
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind(("127.0.0.1", port))
+    if os.name == "posix" and nobodys:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # (from here on as any other: it comes back where it was)
     if sys.platform == "linux":
         # And the port stays its own for as long as the stand-in is known, also while it is away: another socket on it that
         # never listens. (Who asks is refused, as with nobody there.) Else the system gave the number to a stand-in of the test

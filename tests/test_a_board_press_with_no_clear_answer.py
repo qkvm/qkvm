@@ -446,11 +446,13 @@ def test_a_press_whose_connection_takes_long_is_judged_from_when_it_was_pressed(
 
         right_before_the_press(device, action, monkeypatch, slow)
         began = time.monotonic()
-        await device.act(action)  # (AlreadySo where the change was not seen: "pressed, but the computer is still off")
+        await device.act(action)  # (AlreadySo where the change was not seen: "pressed, but its power light stays out")
         waited.append(time.monotonic() - began)
 
-    on = action != "atx_power"
-    state = FakeState(atx=True, holds={"power": 0.3, "power_long": 1.2, "reset": 0.3}, computer_follows=True, computer_on=on, signal=on)
-    state.atx_lag, state.restart_after, state.restart_signal = 0.8, 0.8, False  # (the change shows a moment after the press)
+    # (A reset: of a screen that is dark, which a picture comes to with the restart. The stand-in's own picture is none that
+    # can be compared, and no change of a screen with one was looked for: the reset was done at once, whatever its time.)
+    on, lit = action != "atx_power", action == "atx_power_long"
+    state = FakeState(atx=True, holds={"power": 0.3, "power_long": 1.2, "reset": 0.3}, computer_follows=True, computer_on=on, signal=lit)
+    state.atx_lag, state.restart_after, state.restart_signal = 0.8, 0.8, True  # (the change shows a moment after the press)
     assert behind_a_closer(False, test, state, tls_dir=tmp_path / "certificate").state.actions == [action.replace("_", " ", 1)]
     assert waited[0] >= takes

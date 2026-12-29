@@ -13,6 +13,7 @@ import sys
 import time
 from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
 
 # Tailscale hands out addresses from the CGNAT range.
 TAILSCALE_NET = ipaddress.ip_network("100.64.0.0/10")
@@ -172,23 +173,31 @@ def open_sockets(addresses: Iterable[str], port: int, wait: float = 0.0) -> list
             time.sleep(0.25)
 
 
+def bound(family: int, address: Any) -> socket.socket:
+    """A socket of the wall's own at that address and port, to listen on."""
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        if sys.platform == "win32":
+            # On Windows SO_REUSEADDR would let a second process steal the port.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(address)
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
 def _open_sockets(addresses: Iterable[str], port: int) -> list[socket.socket]:
     sockets: list[socket.socket] = []
     for addr in addresses:
-        family = socket.AF_INET6 if ":" in addr else socket.AF_INET
-        sock = socket.socket(family, socket.SOCK_STREAM)
         try:
-            if sys.platform == "win32":
-                # On Windows SO_REUSEADDR would let a second process steal the port.
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            else:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            sock.bind((addr, port))
+            sock = bound(socket.AF_INET6 if ":" in addr else socket.AF_INET, (addr, port))
         except (OSError, OverflowError, TypeError, ValueError) as ex:
             # (OverflowError: a port that is no port, which is not the system's to refuse. The other two: an
             # address the system's own reader of addresses will not take, which it says by one of these and
             # not as an error of its own. Unanswered, either ended the program in a traceback, at every start.)
-            sock.close()
             for opened in sockets:
                 opened.close()
             raise BindError(f"cannot listen on {addr}:{port} - {getattr(ex, 'strerror', None) or ex}") from ex

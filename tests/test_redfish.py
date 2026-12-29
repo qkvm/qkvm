@@ -354,16 +354,16 @@ def test_a_change_answered_204_is_taken_as_made_and_the_restart_follows_at_once(
     # read back. Its power is read once (round 3 of 0.2.1: a server switched on meanwhile is restarted, not sent On), within
     # AFTER_204_READ; a read that gets no answer in that time does not hold the restart back, nor end the press (until 0.2.1 no
     # read went between the 204 and the restart: one waited out in full would have run out, and the button with it).
-    monkeypatch.setattr(redfish.RedfishDevice, "WAITS", httpx.Timeout(1.0, connect=1.0))
+    monkeypatch.setattr(redfish.RedfishDevice, "WAITS", httpx.Timeout(5.0, connect=5.0))
     monkeypatch.setattr(redfish, "AFTER_204_READ", 0.5)
-    bmc.state.busy_after_boot_change = 2.5
+    bmc.state.busy_after_boot_change = 12.5
     with wall(tmp_path) as client:
         device = add(client, bmc.url)
         status_of(client, device, state="online")
         before = len(bmc.state.requests)
         began = time.monotonic()
         assert client.post(f"/api/v1/devices/{device}/actions", json={"action": "bios_setup"}).status_code == 200
-        assert bmc.state.actions == ["system ForceRestart"] and time.monotonic() - began < 2.5
+        assert bmc.state.actions == ["system ForceRestart"] and time.monotonic() - began < 12.5
         asked = bmc.state.requests[before:]
         changed = asked.index("PATCH /redfish/v1/Systems/Self")
         restarted = asked.index("POST /redfish/v1/Systems/Self/Actions/ComputerSystem.Reset")
@@ -374,14 +374,14 @@ def test_the_read_after_a_204_is_held_to_its_bound_with_the_connection_it_waits_
     # (0.3.0, section 5.) AFTER_204_READ bounded the read's answer alone: a connection to send it on was waited for and made
     # first (up to 48 s with the usual waits: a line come free, or one made and compared on the controller's root), and in the
     # busy moment after the change that held the restart back as long. The bound covers all of it.
-    monkeypatch.setattr(redfish.RedfishDevice, "WAITS", httpx.Timeout(1.0, connect=1.0))
+    monkeypatch.setattr(redfish.RedfishDevice, "WAITS", httpx.Timeout(5.0, connect=5.0))
     monkeypatch.setattr(redfish, "AFTER_204_READ", 0.5)
-    bmc.state.busy_after_boot_change = 1.5
+    bmc.state.busy_after_boot_change = 7.5
     take = redfish._Lines.take
 
     async def slow_to_come(self: Any, within: float) -> Any:
-        if time.monotonic() < bmc.state.reads_busy_until:  # (in the busy moment after the change, a line takes two seconds)
-            await asyncio.sleep(min(within, 2.0))
+        if time.monotonic() < bmc.state.reads_busy_until:  # (in the busy moment after the change, a line takes ten seconds)
+            await asyncio.sleep(min(within, 10.0))
         return await take(self, within)
 
     monkeypatch.setattr(redfish._Lines, "take", slow_to_come)
@@ -401,7 +401,7 @@ def test_the_read_after_a_204_is_held_to_its_bound_with_the_connection_it_waits_
         status_of(client, device, state="online")
         assert client.post(f"/api/v1/devices/{device}/actions", json={"action": "bios_setup"}).status_code == 200
         assert bmc.state.actions == ["system ForceRestart"]
-    assert len(took) == 1 and took[0] < 1.0, took
+    assert len(took) == 1 and took[0] < 5.0, took
 
 
 def test_a_board_that_does_not_allow_a_bios_setup_boot_is_not_offered_it(tmp_path: Path, bmc: FakeBmc) -> None:
@@ -457,9 +457,9 @@ def test_a_bios_setup_whose_change_gets_no_answer_restarts_nothing_and_clears_it
     # The change went out and its answer did not come back (the real board took 20 s over one): the override may be set. No
     # restart goes out, and the override is cleared again where the controller can be reached; where clearing gets no answer
     # either, the answer says that it may be set, never "nothing was done".
-    monkeypatch.setattr(redfish.RedfishDevice, "WAITS", httpx.Timeout(1.0, connect=1.0))
-    monkeypatch.setattr(redfish, "BOOT_WAITS", httpx.Timeout(1.0, connect=1.0))
-    bmc.state.slow_boot_changes, bmc.state.slow_boot_by = 1, 1.6
+    monkeypatch.setattr(redfish.RedfishDevice, "WAITS", httpx.Timeout(5.0, connect=5.0))
+    monkeypatch.setattr(redfish, "BOOT_WAITS", httpx.Timeout(5.0, connect=5.0))
+    bmc.state.slow_boot_changes, bmc.state.slow_boot_by = 1, 8.0
     with wall(tmp_path) as client:
         device = add(client, bmc.url)
         act = f"/api/v1/devices/{device}/actions"
@@ -584,9 +584,10 @@ def test_a_bios_setup_whose_switching_on_is_not_seen_says_the_override_stays(tmp
 def test_a_change_of_the_boot_override_is_waited_for_longer_than_a_look(tmp_path: Path, bmc: FakeBmc, monkeypatch: pytest.MonkeyPatch) -> None:
     # (The fourth review's 2.) The real board answered the change after 19.8 s, all but the 20 s a look is given: the change,
     # the restart and the clearing wait BOOT_WAITS (a minute) instead, so a slow answer is no "may be set".
-    monkeypatch.setattr(redfish.RedfishDevice, "WAITS", httpx.Timeout(1.0, connect=1.0))
-    monkeypatch.setattr(redfish, "BOOT_WAITS", httpx.Timeout(4.0, connect=1.0))
-    bmc.state.slow_boot_changes, bmc.state.slow_boot_by = 1, 1.6
+    # (Five seconds for a look, which the press begins with: with one, a computer that stood still for a second ended it there.)
+    monkeypatch.setattr(redfish.RedfishDevice, "WAITS", httpx.Timeout(5.0, connect=5.0))
+    monkeypatch.setattr(redfish, "BOOT_WAITS", httpx.Timeout(20.0, connect=5.0))
+    bmc.state.slow_boot_changes, bmc.state.slow_boot_by = 1, 8.0
     with wall(tmp_path) as client:
         device = add(client, bmc.url)
         status_of(client, device, state="online")
@@ -642,9 +643,9 @@ def test_a_press_that_comes_late_to_its_restart_goes_no_further_and_its_clearing
     # (The fifth review's M2, and the sixth's M1.) A controller that takes longer than SETUP_WITHIN over the change: no
     # restart goes out that late (whoever pressed may have stopped waiting), and the override is cleared again; the
     # clearing, slow too, is not cut off by that time (cut, it left the override set for the next boot).
-    monkeypatch.setattr(redfish, "SETUP_WITHIN", 1.0)
-    monkeypatch.setattr(redfish, "BOOT_WAITS", httpx.Timeout(10.0, connect=1.0))
-    bmc.state.slow_boot_changes, bmc.state.slow_boot_by = 2, 1.6  # (the change, and the clearing)
+    monkeypatch.setattr(redfish, "SETUP_WITHIN", 5.0)
+    monkeypatch.setattr(redfish, "BOOT_WAITS", httpx.Timeout(50.0, connect=5.0))
+    bmc.state.slow_boot_changes, bmc.state.slow_boot_by = 2, 8.0  # (the change, and the clearing)
     with wall(tmp_path) as client:
         device = add(client, bmc.url)
         status_of(client, device, state="online")
@@ -657,8 +658,8 @@ def test_a_press_that_comes_late_to_its_restart_goes_no_further_and_its_clearing
 def test_no_restart_goes_out_past_the_press_time_also_after_a_new_sign_in(tmp_path: Path, bmc: FakeBmc, monkeypatch: pytest.MonkeyPatch) -> None:
     # (The seventh review's 3.) The restart is answered "sign in first" (the controller forgot its sessions) after the press's
     # time ran out: it is not sent again after the new sign-in; nothing is restarted, and the override is cleared.
-    monkeypatch.setattr(redfish, "SETUP_WITHIN", 1.0)
-    bmc.state.reset_signs_out_once, bmc.state.reset_answer_takes = True, 1.5
+    monkeypatch.setattr(redfish, "SETUP_WITHIN", 5.0)
+    bmc.state.reset_signs_out_once, bmc.state.reset_answer_takes = True, 7.5
     with wall(tmp_path) as client:
         device = add(client, bmc.url)
         status_of(client, device, state="online")
@@ -682,13 +683,13 @@ def test_an_answer_to_the_change_that_cannot_be_read_is_a_maybe(tmp_path: Path, 
 def test_a_refused_restart_while_the_change_may_yet_come_and_another_override_shows_is_a_maybe(tmp_path: Path, bmc: FakeBmc, monkeypatch: pytest.MonkeyPatch) -> None:
     # (The seventh review's 5.) The change accepted for later (202), not readable back in time (the controller busy), another
     # tool's network boot showing when the restart is refused: left as it is, and a "maybe" (504), as every other.
-    monkeypatch.setattr(redfish.RedfishDevice, "WAITS", httpx.Timeout(1.0, connect=1.0))
-    monkeypatch.setattr(redfish, "BOOT_WAITS", httpx.Timeout(4.0, connect=1.0))
+    monkeypatch.setattr(redfish.RedfishDevice, "WAITS", httpx.Timeout(5.0, connect=5.0))
+    monkeypatch.setattr(redfish, "BOOT_WAITS", httpx.Timeout(20.0, connect=5.0))
     monkeypatch.setattr(redfish, "CONFIRM_WITHIN", 0.5)
     with wall(tmp_path) as client:
         device = add(client, bmc.url)
         status_of(client, device, state="online")
-        bmc.state.boot_status, bmc.state.override_after, bmc.state.busy_after_boot_change = 202, ("Once", "Pxe"), 2.0
+        bmc.state.boot_status, bmc.state.override_after, bmc.state.busy_after_boot_change = 202, ("Once", "Pxe"), 10.0
         bmc.state.reset_refused = True
         reply = client.post(f"/api/v1/devices/{device}/actions", json={"action": "bios_setup"})
         said = reply.json()["message"]
@@ -748,7 +749,7 @@ def test_a_press_whose_right_is_lost_before_its_restart_says_so_where_its_cleari
     # Whoever pressed may no longer do it by the restart (their rights were taken): nothing is restarted, and the override is
     # cleared. Where that clearing ran past the press's two minutes, the answer said the controller "took more than 120
     # seconds", which is not why. It says why.
-    monkeypatch.setattr(redfish, "SETUP_WITHIN", 1.5)
+    monkeypatch.setattr(redfish, "SETUP_WITHIN", 7.5)
 
     async def run() -> kvm.KvmError:
         device = a_setup_tile(bmc)
@@ -756,7 +757,7 @@ def test_a_press_whose_right_is_lost_before_its_restart_says_so_where_its_cleari
             clearing = device._clear_setup_override
 
             async def slow_clearing(*args: Any) -> str | None:
-                await asyncio.sleep(1.7)  # (past the press's time)
+                await asyncio.sleep(8.5)  # (past the press's time)
                 return await clearing(*args)
 
             device._clear_setup_override = slow_clearing  # type: ignore[method-assign]
@@ -776,14 +777,14 @@ def test_no_restart_goes_out_where_a_new_connection_could_take_it_past_the_press
     # The press's time was asked before the HTTP library's wait for a connection and the connect: the restart could reach the
     # wire that much (some 12 s) after the two minutes. Asked with that time to spare where the restart goes on the library's
     # connections (a certificate this tile alone has pinned); on a line of the tile's own it is asked right before it is written.
-    monkeypatch.setattr(redfish, "SETUP_WITHIN", 3.0)
-    monkeypatch.setattr(redfish, "BOOT_WAITS", httpx.Timeout(10.0, connect=1.0, pool=1.0))
+    monkeypatch.setattr(redfish, "SETUP_WITHIN", 15.0)
+    monkeypatch.setattr(redfish, "BOOT_WAITS", httpx.Timeout(50.0, connect=5.0, pool=5.0))
     bmc = FakeBmc(BmcState(), tls_dir=tmp_path / "certificate").start()
     try:
         with wall(tmp_path / "wall") as client:
             device = add(client, bmc.url)
             status_of(client, device, state="online")
-            bmc.state.slow_boot_changes, bmc.state.slow_boot_by = 1, 1.5  # (the change: 1.5 s of the 3, then 2 s to spare are not left)
+            bmc.state.slow_boot_changes, bmc.state.slow_boot_by = 1, 7.5  # (the change: 7.5 s of the 15, then 10 s to spare are not left)
             reply = client.post(f"/api/v1/devices/{device}/actions", json={"action": "bios_setup"})
             assert reply.status_code == 502 and "took more than" in reply.json()["message"] and "cleared again" in reply.json()["message"], reply.text
             assert bmc.state.actions == [] and bmc.state.boot_override[0] == "Disabled"
@@ -794,9 +795,9 @@ def test_no_restart_goes_out_where_a_new_connection_could_take_it_past_the_press
 def test_no_read_of_the_override_goes_out_past_the_press_time(bmc: FakeBmc, monkeypatch: pytest.MonkeyPatch) -> None:
     # A change taken for later (202) is read back until it shows; the read after a pause went out without a look at the press's
     # time, up to CONFIRM_EVERY past it, and held the clearing up by that read.
-    monkeypatch.setattr(redfish, "SETUP_WITHIN", 1.0)
-    monkeypatch.setattr(redfish, "CONFIRM_EVERY", 1.5)
-    monkeypatch.setattr(redfish, "CONFIRM_WITHIN", 10.0)
+    monkeypatch.setattr(redfish, "SETUP_WITHIN", 5.0)
+    monkeypatch.setattr(redfish, "CONFIRM_EVERY", 7.5)
+    monkeypatch.setattr(redfish, "CONFIRM_WITHIN", 50.0)
     bmc.state.boot_status, bmc.state.boot_kept = 202, False
 
     async def run() -> kvm.KvmError:
@@ -908,9 +909,10 @@ def test_the_clearing_reads_and_looks_again_on_a_refused_mark(tmp_path: Path, bm
 
 def test_the_restart_and_the_clearing_wait_longer_than_a_look(tmp_path: Path, bmc: FakeBmc, monkeypatch: pytest.MonkeyPatch) -> None:
     # (The fifth review's L5.) Not only the change: the restart, and the clearing, wait BOOT_WAITS for their answer too.
-    monkeypatch.setattr(redfish.RedfishDevice, "WAITS", httpx.Timeout(1.0, connect=1.0))
-    monkeypatch.setattr(redfish, "BOOT_WAITS", httpx.Timeout(4.0, connect=1.0))
-    bmc.state.reset_answer_takes = 1.6
+    # (Five seconds for a look, which the press begins with: with one, a computer that stood still for a second ended it there.)
+    monkeypatch.setattr(redfish.RedfishDevice, "WAITS", httpx.Timeout(5.0, connect=5.0))
+    monkeypatch.setattr(redfish, "BOOT_WAITS", httpx.Timeout(20.0, connect=5.0))
+    bmc.state.reset_answer_takes = 8.0
     with wall(tmp_path) as client:
         device = add(client, bmc.url)
         act = f"/api/v1/devices/{device}/actions"
@@ -918,7 +920,7 @@ def test_the_restart_and_the_clearing_wait_longer_than_a_look(tmp_path: Path, bm
         assert client.post(act, json={"action": "bios_setup"}).status_code == 200
         assert bmc.state.actions == ["system ForceRestart"]
         bmc.state.reset_answer_takes, bmc.state.reset_refused = 0.0, True
-        bmc.state.slow_boot_changes, bmc.state.slow_boot_by = 2, 1.6  # (the change, and the clearing after the refusal)
+        bmc.state.slow_boot_changes, bmc.state.slow_boot_by = 2, 8.0  # (the change, and the clearing after the refusal)
         reply = client.post(act, json={"action": "bios_setup"})
         assert reply.status_code == 502 and "cleared again" in reply.json()["message"]
         assert boot_changes(bmc) == ["Once", "Once", "Disabled"] and bmc.state.boot_override[0] == "Disabled"
@@ -2458,7 +2460,7 @@ def test_retiring_a_server_whose_console_is_open_on_a_slow_controller_keeps_clos
     # goes on, and signs the web page out once the root has been read. (At the program's end it is cut off there: see README.)
     # (A sign-out that must read the root: no compared line of the tile's waits, the controller having closed them after a
     # second without a request. Where one waits, it goes on that one at once: see the test of round 3's item 3 above.)
-    root, sign_out = 3.0, 1.0
+    root, sign_out = 9.0, 3.0
     monkeypatch.setattr(redfish, "SIGN_OUT_WITHIN", sign_out)
     monkeypatch.setattr(redfish, "LOOK_EVERY", 1000.0)
     mark = str(redfish.own_number({"UUID": SLOW_SYSTEM})) + str(redfish.controller_number({"UUID": SLOW_ROOT}))

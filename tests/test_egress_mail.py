@@ -266,9 +266,10 @@ def test_what_else_goes_wrong_before_a_mail_is_sent_is_said_as_not_reached(smtp:
 
 def test_mails_waiting_for_a_thread_do_not_spend_their_time_waiting(smtp: FakeSmtp, monkeypatch: pytest.MonkeyPatch) -> None:
     # Four mails go at once; the others wait for one of them to be done. Their time was counted from before that wait: a
-    # burst to many mail destinations ran out of time in the queue, and was tried again.
-    monkeypatch.setattr(egress, "SEND_TIMEOUT", 2.5)
-    smtp.behaviour = Behaviour(delay=1.5)
+    # burst to many mail destinations ran out of time in the queue, and was tried again. (Twice five seconds are more than
+    # the eight, and one with a pause of a slow computer in it is not.)
+    monkeypatch.setattr(egress, "SEND_TIMEOUT", 8.0)
+    smtp.behaviour = Behaviour(delay=5.0)
 
     async def burst() -> list[Any]:
         jobs = [

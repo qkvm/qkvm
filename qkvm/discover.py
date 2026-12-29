@@ -1,7 +1,20 @@
 """Find KVMs on the networks this computer is on, for the Add KVM dialog.
 
-Only the computer's own private network and the machines of its tailnet are looked at (tailnet.py), never an
-address range somebody typed in: this must not turn into a tool for scanning other people.
+Left to itself, a search asks the computer's main network (networks.main_of: never a VPN's) and the machines of its tailnet
+(tailnet.py). Since 0.6.1 an admin may choose others for it: the further networks this computer is on, and one that is typed
+(networks.py).
+
+Until then no address range somebody typed in was ever looked at, so that this could not turn into a tool for scanning
+other people. It still must not, and what holds that now is:
+
+- Only an admin can ask for a search, and an admin may point a tile at any address as it is: each address is asked the
+  same few questions, by nobody signed in, that adding it by hand asks.
+- Only private addresses (RFC 1918, and the shared space a tailnet is in): nobody's machine on the internet can be asked.
+- It is bounded: networks.MOST addresses in one search, one search at a time.
+- The answer names KVMs, servers' controllers, PCs with Intel AMT and VNC servers, and nothing else: not which addresses
+  answered as something else, nor which are silent.
+- A search beyond the computer's own network and its tailnets is written down: who, which networks, how much was found.
+- No choice is kept: the next search asks the computer's own network and its tailnets again, unless told otherwise.
 """
 
 from __future__ import annotations
@@ -11,12 +24,13 @@ import errno
 import ipaddress
 import logging
 import time
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
 
-from . import amt, tailnet
+from . import amt, networks, tailnet
 from .kvm import ANSWERED_WITHIN, MAX_PROBE, KvmError, bounded, certificate_mark, fetch_certificate, listens, other_way, read_json, stopped
 from .netbind import lan_ip
 from .rfb import greeting
@@ -25,6 +39,10 @@ from .vncdevice import vnc_url
 log = logging.getLogger("qkvm")
 
 AT_ONCE = 64  # addresses asked at the same time
+# Seconds between one address and the next being begun. Begun in one moment, those asked at once also run out of time in one
+# moment, round after round, and this program does nothing else until it is through with them all: the video that others watch
+# through it stood still as often. Apart, they stay so for the whole search, which takes AT_ONCE times this longer.
+APART = 0.01
 ANSWER_WITHIN = 4.0  # seconds an address has to answer in full, once it has the connection; a search must not hang on one that dawdles
 # Seconds an address has to take a connection. The system sends a first packet that got lost again after a second: at 0.7 s, as
 # this was until 0.4.2, one lost packet hid a KVM, and so did this program standing still for as long. No search takes longer
@@ -45,7 +63,7 @@ NONE_TO_GIVE = {
 }  # fmt: skip
 AMT_PORTS = amt.PORTS  # where a PC with Intel AMT would answer on an address: (scheme, port), the preferred way first
 VNC_PORTS = (5900, 5901)  # where a VNC server listens as a rule: the first display, and the second
-TAILNET = tailnet.SHARED  # Tailscale addresses: only peers are asked, not the whole range
+TAILNETS = {"tailscale": "Tailscale", "netbird": "NetBird"}  # each by the word a search is given for it, and by its name
 
 
 @dataclass(frozen=True)
@@ -56,20 +74,60 @@ class Target:
     kvmd: str  # GLKVM / PiKVM serve HTTPS
     jetkvm: str  # a JetKVM serves plain HTTP, and HTTPS beside it once its owner turns that on (asked for too)
     name: str = ""  # what the network calls this machine, where that is known
+    network: str = field(default="", compare=False)  # which of a search's networks it is of, for how far that has come
 
 
-def _own_addresses() -> list[ipaddress.IPv4Address]:
-    """This computer's address on its main network (the one its internet traffic leaves by).
+@dataclass(frozen=True)
+class Choice:
+    """What an admin chose for a search: the networks (networks.chosen), and which tailnets (words of TAILNETS)."""
 
-    Other interfaces are left alone on purpose: they are often a VPN into somebody else's
-    network, or a virtual switch with nothing but this computer's own virtual machines on it.
-    """
+    networks: tuple[ipaddress.IPv4Network, ...] = ()
+    tailnets: frozenset[str] = frozenset()
+
+
+class Search:
+    """One search under way: how far it has come, and the way to stop it with what it has found."""
+
+    def __init__(self) -> None:
+        self.began = time.monotonic()
+        self.of = 0  # addresses it asks, once they are known
+        self.begun = 0  # ...those that were sent anything
+        self.asked = 0  # ...and those it is done with
+        self.found = 0  # ...of which so many are a KVM's (one that answers at two addresses counts twice here)
+        self.network = ""  # where the address is that was asked last
+        self.stopped = ""  # why it was stopped, where it was
+        self._said = ""  # ...as whoever asked for it is told, where that is more than that it was
+        self._tasks: Sequence[asyncio.Task[Any]] = ()
+
+    def under_way(self, tasks: Sequence[asyncio.Task[Any]]) -> None:
+        self._tasks, self.of = tasks, len(tasks)
+        if self.stopped:  # (while the tailnets were still asked for their machines)
+            self.stop(self.stopped)
+
+    def note(self, done: int, of: int) -> str:
+        """That it was stopped, for whoever asked for it. (After those it is done with: up to AT_ONCE more had been asked, and
+        had not answered yet.)"""
+        return f"The search was stopped{f' after {done:,} of its {_addresses(of)}' if done else ''}{f': {self._said}' if self._said else ''}."
+
+    def stop(self, why: str, said: str = "") -> bool:
+        """No further address is asked, and those being asked are let go of. What was found is the search's answer. (One that
+        is done with every address is not stopped any more: it has its answer.) Whether it was this that stopped it."""
+        if self._tasks and all(task.done() for task in self._tasks):
+            return False
+        first = not self.stopped
+        if first:
+            self.stopped, self._said = why, said
+        for task in self._tasks:  # (told once more where it was stopped already: one may not have noticed)
+            task.cancel()
+        return first
+
+
+def _towards_the_internet() -> ipaddress.IPv4Address | None:
+    """This computer's address on its way to the internet, whatever kind of interface it is at (nothing is sent for it)."""
     try:
-        address = ipaddress.IPv4Address(str(lan_ip()))
+        return ipaddress.IPv4Address(str(lan_ip()))
     except ValueError:
-        return []
-    usable = address.is_private and not address.is_loopback and not address.is_link_local
-    return [address] if usable else []
+        return None
 
 
 @dataclass
@@ -82,22 +140,53 @@ class Wanted:
     notes: list[str]
 
 
-async def targets(netbird: tailnet.NetbirdApi | None = None) -> Wanted:
-    """Every address worth asking: this computer's own network, and the machines of its tailnet. `netbird`: NetBird's
-    management API, where an admin set it up (asked where its client is not on this computer)."""
+async def own_networks() -> tuple[list[networks.Network], frozenset[ipaddress.IPv4Address], str | None]:
+    """The networks this computer is on, for an admin to choose from, its own addresses, and why none of the first is ticked,
+    where none is. Nothing is sent."""
+    towards, there = await asyncio.gather(asyncio.to_thread(_towards_the_internet), asyncio.to_thread(networks.interfaces))
+    own = frozenset(one.address for one in there) | ({towards} if towards is not None else set())
+    return networks.own_networks(towards, there), own, networks.left_out(towards, there)
+
+
+async def tailnets_there(netbird: bool) -> list[str]:
+    """Which tailnets there are to ask for their machines, by the words of TAILNETS: Tailscale's command or its local API's
+    socket, NetBird's command or (`netbird`) its management API as an admin set it up. Nobody is asked anything for it."""
+
+    def look() -> list[str]:
+        tailscale = tailnet.tailscale_command() is not None or tailnet.local_api_socket() is not None
+        return [word for word, there in (("tailscale", tailscale), ("netbird", netbird or tailnet.netbird_command() is not None)) if there]
+
+    return await asyncio.to_thread(look)
+
+
+async def _nobody() -> list[tuple[str, str]]:
+    """In place of a tailnet that was not chosen."""
+    return []
+
+
+async def targets(netbird: tailnet.NetbirdApi | None = None, choice: Choice | None = None) -> Wanted:
+    """Every address worth asking: this computer's main network, and the machines of its tailnet; or what was chosen for this
+    search. `netbird`: NetBird's management API, where an admin set it up (asked where its client is not on this computer)."""
     hosts: list[str] = []
+    of: dict[str, str] = {}
     names: dict[str, str] = {}
-    networks: list[str] = []
+    said: list[str] = []
     notes: list[str] = []
-    for address in await asyncio.to_thread(_own_addresses):
-        if address in TAILNET:
-            continue
-        network = ipaddress.ip_network(f"{address}/24", strict=False)  # at most 254 addresses
-        networks.append(str(network))
-        hosts += [str(host) for host in network.hosts() if host != address]
+    listed, own, left_out = await own_networks()
+    if choice is None and left_out is not None:
+        notes.append(left_out)
+    for network in choice.networks if choice is not None else [one.network for one in listed if one.main]:
+        said.append(str(network))
+        for host in networks.asked_of(network, own):
+            hosts.append(host)
+            of[host] = str(network)
     # Both tailnets at once: each is given its few seconds, and one that is not there costs nothing.
-    asked = await asyncio.gather(tailnet.tailscale_peers(), tailnet.netbird_peers(netbird), return_exceptions=True)
-    for called, peers in zip(("Tailscale", "NetBird"), asked, strict=True):
+    asked = await asyncio.gather(
+        tailnet.tailscale_peers() if choice is None or "tailscale" in choice.tailnets else _nobody(),
+        tailnet.netbird_peers(netbird) if choice is None or "netbird" in choice.tailnets else _nobody(),
+        return_exceptions=True,
+    )
+    for called, peers in zip(TAILNETS.values(), asked, strict=True):
         if isinstance(peers, tailnet.Unasked):
             notes.append(str(peers))
             continue
@@ -110,12 +199,12 @@ async def targets(netbird: tailnet.NetbirdApi | None = None) -> Wanted:
             notes.append(f"{called} could not be asked: {_own_error(peers)}")
             continue
         if peers:
-            networks.append(called)
+            said.append(called)
         for peer, name in peers:
-            if peer not in hosts:
+            if peer not in of:
                 hosts.append(peer)
-                names[peer] = name
-    return Wanted([Target(host, f"https://{host}", f"http://{host}", names.get(host, "")) for host in hosts], networks, notes)
+                of[peer], names[peer] = called, name
+    return Wanted([Target(host, f"https://{host}", f"http://{host}", names.get(host, ""), of[host]) for host in hosts], said, notes)
 
 
 class _HeldUp:
@@ -144,6 +233,7 @@ class _Asked:
 
     def __init__(self, client: httpx.AsyncClient, held: _HeldUp) -> None:
         self._client, self._held = client, held
+        self._ports: dict[int, asyncio.Task[OSError | None]] = {}  # a bare connection to each port that is asked, and how it failed
         self.unheard = False  # a question ran out of time while this program stood still for most of its wait
         self.none_to_give = ""  # the system had no connection to give for a question: why, by its name
         self.dawdled = False  # a connection was taken, and no answer came in time
@@ -154,6 +244,7 @@ class _Asked:
         request = self._client.build_request("GET", url)
         request.extensions[ANSWERED_WITHIN] = ANSWER_WITHIN
         try:
+            await self._somebody_there(request.url)
             # (In all, what a connection and its TLS may take as well: stopped while it is made, one is left half open.)
             reply = await bounded(self._client, request, MAX_PROBE, 2 * CONNECT_WITHIN + ANSWER_WITHIN)
         except (httpx.HTTPError, KvmError) as ex:
@@ -162,11 +253,37 @@ class _Asked:
         log.debug("a search asked %s: answered %d", url, reply.status_code)
         return reply
 
+    async def _somebody_there(self, url: httpx.URL) -> None:
+        """Returns where a connection is taken at the port of this URL, tried once for all the questions to it, and raises what the
+        HTTP library does where none is. Most addresses of a network answer nothing: six connections of the library's to each, none
+        of them ever made, were most of a search's work, and left so much garbage that collecting it held everything else up."""
+        port = url.port or (443 if url.scheme == "https" else 80)
+        if port not in self._ports:
+            self._ports[port] = asyncio.create_task(self._connected(url.host, port))
+        failed = await self._ports[port]
+        if isinstance(failed, TimeoutError):
+            raise httpx.ConnectTimeout("no connection in time")
+        if failed is not None:
+            raise httpx.ConnectError("no connection") from failed
+
+    @staticmethod
+    async def _connected(host: str, port: int) -> OSError | None:
+        """Makes a connection and lets go of it: None, or the error where there was none (a TimeoutError: not in time)."""
+        try:
+            async with asyncio.timeout(CONNECT_WITHIN):
+                _, writer = await asyncio.open_connection(host, port)
+        except OSError as ex:
+            # (Without its traceback, which leads by way of the time limit back to the task this is the result of: a ring, as below.)
+            return ex.with_traceback(None)
+        writer.transport.abort()
+        return None
+
     async def greeted(self, host: str, port: int) -> bool:
         """Whether a VNC server greets whoever connects there."""
         began, held = time.monotonic(), self._held.so_far()
         failed: list[OSError] = []
-        if await greeting(host, port, ANSWER_WITHIN, failed=failed.append) is not None:
+        # (Without its traceback, which leads back to this list: kept, each was a ring that only the garbage collector undoes.)
+        if await greeting(host, port, ANSWER_WITHIN, failed=lambda ex: failed.append(ex.with_traceback(None))) is not None:
             return True
         waited, stood_still = time.monotonic() - began, self._held.so_far() - held
         if why := self._none_given(failed[0] if failed else None):
@@ -300,17 +417,21 @@ async def _what_is(asked: _Asked, target: Target) -> dict[str, Any] | None:
     return first or second or third or fourth or fifth
 
 
-async def scan(netbird: tailnet.NetbirdApi | None = None) -> dict[str, Any]:
+async def scan(netbird: tailnet.NetbirdApi | None = None, choice: Choice | None = None, search: Search | None = None) -> dict[str, Any]:
     """Look for KVMs. Takes ANSWER_WITHIN for every AT_ONCE addresses that answer nothing: 16 s for a /24. `netbird` as for targets.
 
     What is not found was asked and did not answer as a KVM does, or it is said. An address that ran out of time while this
     program itself stood still is asked once more; what was not heard out then either, and what this computer had no
     connection to ask, is a sentence in the notes. Which question failed, and why, is in the log at debug, and the addresses
     that took a connection and did not answer in time are in its one line on the search.
+
+    `choice`: what to look through, in place of this computer's own network and its tailnets. `search`: how far it has come,
+    for whoever waits for it, and the way to stop it; one that was stopped answers with what it had found.
     """
     began = time.monotonic()
-    wanted = await targets(netbird)
-    gate = asyncio.Semaphore(AT_ONCE)
+    search = search or Search()
+    wanted = await (targets(netbird) if choice is None else targets(netbird, choice))
+    gate, in_turn = asyncio.Semaphore(AT_ONCE), asyncio.Lock()
     held = _HeldUp()
     unheard: list[str] = []
     not_asked: dict[str, str] = {}
@@ -326,6 +447,10 @@ async def scan(netbird: tailnet.NetbirdApi | None = None) -> dict[str, Any]:
 
             async def ask(target: Target) -> dict[str, Any] | Exception | None:
                 async with gate:
+                    async with in_turn:
+                        await asyncio.sleep(APART)
+                    search.network = target.network
+                    search.begun += 1
                     try:
                         asked = _Asked(client, held)
                         found = await _what_is(asked, target)
@@ -333,7 +458,10 @@ async def scan(netbird: tailnet.NetbirdApi | None = None) -> dict[str, Any]:
                             asked = _Asked(client, held)
                             found = await _what_is(asked, target) or found
                     except Exception as ex:  # (one address is no reason for the rest not to be asked: see below)
+                        search.asked += 1
                         return ex
+                    search.asked += 1
+                    search.found += found is not None
                     if found is None and asked.none_to_give:
                         not_asked[target.host] = asked.none_to_give
                     elif found is None and asked.unheard:
@@ -342,7 +470,13 @@ async def scan(netbird: tailnet.NetbirdApi | None = None) -> dict[str, Any]:
                         dawdled.append(target.host)
                     return found
 
-            answers = await asyncio.gather(*(ask(target) for target in wanted.targets))
+            asking = [asyncio.create_task(ask(target)) for target in wanted.targets]
+            search.under_way(asking)
+            try:
+                # (One that was let go of as the search was stopped answers with that, and is none of the answers.)
+                answers = [answer for answer in await asyncio.gather(*asking, return_exceptions=True) if not isinstance(answer, asyncio.CancelledError)]
+            finally:
+                await stopped(asking)
     finally:
         await stopped([watching])
     failed = [answer for answer in answers if isinstance(answer, Exception)]
@@ -356,16 +490,20 @@ async def scan(netbird: tailnet.NetbirdApi | None = None) -> dict[str, Any]:
     if unheard:
         wanted.notes.append(f"{_addresses(len(unheard))} could not be heard: the computer qKVM runs on was too busy while {'it was' if len(unheard) == 1 else 'they were'} asked, twice ({_named(unheard)}). Search again.")
     found = [answer for answer in answers if isinstance(answer, dict)]
+    if search.stopped:
+        wanted.notes.append(search.note(len(answers), len(wanted.targets)))
     log.info(
-        "a search asked %s in %.1f s: %d found%s%s", _addresses(len(answers)), time.monotonic() - began, len(found),
+        "a search asked %s%s in %.1f s: %d found%s%s", _addresses(search.begun), f" of {len(wanted.targets)}, and was stopped," if search.stopped else "",
+        time.monotonic() - began, len(found),
         f"; {_named(dawdled)} took a connection and did not answer in time" if dawdled else "",
         f"; this program stood still for {held.so_far():.1f} s of it" if held.so_far() >= 0.5 else "",
     )  # fmt: skip
-    return {"found": once(found), "scanned": len(wanted.targets), "networks": wanted.networks, "notes": wanted.notes}
+    said = {"found": once(found), "scanned": len(answers), "networks": wanted.networks, "notes": wanted.notes}
+    return {**said, "stopped": True} if search.stopped else said
 
 
 def _addresses(count: int) -> str:
-    return f"{count} address{'' if count == 1 else 'es'}"
+    return f"{count:,} address{'' if count == 1 else 'es'}"
 
 
 def _named(hosts: list[str]) -> str:

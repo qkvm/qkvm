@@ -85,7 +85,10 @@ ROUTES: dict[tuple[str, str], tuple[str, str]] = {
     ("GET", "/api/v1/devices/{device_id}/certificate"): ("admin", ""),
     ("GET", "/api/v1/devices/{device_id}/alert-picture/{stamp}"): ("admin", ""),  # the picture of a screen alert, as the activity log names it
     ("POST", "/api/v1/devices/{device_id}/trust"): ("admin", "T"),
+    ("GET", "/api/v1/discover"): ("admin", ""),  # the networks there are, and how far a search has come
     ("POST", "/api/v1/discover"): ("admin", ""),  # looks, and saves nothing
+    ("DELETE", "/api/v1/discover"): ("admin", ""),  # ...and is stopped
+    ("POST", "/api/v1/discover/count"): ("admin", ""),  # how many addresses a search would ask: asks nobody, and saves nothing
     ("GET", "/api/v1/netbird"): ("admin", ""),
     ("PUT", "/api/v1/netbird"): ("admin", "T"),  # asks NetBird's management API first
     ("POST", "/api/v1/proxmox/guests"): ("admin", ""),  # asks a Proxmox which guests a token sees, and saves nothing
@@ -206,7 +209,7 @@ def test_every_route_falls_under_the_rule_it_is_meant_to(app: object) -> None:
     assert lines == LINES
     # Everything of the wall's own is under the one version, and nothing without one.
     api = [path for _, path in found if path.startswith("/api/")]
-    assert len(api) == 106 and all(path.startswith("/api/v1/") for path in api) and all(path.startswith("/api/v1/") for path in lines)
+    assert len(api) == 109 and all(path.startswith("/api/v1/") for path in api) and all(path.startswith("/api/v1/") for path in lines)
     # What was public before a sign-in, and no more than that: the paths of PUBLIC, and what is below PUBLIC_UNDER, which is
     # the page's files and a mounted image, nothing else.
     assert {path for (_, path), (role, _) in ROUTES.items() if role == "nobody" and not path.startswith(server.PUBLIC_UNDER)} == server.PUBLIC

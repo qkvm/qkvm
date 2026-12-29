@@ -406,6 +406,8 @@ def test_requests_from_nobody_are_a_line_of_each_kind_and_not_a_line_each(tmp_pa
     counted = {what: (log.count(what), written.count(what)) for what in ("Invalid HTTP request received", "Unsupported upgrade request", "No supported WebSocket library")}
     print(f">>> {2 * many} requests from nobody: (lines in qkvm.log, lines on the terminal) {counted}")
     assert counted["Invalid HTTP request received"][0] == 1 and counted["Invalid HTTP request received"][1] <= 1, counted
+    who = "a connection from 127.0.0.1 was closed, as what came on it is no HTTP request: illegal request line, the first on it"
+    assert log.count(who) == 1 and written.count(who) <= 1, log[-3000:]  # (who and why, once a minute as well)
     assert counted["Unsupported upgrade request"] == (0, 0) and counted["No supported WebSocket library"] == (0, 0), counted
 
 

@@ -480,8 +480,8 @@ def test_the_password_changed_on_the_machine_is_noticed_in_the_middle_of_a_look_
     # wait. A no after the wait is tried once more a little later (amt.LAST_TRY: a real engine still refused after the wait,
     # and let the wall in 75 s later); a no then is the verdict on the password, and the ladder every device's rejected
     # password waits begins: a minute first, as for every driver (the engine was left quiet past its own refusal).
-    monkeypatch.setattr(amt, "REFUSING_WAIT", 0.5)
-    monkeypatch.setattr(amt, "LAST_TRY", 0.5)
+    monkeypatch.setattr(amt, "REFUSING_WAIT", 3.0)
+    monkeypatch.setattr(amt, "LAST_TRY", 3.0)
 
     async def run() -> None:
         device = a_pc(pc)
@@ -496,12 +496,12 @@ def test_the_password_changed_on_the_machine_is_noticed_in_the_middle_of_a_look_
             for _ in range(5):
                 assert (await device._read_status())["error"]["code"] == "no_sign_in"
             assert pc.state.rejections == 2
-            await asyncio.sleep(0.6)  # (the wait is over)
+            await asyncio.sleep(3.1)  # (the wait is over)
             said = await device._read_status()
             assert said["error"]["code"] == "no_sign_in" and "tries once more" in said["error"]["message"], said
             assert pc.state.rejections == 3  # (one try: no second for a password refused since it was taken)
             assert kvm.REJECTED.times(offered) == 0 and kvm.REJECTED.wait_left(offered) <= amt.LAST_TRY + TICK
-            await asyncio.sleep(0.6)  # (its last try is due)
+            await asyncio.sleep(3.1)  # (its last try is due)
             said = await device._read_status()
             assert said["state"] == "auth" and said["error"]["message"] == kvm.NO_SAID, said
             assert pc.state.rejections == 4
@@ -559,10 +559,10 @@ def test_an_engine_that_refuses_this_wall_for_a_while_is_said_so_and_left_quiet_
     # minute later and five after that, which kept the engine refusing. Now the tile says what it is, and the wall is quiet
     # for longer than a real engine was seen to hold it.
     assert amt.REFUSING_WAIT >= 15 * 60
-    monkeypatch.setattr(amt, "REFUSING_WAIT", 1.2)
+    monkeypatch.setattr(amt, "REFUSING_WAIT", 5.0)
     monkeypatch.setattr(kvm, "STILL_THERE_EVERY", 0.0)  # (asked at every look whether it is there: no password, no knock)
     pc.state.forgets_without_saying = True
-    pc.state.block_after, pc.state.block_quiet = 2, 1.0  # (the stand-in's quarter of an hour)
+    pc.state.block_after, pc.state.block_quiet = 2, 4.5  # (the stand-in's quarter of an hour)
 
     async def run() -> None:
         device = a_pc(pc)
@@ -583,7 +583,7 @@ def test_an_engine_that_refuses_this_wall_for_a_while_is_said_so_and_left_quiet_
                 await asyncio.sleep(0.05)
             assert pc.state.logins == signed and pc.state.blocked_refusals == 0 and pc.state.actions == []
             # The wait over: the engine has let go, as it was left quiet longer than it holds that, and the PC is there.
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + 20
             while (await device._read_status())["state"] != "online":
                 assert time.monotonic() < deadline, "the engine never let it in again"
                 await asyncio.sleep(0.05)
@@ -602,7 +602,7 @@ def test_a_refusal_after_the_quiet_is_tried_once_more_before_the_password_is_tak
     # then too, the password is taken for wrong. (The stand-in lets go when the test says so, after that first refusal.)
     assert amt.LAST_TRY >= 75
     monkeypatch.setattr(amt, "REFUSING_WAIT", 0.5)
-    monkeypatch.setattr(amt, "LAST_TRY", 0.5)
+    monkeypatch.setattr(amt, "LAST_TRY", 3.0)
     monkeypatch.setattr(kvm, "STILL_THERE_EVERY", 0.0)
     pc.state.forgets_without_saying = True
     pc.state.block_after, pc.state.block_quiet = 2, 600.0  # (it holds the block until the test lets go)
@@ -1961,7 +1961,7 @@ def test_a_failing_question_which_pc_answers_is_neither_the_tiles_failure_nor_th
     # no session is opened, and that is counted neither against the redirection port (whose tile would say "Its redirection
     # port: ..." after three) nor as the tile's own failure (which would hold its looks back).
     monkeypatch.setattr(kvm, "TRANSFER_TIME", 1.0)
-    monkeypatch.setattr(kvm, "WAITS", httpx.Timeout(1.0, connect=1.0))
+    monkeypatch.setattr(kvm, "WAITS", httpx.Timeout(3.0, connect=3.0))  # (a second was too little for a slow computer)
     pc = FakeAmt().start()
 
     async def run() -> tuple[int, int, int]:

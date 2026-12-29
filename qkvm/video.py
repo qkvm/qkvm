@@ -926,6 +926,15 @@ def isolated_decoder(codec: Any) -> H264Decoder:
 
 
 KEY_FRAME_ASK_EVERY = 1.0  # seconds between asks for a key frame while one is awaited (an ask goes over UDP: it can be lost)
+# ...and between any two asks, answered or not: a computer that is behind for hours asks for no more than four a second (a
+# key frame is many times the size of another picture, and the way to a JetKVM may be a slow one).
+KEY_FRAME_ASK_APART = 0.25
+# What may wait to be decoded. Eight units are 133 ms of a JetKVM's 60 a second. The check of a password, as somebody signs
+# in, takes a processor for a third of a second: on a computer with few of them one exchange with the worker then takes 50
+# to 100 ms in place of 3, and four units (67 ms) were let go of for it. What waited is decoded in a few milliseconds each
+# once the worker has its turn, and only the newest picture is shown: the room is no delay but while decoding is behind.
+MOST_WAITING = 8
+MOST_BYTES_WAITING = 4 * MAX_COMPRESSED  # (no more memory than four units of the largest that is decoded)
 
 
 # The first NAL unit that tells a key frame from a picture that needs others: a slice (1 to 5), or a sequence parameter set (7).
@@ -966,14 +975,15 @@ def newest_packet(receiver: Any) -> float:
 
 
 class BoundedDecoderQueue(queue.Queue[Any]):
-    """Never block the event loop, nor let a backlog build: where decoding falls behind (four units waiting), what waits is
-    let go of, and what comes after it up to the next key frame (each picture between needs the ones before it), and the
-    sender is asked for one (`ask_key_frame`, at most once in KEY_FRAME_ASK_EVERY while none has come). The stream, and
-    the connection it comes over, go on: ending them, as this did, made the connection anew, its keys, the buttons it held
-    and the JetKVM's one viewer with it, each time a busy computer fell behind."""
+    """Never block the event loop, nor let a backlog build: where decoding falls behind (MOST_WAITING units waiting, or
+    MOST_BYTES_WAITING), what waits is let go of, and what comes after it up to the next key frame (each picture between
+    needs the ones before it), and the sender is asked for one (`ask_key_frame`: again after each KEY_FRAME_ASK_EVERY while
+    none has come, and never sooner than KEY_FRAME_ASK_APART after the ask before). The stream, and the connection it comes
+    over, go on: ending them, as this did, made the connection anew, its keys, the buttons it held and the JetKVM's one
+    viewer with it, each time a busy computer fell behind."""
     def __init__(self, worker: Worker | None = None, ask_key_frame: Callable[[], None] | None = None) -> None:
         self.worker = worker
-        super().__init__(maxsize=4)
+        super().__init__(maxsize=MOST_WAITING)
         self.stopped = False
         # Why decoding stopped, once it has, for whoever hears the track end to say which: "ended" where the receiver ended
         # the stream (the sender said it ended it, or the connection ended), "too_large" where a unit too large to decode
@@ -989,6 +999,7 @@ class BoundedDecoderQueue(queue.Queue[Any]):
         self._gave = float("-inf")
         self._came_to_nothing = [0, 0]
         self._asked_at = float("-inf")
+        self._answered = False  # a key frame came since the last ask
 
     def waiting_since(self) -> float:
         """Since when a picture is on its way out of what has come: since the unit at work was taken to be decoded, or the one
@@ -1030,17 +1041,19 @@ class BoundedDecoderQueue(queue.Queue[Any]):
                 self.queue.clear()
                 item = None
             else:
-                if self._qsize() >= self.maxsize:
+                if self._qsize() >= self.maxsize or sum(len(task[1].data) for task in self.queue) + len(item[1].data) > MOST_BYTES_WAITING:
                     self.let_go += self._qsize()
                     self.queue.clear()
                     self.awaiting_key_frame = True
                 if self.awaiting_key_frame and key_frame(item[1].data):
-                    self.awaiting_key_frame = False
+                    self.awaiting_key_frame, self._answered = False, True
                 if self.awaiting_key_frame:
                     self.let_go += 1
                     now = time.monotonic()
-                    if now - self._asked_at >= KEY_FRAME_ASK_EVERY:
-                        self._asked_at, ask = now, True
+                    # (A key frame came since the last ask: this is another fall, not an ask that was lost. Held back for the
+                    # whole second as well, it left the picture standing for the rest of it, twice in one sign-in.)
+                    if now - self._asked_at >= (KEY_FRAME_ASK_APART if self._answered else KEY_FRAME_ASK_EVERY):
+                        self._asked_at, self._answered, ask = now, False, True
                     kept = False  # (let go of: nothing is put)
                 else:
                     came = getattr(item[1], "came_at", None)  # (when its first packet came: see _stamping)

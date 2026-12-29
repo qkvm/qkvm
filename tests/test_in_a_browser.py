@@ -47,6 +47,9 @@ from tests.test_wall import CSRF, PASSWORD, closed_port
 
 DEVICE_PASSWORD = FakeState().password
 PATIENCE = 15_000  # milliseconds something on the page may take to come, on a machine that is busy with other things
+# A page itself may take longer: with all its cores busy Chromium has stood still for 15 seconds, before it connected at all
+# (at opening its first UDP socket, by its own log; the wall had nothing to do). That says nothing about the wall.
+LOADING = 120_000
 expect.set_options(timeout=PATIENCE)
 
 
@@ -123,6 +126,7 @@ def looking(browser: Browser, live: LiveWall, **options: Any) -> Iterator[Page]:
     """A browser of its own (cookies, storage), looking at this wall. What it must never do is checked when it is done."""
     context = browser.new_context(**options)
     context.set_default_timeout(PATIENCE)
+    context.set_default_navigation_timeout(LOADING)
     page = context.new_page()
     watch = Watch(page, live.url)
     try:
@@ -258,6 +262,43 @@ def test_the_first_run_from_a_password_to_a_picture(tmp_path: Path, browser: Bro
         # The key the page showed is the key: it sets a new password.
         reset = httpx.post(live.url + "/api/v1/recover", headers=CSRF, json={"recovery_key": key, "new_password": OTHER})
         assert reset.status_code == 200, reset.text
+
+
+@pytest.mark.parametrize("size", [(1920, 950), (1280, 640), (390, 760)], ids=["a screen", "a small window", "a phone"])
+def test_the_last_step_of_the_first_run_has_its_buttons_in_sight(tmp_path: Path, browser: Browser, fakes: list[FakeKvm], size: tuple[int, int]) -> None:
+    # "Finish" was under the lower edge of the window on a screen of 1920 by 1080, and nothing said that there was more.
+    with a_wall(tmp_path) as (live, _), looking(browser, live, viewport={"width": size[0], "height": size[1]}) as page:
+        sign_in(page, live)
+        page.evaluate("setupNetwork()")
+        # (Where it listens, and no word on how: with HTTPS on it said "http://127.0.0.1" all the same.)
+        expect(page.locator("#auth-card")).to_contain_text("127.0.0.1, always on")
+        expect(page.locator("#auth-card")).not_to_contain_text("http://")
+        page.get_by_role("button", name="Continue").click()
+        expect(page.get_by_role("heading", name="Add your KVMs")).to_be_visible()
+        finish, add = (page.get_by_role("button", name=name) for name in ("Finish", "Check and add"))
+        for button in (finish, add):
+            expect(button).to_be_in_viewport(ratio=1)
+            place = button.bounding_box()
+            assert place is not None and page.evaluate("([x, y]) => document.elementFromPoint(x, y).textContent", [place["x"] + place["width"] / 2, place["y"] + place["height"] / 2]) == button.inner_text()
+        # Nothing of what scrolls shows under them, down to the window's edge.
+        assert page.evaluate("[2, 8, 14].every(up => document.elementFromPoint(document.querySelector('#auth-card .foot').getBoundingClientRect().x + 90, innerHeight - up).closest('.foot'))")
+        page.locator("#auth-card textarea").fill(f"{fakes[0].url}\n{fakes[1].url}")
+        page.locator("#auth-card input[type=password]").fill(DEVICE_PASSWORD)
+        add.click()
+        said = page.locator("#auth-card ul.results li")
+        expect(said.nth(1)).to_have_class("ok")
+        expect(said.nth(1)).to_be_in_viewport(ratio=1)
+        line, foot = said.nth(1).bounding_box(), page.locator("#auth-card .foot").bounding_box()
+        assert line is not None and foot is not None and line["y"] + line["height"] <= foot["y"] + 1, (line, foot)
+        expect(finish).to_be_in_viewport(ratio=1)
+        finish.click()
+        expect(page.locator("#wall article")).to_have_count(2)
+
+
+def test_no_browser_draws_a_second_eye_in_a_password_box() -> None:
+    # (Edge's own, which no other browser has: it is asked of the styles, as the tests' browser cannot show it.)
+    rules = (Path(vault.__file__).parent / "static" / "app.css").read_text(encoding="utf-8")
+    assert re.search(r"^\.password-box input::-ms-reveal \{ display: none; \}", rules, re.MULTILINE)
 
 
 @pytest.mark.parametrize(("width", "height"), [(1366, 620), (844, 390)], ids=["a laptop", "a phone on its side"])
@@ -420,6 +461,11 @@ def test_a_key_is_sent_at_a_click_and_what_can_cost_work_only_after_a_yes(tmp_pa
 
         asked_first("Ctrl+Alt+Del", "shortcut ControlLeft,AltLeft,Delete")
         asked_first("Press reset button", "atx reset", "A hard reset. Unsaved work is lost.")
+        # (The stand-in's picture is none that can be compared: never a plain "done" for what nobody looked at.)
+        # A note, and no warning: it looks as "done" does.
+        seen = page.locator("#toasts .toast", has_text="Build server: pressed; qKVM did not see what became of it: look at the machine before pressing again")
+        expect(seen.first).to_have_class(re.compile(r"\bok\b"))
+        expect(page.locator("#toasts .toast.error")).to_have_count(0)
         asked_first("Hold power button", "atx power_long", "A long press cuts the power. Unsaved work is lost.")
 
 

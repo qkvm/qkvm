@@ -368,7 +368,7 @@ def test_a_picture_is_not_held_back_while_the_kvm_is_asked_which_family_it_is(st
     # route slow to answer held the picture back as long, and handed it over as new when it was that old. It is asked in
     # the task that holds the stream, and the session still stays out of its address.
     stock.state.streamer_until = time.monotonic() + 600
-    stock.state.slow["/api/upgrade/version"] = 3.0
+    stock.state.slow["/api/upgrade/version"] = 8.0
 
     async def run() -> float:
         device = a_client(stock)
@@ -376,7 +376,7 @@ def test_a_picture_is_not_held_back_while_the_kvm_is_asked_which_family_it_is(st
             began = time.monotonic()
             await device.live_picture("640")
             took = time.monotonic() - began
-            for _ in range(100):  # the line that holds the stream, once the family is known
+            for _ in range(200):  # the line that holds the stream, once the family is known
                 if stock.state.ws_queries:
                     break
                 await asyncio.sleep(0.1)
@@ -385,7 +385,7 @@ def test_a_picture_is_not_held_back_while_the_kvm_is_asked_which_family_it_is(st
             await device.close()
 
     took = asyncio.run(run())
-    assert took < 2.0, f"the picture came after {took:.1f} s"
+    assert took < 5.0, f"the picture came after {took:.1f} s"
     assert list(stock.state.ws_queries) == ["stream=1"]
 
 

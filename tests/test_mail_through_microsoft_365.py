@@ -835,7 +835,7 @@ def test_switched_off_and_on_again_it_says_what_became_due_and_nothing_twice(tmp
 
 @pytest.mark.usefixtures("looked_at_often")
 def test_a_mail_a_switch_dropped_on_its_way_goes_once_it_may(tmp_path: Path, microsoft: FakeM365, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(alerts, "CHECK_EVERY", 1.0)  # (two seconds of gathering, in which it is dropped)
+    monkeypatch.setattr(alerts, "CHECK_EVERY", 5.0)  # (six seconds of gathering, in which it is dropped, on a slow computer too)
     with wall(tmp_path) as admin:
         alerts_on(admin)
         added(admin, secret_expires=day(7))

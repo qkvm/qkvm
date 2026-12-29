@@ -1,6 +1,7 @@
 """Windows native-video process: capability-free AppContainer and a constrained job.
 
-Only public Python/PyAV runtime files are copied into a read/execute-only bundle.
+Only public Python/PyAV runtime files are copied into a read/execute-only bundle, and
+what a worker loads of Python's library is compiled there once, by qKVM (see compile_loaded).
 Each worker gets a distinct AppContainer identity, no network capabilities, three
 explicit pipe handles, no child processes, restricted UI access, two of the
 machine's processors at most for all its threads together (see processors_for),
@@ -13,7 +14,9 @@ import contextlib
 import ctypes
 from ctypes import wintypes as wt
 import errno
+import importlib.util
 import io
+import marshal
 import msvcrt
 import os
 from pathlib import Path
@@ -620,6 +623,62 @@ _failed: OSError | None = None  # why the last making failed; None once one went
 _failures = 0  # how many failed in a row
 _not_before = 0.0  # monotonic: when the next may be tried
 
+# The library modules a worker has loaded by its first picture, on Python 3.11 to 3.14 (a version passes over those it has
+# not). Names alone, and nothing hangs on them but time: one that is missing here is compiled by each worker for itself, twice
+# (Python's importer of archives does it again to say where the module lies).
+LOADED = tuple(
+    f"{name}.py"
+    for name in """
+    __future__ _colorize _compression _opcode_metadata _py_warnings _weakrefset annotationlib ast bisect bz2 codeop
+    collections/__init__ collections/abc contextlib copy copyreg ctypes/__init__ ctypes/_endian ctypes/_layout ctypes/wintypes
+    dataclasses decimal dis encodings/__init__ encodings/_win_cp_codecs encodings/aliases encodings/cp1252 encodings/utf_8 enum
+    fnmatch fractions functools glob importlib/__init__ importlib/_abc importlib/abc importlib/resources/__init__
+    importlib/resources/_adapters importlib/resources/_common importlib/resources/_functional importlib/resources/_legacy
+    importlib/resources/abc inspect ipaddress keyword linecache logging/__init__ lzma numbers opcode operator pathlib
+    pathlib/__init__ pathlib/_abc pathlib/_local pathlib/_os platform random re/__init__ re/_casefix re/_compiler re/_constants
+    re/_parser reprlib shutil string string/__init__ struct sysconfig/__init__ tempfile textwrap threading token tokenize
+    traceback types typing urllib/__init__ urllib/parse warnings weakref
+    """.split()
+)
+# The largest source compiled, in bytes. Python compiles a module in one go, under the lock its threads share, and the wall's
+# event loop stands still meanwhile: on two slow cores up to 40 ms for the largest of these, and up to 100 for typing.py and
+# inspect.py, which are larger than this and left to each worker.
+MOST_COMPILED = 100 * 1024
+
+
+def compiled(source: bytes, path: Path) -> bytes | None:
+    """The source at `path` as the compiled file Python keeps of one (PEP 552, a checked hash): the worker's Python compares
+    the hash in it with the source beside it each time it loads it, and compiles the source where they differ. None where
+    it is to stay the source it is: too large (MOST_COMPILED), or not to be compiled."""
+    if len(source) > MOST_COMPILED:
+        return None
+    try:
+        # (As the worker's Python would: none of this module's own __future__, and asserts kept, whatever qKVM runs with.)
+        code = compile(source, str(path), "exec", dont_inherit=True, optimize=0)
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return None
+    return importlib.util.MAGIC_NUMBER + (0b11).to_bytes(4, "little") + importlib.util.source_hash(source) + marshal.dumps(code)
+
+
+def compile_loaded(library: zipfile.ZipFile) -> None:
+    """Compile what a worker loads of Python's library (LOADED), once, as its runtime is made: into the archive `library`,
+    each beside its source. Without that each start of a worker compiled them all, most of the processor time it took.
+    (PyAV's few sources are left as they are: a page or two in all, a millisecond or two to compile.)
+
+    From the archive's own sources alone, read back from it, by qKVM itself: no compiled file of the installed Python's is
+    copied or read. The archive is added to where it lies: it was made in the runtime, and so has the rights of that folder
+    (make_runtime_folder), which let a worker read it and nothing else. Those rights are what keeps the compiled files as they are,
+    as they do the sources, python.exe and the libraries beside them; the hash only tells one that does not fit its source.
+
+    `library` is the archive as it is being written, still open. Once it is closed a scanner may have it open, and Windows then
+    refuses to open it for writing again: that ended the making, for a step that only saves time. Or Python's zipfile, which
+    answers a refusal by making the file anew, went on with an empty one, and no worker started until qKVM was started again."""
+    names, at = set(library.namelist()), Path(library.filename or "")
+    for name in LOADED:
+        made = compiled(library.read(name), at / name) if name in names else None
+        if made is not None:
+            library.writestr(zipfile.ZipInfo(name + "c", library.getinfo(name).date_time), made)  # (stored, as all of it)
+
 
 def bundle(package: Path, script: Path) -> Path:
     """The runtime all of this run's workers are started from, made with the first of them. One whose making fails, for
@@ -712,6 +771,11 @@ def _copy_folder(source: Path, target: Path) -> None:
             shutil.copyfile(path, target / path.name)
 
 
+def _cannot_be_read(error: OSError) -> None:
+    """(Of a folder that is gone through: its error ends that. `os.walk` leaves such a folder out and says nothing.)"""
+    raise error
+
+
 def _fill(root: Path, package: Path, script: Path) -> None:
     """Make a runtime in the new, empty folder `root`. (Held from before its first file: another qKVM's sweep of the
     temporary folder takes one that nobody holds for one an ended run left.)"""
@@ -724,10 +788,15 @@ def _fill(root: Path, package: Path, script: Path) -> None:
             shutil.copyfile(source, root / source.name)
     _copy_folder(base / "DLLs", root / "DLLs")
     with zipfile.ZipFile(root / (version + ".zip"), "w", compression=zipfile.ZIP_STORED) as archive:
-        for source in (base / "Lib").rglob("*.py"):
-            relative = source.relative_to(base / "Lib")
-            if not {"site-packages", "test", "tests", "idlelib", "tkinter", "ensurepip"}.intersection(relative.parts):
-                archive.write(source, relative.as_posix())
+        for folder, inner, names in os.walk(base / "Lib", onerror=_cannot_be_read):
+            # (Left out before they are gone through: site-packages holds all that was ever installed there, and a __pycache__
+            # no source.)
+            inner[:] = [name for name in inner if name not in {"site-packages", "test", "tests", "idlelib", "tkinter", "ensurepip", "__pycache__"}]
+            for source in (Path(folder, name) for name in names if name.endswith(".py")):
+                # (Not by `write`: it keeps the name with Windows' backslashes beside the one it writes, and nothing it wrote can
+                # be read back from the archive as long as that is open, which compile_loaded does.)
+                archive.writestr(source.relative_to(base / "Lib").as_posix(), source.read_bytes())
+        compile_loaded(archive)
     site = root / "site-packages"
     site.mkdir()
     for name in ("av", "av.libs"):

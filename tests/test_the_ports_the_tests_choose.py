@@ -9,15 +9,17 @@ refused (OSError 98, Address already in use).
 
 from __future__ import annotations
 
+import contextlib
 import os
 import socket
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from tests import local_socket, own_ports
+from tests import fake_amt, local_socket, own_ports
 from tests.test_wall import closed_port, port_to_listen_on
 
 
@@ -66,6 +68,37 @@ def test_a_port_to_listen_on_is_free_and_never_handed_out_twice() -> None:
             sock.listen()
             with socket.create_connection(("127.0.0.1", port), timeout=10):
                 pass
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="a stand-in's port is kept while it is away on Linux alone")
+def test_a_pair_of_ports_never_takes_the_one_of_a_stand_in_that_is_away(monkeypatch: pytest.MonkeyPatch) -> None:
+    # An Intel AMT stand-in has two ports, the second two above the first the system gave it. Where that was the port of a
+    # stand-in that was away for a moment (in another test process), it took it, and the one that came back was refused.
+    for _ in range(50):
+        away = local_socket()
+        port = away.getsockname()[1]
+        with contextlib.suppress(OSError):  # (somebody's already: another one)
+            below = local_socket(port - 2)
+            break
+    away.listen()
+    away.close()
+    given = [below]
+
+    def handed(at: int = 0, **more: Any) -> socket.socket:
+        return given.pop() if at == 0 and given else local_socket(at, **more)
+
+    monkeypatch.setattr(fake_amt, "local_socket", handed)
+    first, second = fake_amt.FakeAmt._pair(0)
+    with first, second:
+        assert not given and second.getsockname()[1] == first.getsockname()[1] + 2 != port
+        with local_socket(port) as back:
+            back.listen()
+        # And its own pair is there for it again after its own time away.
+        ours = first.getsockname()[1]
+        first.close()
+        second.close()
+        for sock in fake_amt.FakeAmt._pair(ours):
+            sock.close()
 
 
 # A test process of its own: chooses ports to listen on and binds each a moment later, as a wall started on it does.

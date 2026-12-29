@@ -12,9 +12,10 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -533,16 +534,19 @@ def test_devices_are_talked_to_directly_whatever_proxy_this_computer_is_set_to_u
 
 
 class Talkative:
-    """The signalling connection of a JetKVM that says what it is told to, and then the same thing for ever."""
+    """The signalling connection of a JetKVM that says what it is told to, and then the same thing for ever (`again`: called
+    each time it says that)."""
 
-    def __init__(self, first: list[dict[str, Any]], then: dict[str, Any], pause: float = 0.002) -> None:
-        self.first, self.then, self.said, self.pause = list(first), then, 0, pause
+    def __init__(self, first: list[dict[str, Any]], then: dict[str, Any], pause: float = 0.002, again: Callable[[], None] = lambda: None) -> None:
+        self.first, self.then, self.said, self.pause, self.again = list(first), then, 0, pause, again
 
     async def recv_streaming(self) -> AsyncIterator[str]:  # (a message is read as the pieces it arrives in: here, one)
         import json
 
         await asyncio.sleep(self.pause)
         self.said += 1
+        if not self.first:
+            self.again()
         yield json.dumps(self.first.pop(0) if self.first else self.then)
 
 
@@ -555,32 +559,46 @@ def test_a_jetkvm_that_never_stops_talking_does_not_fill_the_memory(monkeypatch:
 
     from qkvm import jetkvm
 
-    monkeypatch.setattr(jetkvm, "CONNECT_TIMEOUT", 0.3)
-    monkeypatch.setattr(jetkvm, "CANDIDATE_WAIT", 0.3)
     address = {"type": "new-ice-candidate", "data": {"candidate": "candidate:1 1 udp 1 192.0.2.1 9 typ host " + "x" * 100_000}}
 
     async def within(seconds: float, ws: Talkative) -> Any:
         return await asyncio.wait_for(jetkvm._await_answer(kvm.Listening(ws, 2**20), jetkvm._Session()), seconds)
 
     # No answer, only addresses, without end: given up on when the time for an answer is over.
+    monkeypatch.setattr(jetkvm, "CONNECT_TIMEOUT", 0.3)
     endless = Talkative([], address)
     with pytest.raises(KvmError) as gave_up:
-        asyncio.run(within(5, endless))
+        asyncio.run(within(60, endless))
     assert gave_up.value.code == "timeout"
+
+    # From here on it answers, and none of the times below is waited for: a computer that stood still for a moment gave the
+    # answer less than it takes ("The JetKVM did not answer the request for video", once in thirty on Windows).
+    monkeypatch.setattr(jetkvm, "CONNECT_TIMEOUT", 60.0)
+    monkeypatch.setattr(jetkvm, "CANDIDATE_WAIT", 60.0)
+    monkeypatch.setattr(jetkvm, "CANDIDATE_QUIET", 60.0)
 
     # An answer, and then addresses without end: taken as answered, with a few of them and each of a sane length.
     answer = {"type": "answer", "data": base64.b64encode(json.dumps({"sdp": "v=0"}).encode()).decode()}
-    sdp, addresses = asyncio.run(within(5, Talkative([answer], address)))
+    sdp, addresses = asyncio.run(within(60, Talkative([answer], address)))
     assert sdp == "v=0" and 0 < len(addresses) <= jetkvm.MAX_CANDIDATES and max(map(len, addresses)) <= 1000
 
-    # Not shaped the way it should be, it is not an address, and not a reason to fall over either.
+    # Not shaped the way it should be, it is not an address, and not a reason to fall over either. What it says without end
+    # is given up on as the time for addresses is over (a second goes by here with each of them).
     odd = {"type": "new-ice-candidate", "data": ["not", "a", "dictionary"]}
-    assert asyncio.run(within(5, Talkative([answer, odd, odd], {"type": "none of the above"})))[1] == []
+    ahead = [0.0]
+
+    def a_second() -> None:
+        ahead[0] += 1.0
+
+    with monkeypatch.context() as quicker:
+        quicker.setattr(jetkvm, "time", SimpleNamespace(monotonic=lambda: time.monotonic() + ahead[0]))
+        chatter = Talkative([answer, odd, odd], {"type": "none of the above"}, again=a_second)
+        assert asyncio.run(within(60, chatter))[1] == [] and 60 <= ahead[0] <= 121, ahead
 
     # Its refusal is one short line, whatever it sent: it ends up in the tile, the status and the activity log.
     refusal = Talkative([{"error": "no" + chr(10) + "video " + "x" * 500_000}], address)
     with pytest.raises(KvmError) as refused:
-        asyncio.run(within(5, refusal))
+        asyncio.run(within(60, refusal))
     assert len(refused.value.message) < 300 and chr(10) not in refused.value.message and "no video" in refused.value.message
 
 
@@ -639,20 +657,20 @@ def test_a_connection_that_asks_for_nothing_is_not_kept_for_ever(tmp_path: Path,
     # for a browser, or for qKVM to reach a device with. The web server only kept time between two requests.
     from qkvm import cli
 
-    monkeypatch.setattr(cli, "HEADERS_WITHIN", 0.6)
+    monkeypatch.setattr(cli, "HEADERS_WITHIN", 2.5)  # (whoever asks properly has to within it, too)
     with LiveWall(tmp_path, **cli.SERVER_OPTIONS) as live, httpx.Client(base_url=live.url, timeout=10) as browser:
         silent = socket.create_connection(("127.0.0.1", live.port))
         halfway = socket.create_connection(("127.0.0.1", live.port))
         halfway.sendall("GET /healthz HTTP/1.1|Host: 127.0.0.1|X-Slow: ".replace("|", chr(13) + chr(10)).encode())
         assert browser.get("/healthz").status_code == 200
         for stalled in (silent, halfway):
-            stalled.settimeout(5)
+            stalled.settimeout(15)
             assert stalled.recv(100) == b""  # closed, by qKVM
             stalled.close()
         # Whoever asks properly is served as before, a second time on the connection they have, and after a
         # pause longer than the clock for asking.
         assert browser.get("/healthz").status_code == 200
-        time.sleep(1.0)
+        time.sleep(3.0)
         assert browser.get("/healthz").json()["status"] == "ok"
         # One thing in qKVM is talked to over a websocket, the live line (live.py, tests/test_live.py), and it is let in
         # by a pass of its own; a websocket to anything else is refused before any of the program is reached.
@@ -881,7 +899,7 @@ def test_an_answer_under_way_is_never_let_go_for_the_number_of_connections_kept(
     from qkvm import cli
 
     monkeypatch.setattr(cli, "IDLE_KEPT_MOST", 3)
-    monkeypatch.setattr(cli, "HEADERS_WITHIN", 1.0)
+    monkeypatch.setattr(cli, "HEADERS_WITHIN", 3.0)
     go_on = threading.Event()
 
     async def app(scope: Any, receive: Any, send: Any) -> None:
@@ -921,7 +939,7 @@ def test_an_answer_under_way_is_never_let_go_for_the_number_of_connections_kept(
             kept.append(connected())
             assert asked_on(kept[-1], "/") == 200
         assert let_go(kept[0]), "four were kept at once where three may be"
-        assert let_go(ahead, 5), "a request's head begun with the one before it was waited for past HEADERS_WITHIN"
+        assert let_go(ahead, 12), "a request's head begun with the one before it was waited for past HEADERS_WITHIN"
         go_on.set()
         assert answer_on(under_way) == 200, "the answer under way was cut off"
         assert asked_on(under_way, "/") == 200, "the connection whose answer was under way was let go"
@@ -942,7 +960,7 @@ def test_a_request_begun_with_the_one_before_it_has_its_own_time_whatever_else_g
     # second and third reviews of 0.3.2). Whether the number is kept, its time is its own.
     from qkvm import cli
 
-    monkeypatch.setattr(cli, "HEADERS_WITHIN", 0.4)
+    monkeypatch.setattr(cli, "HEADERS_WITHIN", 2.5)
     monkeypatch.setattr(cli.Http, "_counting", None)  # (found out anew at the first connection of this web server)
     monkeypatch.setattr(cli.Http, "_ahead_timed", True, raising=False)
     if not counting:
@@ -963,12 +981,63 @@ def test_a_request_begun_with_the_one_before_it_has_its_own_time_whatever_else_g
             ahead.sendall("GET / HTTP/1.1|Host: 127.0.0.1||GET / HTTP/1.1|Host: 127".replace("|", chr(13) + chr(10)).encode())
             assert answer_on(ahead) == 200
             began = time.monotonic()
-            assert let_go(ahead, 3.0), "a request's head begun with the one before it was waited for past HEADERS_WITHIN"
-            assert time.monotonic() - began < 2.5
+            assert let_go(ahead, 12.0), "a request's head begun with the one before it was waited for past HEADERS_WITHIN"
+            assert time.monotonic() - began < 10
         assert cli.Http._counting is counting
     finally:
         server.should_exit = True
         serving.join(timeout=10)
+
+
+@pytest.mark.parametrize(
+    ("came", "said"),
+    [
+        (b"hunter2 is no request\r\n\r\n", "illegal request line, the first on it"),
+        (b"\x16\x03\x01\x02hunter2", "illegal request line, the first on it"),  # (HTTPS spoken to a wall that serves none)
+        (b"GET / HTTP/1.1\r\nHost: x\r\nCookie hunter2\r\n\r\n", "illegal header line, the first on it"),
+        (b"GET / HTTP/1.1\r\nCookie: hunter2\r\n\r\n", "Missing mandatory Host, the first on it"),
+        (b"GET / HTTP/1.1\r\nHost: x\r\n\r\n|hunter2\r\n\r\n", "illegal request line, after a request that was answered"),
+    ],
+)
+def test_what_is_no_request_is_said_with_who_sent_it_and_why_and_nothing_of_what_came(came: bytes, said: str) -> None:
+    # "Invalid HTTP request received." was all the log had (the joint test of 0.6.0 saw one, and nobody could tell whose).
+    from qkvm import cli
+
+    async def app(scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "http":
+            await send({"type": "http.response.start", "status": 200, "headers": [(b"content-length", b"2")]})
+            await send({"type": "http.response.body", "body": b"ok"})
+
+    lines: list[str] = []
+
+    class Kept(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            lines.append(record.getMessage())
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    server = uvicorn.Server(uvicorn.Config(app, **{**cli.SERVER_OPTIONS, "lifespan": "off", "log_level": "warning"}))
+    web, kept = logging.getLogger("uvicorn.error"), Kept()
+    web.addHandler(kept)
+    serving = ServerThread("the web server", lambda: server.run(sockets=[sock]), lambda: server.started)
+    serving.start()
+    try:
+        with socket.create_connection(("127.0.0.1", sock.getsockname()[1]), timeout=60) as sender:
+            *before, last = came.split(b"|")
+            for request in before:
+                sender.sendall(request)
+                assert answer_on(sender) == 200
+            sender.sendall(last)
+            answer = b""
+            while more := sender.recv(4096):  # (until it is closed)
+                answer += more
+            assert answer.startswith(b"HTTP/1.1 400 "), answer
+    finally:
+        server.should_exit = True
+        serving.join(timeout=10)
+        web.removeHandler(kept)
+    assert f"a connection from 127.0.0.1 was closed, as what came on it is no HTTP request: {said}" in lines, lines
+    assert "hunter2" not in "".join(lines), lines
 
 
 @pytest.mark.parametrize("ahead_timed", [True, False], ids=["as the web server comes", "a later one without what the time ahead uses"])
@@ -982,7 +1051,7 @@ def test_a_websocket_asked_for_with_the_request_before_it_keeps_its_line_past_th
     from qkvm import cli
 
     monkeypatch.setattr(cli, "KEPT_SHORT", 0.3)
-    monkeypatch.setattr(cli, "HEADERS_WITHIN", 0.4)
+    monkeypatch.setattr(cli, "HEADERS_WITHIN", 2.5)
     # (As the web server installed is found to be at its first connection; or as one that has not got AHEAD_USES, nor
     # what the number of connections kept uses, is: test_a_later_web_server_without_what_..., which has no WebSocket.)
     monkeypatch.setattr(cli.Http, "_counting", None if ahead_timed else False)
@@ -1016,7 +1085,7 @@ def test_a_websocket_asked_for_with_the_request_before_it_keeps_its_line_past_th
                 came += more
             assert came.startswith(b"HTTP/1.1 200 "), came
             assert cli.Http._ahead_timed is ahead_timed
-            assert not let_go(line, 1.2), "the live line was closed by a clock of the HTTP it was asked for over"
+            assert not let_go(line, 3.5), "the live line was closed by a clock of the HTTP it was asked for over"
             line.sendall(bytes([0x81, 0x84, 0, 0, 0, 0]) + b"ping")  # (a text frame, masked as a browser sends it)
             assert line.recv(4096) == bytes([0x81, 0x04]) + b"ping", "the live line does not answer"
     finally:
@@ -1328,7 +1397,7 @@ def test_a_caller_who_never_reads_the_answer_is_let_go(tmp_path: Path, monkeypat
     # there for anybody, and a connection waiting to hand it over is held for as long as its taker likes.
     from qkvm import cli
 
-    monkeypatch.setattr(cli, "STALLED_AFTER", 0.5)
+    monkeypatch.setattr(cli, "STALLED_AFTER", 3.0)
     # Windows' own buffers take the whole of the page's script all the same (see the test below): qKVM then holds nothing
     # of the answer, which is over, and the connection is an answered one, kept for its next request as every one is
     # (timeout_keep_alive). It went within the time below by the web server's five seconds as it comes; with the 130 s
@@ -1349,7 +1418,7 @@ def test_a_caller_who_never_reads_the_answer_is_let_go(tmp_path: Path, monkeypat
 
         time.sleep(0.3)
         assert held()
-        deadline = time.monotonic() + 6
+        deadline = time.monotonic() + 15
         while held():
             assert time.monotonic() < deadline, "the connection was kept although nothing of the answer was taken"
             time.sleep(0.2)
@@ -1381,6 +1450,9 @@ def test_an_answer_that_is_not_taken_is_not_waited_with_for_ever(monkeypatch: py
         def get_protocol(self) -> asyncio.BaseProtocol:  # (the HTTP's still: no WebSocket was asked for on it)
             assert self.protocol is not None
             return self.protocol
+
+        def set_protocol(self, protocol: asyncio.BaseProtocol) -> None:
+            self.protocol = protocol
 
         def get_write_buffer_size(self) -> int:
             return max(0, self.waiting - int(self.pace * (time.monotonic() - self.began)))

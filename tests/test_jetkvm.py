@@ -220,6 +220,22 @@ def test_jetkvm_actions(tmp_path: Path, jet: FakeJetKvm) -> None:
     assert jet.state.actions == ["jiggler True", "wol AA:BB:CC:DD:EE:FF", "atx power-long", "reboot"]
 
 
+def test_a_jetkvms_reset_says_that_nobody_saw_what_became_of_it(tmp_path: Path, jet: FakeJetKvm) -> None:
+    # The JetKVM says that it pressed, and nobody looks at the machine after it: a plain "done" until 0.6.1.
+    jet.state.extension = "atx-power"
+    note = "pressed; qKVM did not see what became of it: look at the machine before pressing again"
+    with wall(tmp_path) as client:
+        device = add(client, jet.url)
+        reply = client.post(f"/api/v1/devices/{device}/actions", json={"action": "atx_reset"})
+        assert (reply.status_code, reply.json()) == (200, {"ok": True, "note": note}), reply.text
+        entry = next(one for one in client.get("/api/v1/audit?kind=action").json()["entries"] if one.get("action") == "atx_reset")
+        assert (entry["event"], entry.get("note")) == ("action", note), entry  # (done, with the word: no failure)
+        # Its power button answers as before.
+        reply = client.post(f"/api/v1/devices/{device}/actions", json={"action": "atx_power_long"})
+        assert (reply.status_code, reply.json()) == (200, {"ok": True, "note": None}), reply.text
+    assert jet.state.actions == ["atx reset", "atx power-long"]
+
+
 def test_the_wall_steps_aside_for_someone_using_the_console(tmp_path: Path, jet: FakeJetKvm) -> None:
     async def open_console() -> None:
         """Someone signs in at the JetKVM's own page and looks at the screen."""

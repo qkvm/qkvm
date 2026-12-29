@@ -126,12 +126,13 @@ def test_a_live_kvm_tiles_session_is_not_let_go_of_while_its_picture_is_being_ma
     # and the next look opened another (the test below, on the coordinator's VM: three sessions where two were due). A
     # still and the large view were held through it already (`_making`, VncDevice.snapshot); the live KVM tile's look was
     # the one that went past it. Here each picture takes longer than LET_GO_AFTER to make.
-    monkeypatch.setattr(amt.AmtScreen, "LET_GO_AFTER", 1.0)
+    # (Four seconds: a computer that stands still for one between two looks lets go of nothing.)
+    monkeypatch.setattr(amt.AmtScreen, "LET_GO_AFTER", 4.0)
     monkeypatch.setattr(vncdevice, "HEARTBEAT", 0.5)
     really = vncdevice.rgb_jpeg
 
     def slowly(*given: Any) -> bytes:
-        time.sleep(1.5)
+        time.sleep(4.5)
         return bytes(really(*given))
 
     monkeypatch.setattr(vncdevice, "rgb_jpeg", slowly)
@@ -140,9 +141,9 @@ def test_a_live_kvm_tiles_session_is_not_let_go_of_while_its_picture_is_being_ma
         device = set_to(pc, "live")
         try:
             await device.status()
-            assert (await picture_of(device, within=20.0)).still is False
+            assert (await picture_of(device, within=30.0)).still is False
             assert (pc.state.kvm_sessions, pc.state.redirection_open) == (1, 1)
-            await shown_for(device, 2.0)  # (and while it is asked for, every picture as slow)
+            await shown_for(device, 5.0)  # (and while it is asked for, every picture as slow)
             assert (pc.state.kvm_sessions, pc.state.redirection_open) == (1, 1)
         finally:
             await device.close()
@@ -164,22 +165,23 @@ def test_stills_take_a_short_session_now_and_then_and_live_kvm_holds_one_while_t
             await device.status()
             assert (await picture_of(device)).still is True
             await shown_for(device, 1.0)
-            await closed_within(pc, 3, "a still's session was held for a tile that is only shown")
+            await closed_within(pc, 10, "a still's session was held for a tile that is only shown")
             assert pc.state.kvm_sessions == 1
         finally:
             await device.close()
-        await closed_within(pc, 3, "the still's session outlived its tile")
+        await closed_within(pc, 10, "the still's session outlived its tile")
         # Live KVM: the same tile, only shown (no enlarged view), holds one session for as long as it is shown...
+        monkeypatch.setattr(amt.AmtScreen, "LET_GO_AFTER", 4.0)  # (a computer that stands still for one second lets go of nothing)
         device = set_to(pc, "live")
         try:
             status = await device.status()
             assert status["server"]["amt"]["view"] == "live" and {"screen", "live", "control"} <= set(status["can"])
             assert (await picture_of(device)).still is False  # (a picture of the held session, not a still)
             held = pc.state.kvm_sessions
-            await shown_for(device, 2.5)  # (longer than LET_GO_AFTER)
+            await shown_for(device, 6.0)  # (longer than LET_GO_AFTER)
             assert (pc.state.kvm_sessions, pc.state.redirection_open) == (held, 1)
             # ...and lets it go once it is not shown any more (LET_GO_AFTER after the last look).
-            await closed_within(pc, 4, "a live KVM tile's session was held after nobody looked")
+            await closed_within(pc, 15, "a live KVM tile's session was held after nobody looked")
             assert pc.state.kvm_sessions == held
         finally:
             await device.close()

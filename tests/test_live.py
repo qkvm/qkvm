@@ -8,6 +8,8 @@ ping that finds a viewer gone) are the web server's.
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import itertools
 import json
 import logging
 import os
@@ -28,7 +30,7 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 from websockets.sync.client import ClientConnection
 from websockets.sync.client import connect as ws_connect
 
-from qkvm import ami, amt, cli, kvm, live, redfish, update, vault
+from qkvm import ami, amt, cli, doors, kvm, live, redfish, update, vault
 from qkvm.core import Core
 from qkvm.kvm import DeviceSpec, KvmDevice
 from qkvm.server import create_app
@@ -154,13 +156,17 @@ class Viewer:
 class Raw:
     """A WebSocket client on a plain socket, for what a library's client would never do: not read, not answer a ping, send pings by the thousand."""
 
-    def __init__(self, wall: Wall, device: str, headers: str = "") -> None:
+    def __init__(self, wall: Any, device: str, headers: str = "", secure: bool = False, wait: bool = True) -> None:
         self.sock = socket.create_connection(("127.0.0.1", wall.port), timeout=10)
+        if secure:
+            self.sock = kvm.unverified_context().wrap_socket(self.sock)
         head = (
             f"GET /api/v1/devices/{device}/live HTTP/1.1|Host: 127.0.0.1:{wall.port}|Upgrade: websocket|Connection: Upgrade|"
             f"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==|Sec-WebSocket-Version: 13|{headers}|"
         )
         self.sock.sendall(head.replace("|", "\r\n").encode())
+        if not wait:
+            return
         answer = b""
         while b"\r\n\r\n" not in answer:
             answer += self.sock.recv(4096)
@@ -218,7 +224,7 @@ class Wall:
         self.core = Core(data, **options)
         self.core.unlock_at_start()
         config = uvicorn.Config(create_app(self.core), **{**cli.SERVER_OPTIONS, "log_level": "error", **(serving or {})})
-        self._server = uvicorn.Server(config)
+        self._server = doors.Server(config)
         self._serving = ServerThread("the wall", lambda: self._server.run(sockets=[self._sock]), lambda: self._server.started)
         self.clients: list[httpx.Client] = []
 
@@ -434,6 +440,212 @@ def test_a_key_frame_asked_for_comes_next(tmp_path: Path) -> None:
         assert 2 <= requests <= 2 + stood.times(began_at, seen_at), requests
     finally:
         slow_keys.stop()
+
+
+def heard_until(viewer: Viewer, done: Any, message: str, timeout: float = 10.0) -> list[dict[str, Any] | Picture]:
+    """Everything that comes down the line, in its order, until `done(what came)`."""
+    came: list[dict[str, Any] | Picture] = []
+    give_up = time.monotonic() + timeout
+    while not done(came):
+        assert time.monotonic() < give_up, f"{message}: {[one if isinstance(one, dict) else one.counter for one in came][-8:]}"
+        with contextlib.suppress(TimeoutError):
+            came.append(viewer.next(0.05))
+    return came
+
+
+def pictures_since_the_last_word_of_them(came: list[dict[str, Any] | Picture]) -> list[Picture]:
+    """The pictures that came after the last `video`."""
+    since: list[Picture] = []
+    for one in came:
+        if isinstance(one, Picture):
+            since.append(one)
+        elif one["t"] == "video":
+            since = []
+    return since
+
+
+@pytest.mark.parametrize("fates", [[10], ["cut"], [10, "cut"], [10, 10], [10, "cut", "cut", 10]], ids=str)
+def test_the_picture_goes_on_after_the_kvms_media_line_was_cut(tmp_path: Path, pikvm: FakeKvm, monkeypatch: pytest.MonkeyPatch, fates: list[Any]) -> None:
+    """Cut after ten pictures, before the KVM has said anything on it, and several times one after the other. (The wall connected
+    again and never said "start" to the KVM: the picture stood still until every viewer had left.)"""
+    monkeypatch.setattr(live, "ERROR_HOLD", 0.1)  # (the pause before the next try, twice as long after each)
+    pikvm.state.media_next, pikvm.state.media_waits = list(fates), True
+    with Wall(tmp_path) as wall:
+        admin = wall.browser()
+        device = wall.add(admin, pikvm.url)
+        viewers = [wall.line(admin, device) for _ in range(2)]
+        for viewer in viewers:
+            viewer.word("state")  # (it is let in; one that comes after the stream began has a key frame asked for of its own)
+        pikvm.state.media_says.set()
+
+        def goes_on(came: list[dict[str, Any] | Picture]) -> bool:
+            return pikvm.state.media_opened == len(fates) + 1 and len(pictures_since_the_last_word_of_them(came)) >= 20
+
+        for viewer in viewers:
+            came = heard_until(viewer, goes_on, "the picture stood still")
+            counters = [one.counter for one in came if isinstance(one, Picture)]
+            assert counters == sorted(set(counters))  # (numbered on, and none comes twice)
+            # After every word of what follows comes a key frame that brings the stream's parameter sets, as at the first time.
+            for word, follows in itertools.pairwise(came):
+                if isinstance(word, dict) and word["t"] == "video":
+                    after = next(one for one in came[came.index(follows) :] if isinstance(one, Picture))
+                    assert word["codec"] == "h264" and after.key and MADE_UP_SPS[4:] in after.data
+        # The KVM was asked for a key frame once for each time its stream began, not by each viewer.
+        assert pikvm.state.key_requests <= 1 + sum(1 for fate in fates if fate != "cut")
+        for viewer in viewers:
+            viewer.close()
+
+
+def test_the_picture_goes_on_after_the_kvm_was_away_for_longer_than_the_first_pause(tmp_path: Path, pikvm: FakeKvm, monkeypatch: pytest.MonkeyPatch) -> None:
+    """As one that restarts: nothing answers at its address for a few seconds, and then all of it is there again."""
+    for module in (kvm, live):
+        monkeypatch.setattr(module, "ERROR_HOLD", 0.2)
+        monkeypatch.setattr(module, "BACKOFF_MAX", 1.0)
+    back: FakeKvm | None = None
+    try:
+        with Wall(tmp_path) as wall:
+            admin = wall.browser()
+            viewer = wall.line(admin, wall.add(admin, pikvm.url))
+            heard_until(viewer, lambda came: len(pictures_since_the_last_word_of_them(came)) >= 10, "no picture came")
+            pikvm.stop()
+            # Its viewer is told that it is away, and not only shown a picture that stands still.
+            heard_until(viewer, lambda came: any(isinstance(one, dict) and one["t"] == "state" and one["state"] == "offline" for one in came), "nothing was said")
+            viewer.nothing(1.5)
+            back = FakeKvm(FakeState(media=True, fps=30.0), port=pikvm.port).start()
+
+            def there_again(came: list[dict[str, Any] | Picture]) -> bool:
+                """The picture goes on, and the word for how the machine is says so: which of them is first is left open."""
+                said = [one["state"] for one in came if isinstance(one, dict) and one["t"] == "state"]
+                return len(pictures_since_the_last_word_of_them(came)) >= 20 and said[-1:] == ["online"]
+
+            assert pictures_since_the_last_word_of_them(heard_until(viewer, there_again, "the picture stood still", 20.0))[0].key
+            viewer.close()
+    finally:
+        if back is not None:
+            back.stop()
+
+
+def test_a_kvm_that_offers_no_h264_any_more_after_a_cut_gives_its_pictures_one_by_one(tmp_path: Path, pikvm: FakeKvm) -> None:
+    pikvm.state.media_next = [10, "no h264"]
+    pikvm.state.picture, pikvm.state.picture_type = a_jpeg((32, 74, 135)), "image/jpeg"
+    with Wall(tmp_path) as wall:
+        admin = wall.browser()
+        viewer = wall.line(admin, wall.add(admin, pikvm.url))
+        came = heard_until(viewer, lambda came: len([one for one in came if isinstance(one, Picture) and one.kind == live.JPEG]) >= 1, "no picture came any more")  # (a still screen: one, and no other until it changes)
+        assert [one["codec"] for one in came if isinstance(one, dict) and one["t"] == "video"][-1] == "jpeg"
+        viewer.close()
+
+
+def one_picture_of_its_own(came: list[dict[str, Any] | Picture]) -> bool:
+    """One JPEG is there (of a still screen comes one, and no other until it changes)."""
+    return any(isinstance(one, Picture) and one.kind == live.JPEG for one in came)
+
+
+@pytest.mark.parametrize("fates", [["HTTP 500"] * 8, ["HTTP 502", "HTTP 503", "HTTP 504"], [*["HTTP 500"] * 4, "HTTP 502"]], ids=["500", "502 to 504", "both"])
+def test_a_kvm_whose_web_server_answers_before_its_media_line_is_there_again_is_tried_again(
+    tmp_path: Path, pikvm: FakeKvm, monkeypatch: pytest.MonkeyPatch, fates: list[str]
+) -> None:
+    """Its web server says 500 while kvmd starts, which it asks about the session, and 502, 503 or 504 while only the media service does.
+    (Taken for a KVM without H.264, it was asked for its pictures one by one for ten minutes, and whoever watched got them so until the
+    machine was opened anew.)"""
+    monkeypatch.setattr(live, "ERROR_HOLD", 0.1)
+    monkeypatch.setattr(live, "BACKOFF_MAX", 0.2)
+    pikvm.state.media_next = [10, *fates]
+    pikvm.state.picture, pikvm.state.picture_type = a_jpeg((32, 74, 135)), "image/jpeg"
+    with Wall(tmp_path) as wall:
+        admin = wall.browser()
+        device = wall.add(admin, pikvm.url)
+        viewer = wall.line(admin, device)
+        came = heard_until(viewer, lambda came: pikvm.state.media_opened == 2 and len(pictures_since_the_last_word_of_them(came)) >= 20, "the picture stood still")
+        assert pikvm.state.media_refused == len(fates)
+        assert {one["codec"] for one in came if isinstance(one, dict) and one["t"] == "video"} == {"h264"}
+        viewer.close()
+
+
+@pytest.mark.parametrize(
+    "fates, asked",
+    [(["HTTP 502"] * 9, 1), (["HTTP 500"] * 9, 1), ([10, *["HTTP 404"] * 9], 1), ([10, *["HTTP 502"] * 9], 4), ([10, *["HTTP 500"] * 20], 9)],
+    ids=["never had one", "never had one, 500", "says it has none", "its media service does not come up", "its kvmd does not come up"],
+)
+def test_a_kvm_that_has_no_media_line_gives_its_pictures_one_by_one(
+    tmp_path: Path, pikvm: FakeKvm, monkeypatch: pytest.MonkeyPatch, fates: list[Any], asked: int
+) -> None:
+    """A KVM whose media service does not run has a web server that says 502 for good: one that never had the line is not waited for, and
+    one that had it no longer than a KVM takes to start. Shorter where kvmd is up: its single pictures are to be had meanwhile."""
+    monkeypatch.setattr(live, "ERROR_HOLD", 0.1)
+    monkeypatch.setattr(live, "BACKOFF_MAX", 0.2)
+    pikvm.state.media_next = fates
+    pikvm.state.picture, pikvm.state.picture_type = a_jpeg((32, 74, 135)), "image/jpeg"
+    with Wall(tmp_path) as wall:
+        admin = wall.browser()
+        viewer = wall.line(admin, wall.add(admin, pikvm.url))
+        heard_until(viewer, one_picture_of_its_own, "no picture came any more")
+        assert pikvm.state.media_refused == asked
+        viewer.close()
+
+
+def test_a_media_line_that_was_cut_is_one_line_in_the_log(tmp_path: Path, pikvm: FakeKvm, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """(It was logged as an error nobody foresaw, with all the places it went through.)"""
+    monkeypatch.setattr(live, "ERROR_HOLD", 0.1)
+    pikvm.state.media_next = [10, 10]
+    with caplog.at_level("INFO", logger="qkvm"), Wall(tmp_path) as wall:
+        admin = wall.browser()
+        viewer = wall.line(admin, wall.add(admin, pikvm.url))
+        heard_until(viewer, lambda came: pikvm.state.media_opened == 3 and len(pictures_since_the_last_word_of_them(came)) >= 5, "the picture stood still")
+        viewer.close()
+    said = [one for one in caplog.records if "live picture" in one.getMessage()]
+    assert [(one.levelname, one.exc_info) for one in said] == [("INFO", None)], [one.getMessage() for one in said]
+    assert "media line ended" in said[0].getMessage()
+
+
+def test_the_pause_before_the_next_try_is_short_again_once_pictures_came_for_a_while(monkeypatch: pytest.MonkeyPatch) -> None:
+    """(It grew with every cut for as long as somebody watched, hours of good picture between them or not.)"""
+    now, pauses = 1000.0, list[float]()
+
+    class Cut(live.Source):
+        codec = "h264"
+
+        async def run(self) -> None:
+            nonlocal now
+            lasts, pictures = tries.pop(0)
+            if pictures:
+                self.offer(live.H264, True, b"a picture")
+            now += lasts
+            raise kvm.KvmError("dropped", "The KVM's media line ended")
+
+    class Watches:
+        def take(self, picture: live.Picture) -> None: ...
+
+    async def paused(seconds: float) -> None:
+        pauses.append(seconds)
+        if not tries:
+            source.viewers.clear()
+
+    # Cut at once four times; ten good seconds; at once again; then a minute in which it is connected and gives nothing.
+    tries = [(0.1, True)] * 4 + [(10.0, True)] + [(0.1, True)] * 2 + [(60.0, False)]
+    machine = SimpleNamespace(trouble=None, device=SimpleNamespace(label="A KVM"))
+    source = Cut(machine)  # type: ignore[arg-type]
+    source.viewers.add(Watches())  # type: ignore[arg-type]
+    monkeypatch.setattr(live, "time", SimpleNamespace(monotonic=lambda: now, monotonic_ns=lambda: int(now * 1e9)))
+    monkeypatch.setattr(asyncio, "sleep", paused)
+    asyncio.run(source._run())
+    assert pauses == [1.0, 2.0, 4.0, 8.0, 1.0, 2.0, 4.0, 8.0]
+
+
+def test_whoever_opens_a_machine_while_the_wall_connects_to_it_again_hears_of_the_picture_once_there_is_one(tmp_path: Path, pikvm: FakeKvm) -> None:
+    pikvm.state.media_next = [10, "silent"]
+    with Wall(tmp_path) as wall:
+        admin = wall.browser()
+        device = wall.add(admin, pikvm.url)
+        first = wall.line(admin, device)
+        heard_until(first, lambda came: pikvm.state.media_opened == 2, "the wall did not connect again")
+        second = wall.line(admin, device)
+        second.nothing(1.0)  # (how the machine is, and nothing else: no form of a picture that is not there)
+        pikvm.state.media_says.set()
+        for viewer in (first, second):
+            came = heard_until(viewer, lambda came: len(pictures_since_the_last_word_of_them(came)) >= 5, "the picture stood still")
+            assert pictures_since_the_last_word_of_them(came)[0].key
+            viewer.close()
 
 
 def test_a_real_film_is_cut_into_its_pictures() -> None:
@@ -1155,8 +1367,15 @@ def test_a_jetkvm_live(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hidrpc: 
             assert video == {"t": "video", "codec": "jpeg", "w": 640, "h": 360}
             first = line.picture(timeout=20)
             assert first.kind == 2 and first.key and first.data[:2] == b"\xff\xd8"
-            second = line.picture()
-            assert second.counter == first.counter + 1 and second.data != first.data  # (the bar moves)
+            # The next is a newer one, and soon one that differs, for the bar moves. On a busy computer the same may come twice:
+            # where the picture asked for is no longer kept (the worker keeps four), the newest is given in its place, and then has
+            # its own turn. And where the line is held up two may wait, and the older ones are let go of.
+            last, give_up = first, time.monotonic() + 10
+            while last.data == first.data:
+                assert time.monotonic() < give_up, "the bar stands still"
+                came = line.picture()
+                assert came.kind == 2 and came.counter > last.counter
+                last = came
             line.say(t="control", on=True)
             assert line.word("control")["on"] is True
             line.say(t="k", u=0xE0, d=True)  # ControlLeft: bit 0 of the modifiers

@@ -252,8 +252,11 @@ the change was meant.
 ## What qKVM connects to
 
 - The devices on the wall, directly, at the addresses saved for them.
-- While somebody searches for devices: every address of the computer's own network (a /24),
-  and the Tailscale peers, on the ports KVMs answer on.
+- While an admin searches for devices: every address of the computer's main network (a /24 at most,
+  and never a VPN's), and the Tailscale and NetBird peers, on the ports KVMs answer on; and the
+  other networks the admin ticks or types for that search. Private networks only,
+  1,024 addresses of them in one search at most (the peers of a tailnet, 256 at most, come on top),
+  and each search of such other networks is a line in the activity log: who, and which networks.
 - `api.github.com`, once a day, to ask whether a newer release exists (it sends nothing about
   the installation; *Settings > Updates* switches it off). When an admin installs one:
   `github.com`, and the file servers GitHub sends the download on to, over HTTPS only; and, for the
@@ -371,8 +374,9 @@ KVM addresses, passwords, session cookies, unlock keys or its environment. Nativ
 frames remain in the worker. Replies use a fixed binary format with dimensions,
 operation and size checks before payload allocation; Python object deserialization
 is not used. A failed or timed-out worker stops video, and where decoding falls
-behind, what waits for the worker is let go of up to the next key frame; neither
-falls back to native decoding in the credential-holding application. The screen watch
+behind (eight units of video waiting, or 64 MB of them), what waits for the worker is
+let go of up to the next key frame; neither falls back to native decoding in the
+credential-holding application. The screen watch
 (an alert where a screen looked the same for some minutes) decodes the pictures it
 compares in a worker of its own, as the rest; it shrinks the decoded pixels itself, in
 Python, and a picture that cannot be decoded is not compared.
@@ -393,7 +397,16 @@ limit. Running one thread, it never uses more than one processor.
 
 On Windows, each worker has a separate capability-free AppContainer identity. A
 read-only copy of public Python and video runtime files is made available to it;
-application data is not copied. A job limits the worker to one process and 1 GiB
+application data is not copied. As qKVM makes that copy it compiles the modules of
+Python's library that a worker loads, once, from the copy's own sources and never from
+a compiled file of the installed Python's, and puts them beside those sources: a worker
+runs that bytecode in place of compiling the same sources at each start. No worker can
+change one or add one, in the copy or anywhere else its Python looks: the copy's access
+rights, the same as its sources', python.exe's and the libraries', let an AppContainer
+read and run it and nothing more. The worker's Python also compares each compiled file
+with its source as it loads it, and compiles the source itself where they differ; that
+tells a file that does not fit, and is no protection from whoever may write the copy
+(qKVM's own account, administrators and SYSTEM). A job limits the worker to one process and 1 GiB
 of committed memory, restricts UI access, and holds all the worker's threads to
 two of the processors qKVM itself runs on (one where it runs on fewer than four),
 spread apart; the worker cannot widen them. Each new worker is placed on the pair

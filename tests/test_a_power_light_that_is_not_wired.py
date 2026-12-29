@@ -140,6 +140,70 @@ def test_a_kvm_that_showed_several_inputs_says_nothing_of_the_wires_after_an_edi
         fake.stop()
 
 
+def test_a_light_is_found_not_wired_where_every_look_for_ten_seconds_finds_it_out_beside_a_picture() -> None:
+    # (kvm.PowerLight, for the restart after a mount: a machine that is being shut down shows its light out beside a picture for
+    # a moment too, and is to be switched on again by its power button.)
+    def looks(*seen: tuple[float, bool | None, bool | None]) -> kvm.PowerLight:
+        kvm.UNWIRED_LIGHTS.clear()
+        light = kvm.PowerLight("https://192.0.2.1")
+        for at, on, picture in seen:
+            light.seen(on, picture, at)
+        return light
+
+    out, lit, unsaid = False, True, None
+    assert kvm.LIGHT_OUT_FOR == 10.0
+    assert not looks((0, out, True)).not_wired  # (one look, or two too near)
+    assert not looks((0, out, True), (9.9, out, True)).not_wired
+    assert looks((0, out, True), (10, out, True)).not_wired
+    for between in ((5, out, False), (5, out, None), (5, lit, True), (5, unsaid, True)):  # (a look between that did not find it so)
+        assert not looks((0, out, True), between, (10, out, True), (14.9, out, True)).not_wired, between
+        assert looks((0, out, True), between, (10, out, True), (20, out, True)).not_wired, between
+    found = ((0, out, True), (10, out, True))
+    assert looks(*found, (20, out, False), (30, unsaid, None), (40, out, None)).not_wired  # (its screen dark, its board not heard)
+    assert not looks(*found, (20, lit, False)).not_wired and not looks(*found, (20, lit, None)).not_wired
+    # Kept by the KVM's address, for a client made anew for it, and for no other KVM.
+    looks(*found)
+    assert kvm.PowerLight("https://192.0.2.1").not_wired and not kvm.PowerLight("https://192.0.2.2").not_wired
+
+
+def test_off_is_known_only_beside_no_picture_and_where_the_light_is_wired() -> None:
+    light = kvm.PowerLight("https://192.0.2.1")
+    assert [kvm.power_known(False, picture, light) for picture in (False, True, None)] == [False, None, None]
+    assert [kvm.power_known(on, picture, light) for on in (True, None) for picture in (False, True, None)] == [True] * 3 + [None] * 3
+    kvm.UNWIRED_LIGHTS.add("https://192.0.2.1")
+    assert [kvm.power_known(on, False, light) for on in (False, True, None)] == [None, True, None]
+    # (A press of a button that names no light goes by the picture alone, as ever.)
+    assert [kvm.power_known(False, picture) for picture in (False, True, None)] == [False, None, None]
+
+
+def test_a_lit_disk_light_is_a_machine_that_is_on_but_beside_glkvms_word() -> None:
+    def board(light: bool, disk: Any, **word: Any) -> dict[str, Any]:
+        return {"enabled": True, "leds": {"power": light, "hdd": disk}, **word}
+
+    assert kvm.power_or_disk_said(board(False, True)) is True and kvm.power_said(board(False, True)) is False  # (the tile's word is as it was)
+    assert kvm.power_or_disk_said(board(False, False)) is False and kvm.power_or_disk_said(board(False, "yes")) is False
+    assert kvm.power_or_disk_said(board(False, True, power="off")) is False and kvm.power_or_disk_said(board(False, True, power="?")) is None
+    assert kvm.power_or_disk_said(None) is None
+
+
+@pytest.mark.parametrize("stock", [True, False], ids=["stock kvmd's light", "GLKVM's word"])
+def test_a_light_is_never_found_not_wired_by_the_picture_of_a_kvm_with_several_inputs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stock: bool) -> None:
+    # (The board may be wired to one computer while the screen is another's.)
+    monkeypatch.setattr(kvm, "LIGHT_OUT_FOR", 0.0)
+    seen: list[tuple[bool | None, bool | None]] = []
+    was = kvm.PowerLight.seen
+    monkeypatch.setattr(kvm.PowerLight, "seen", lambda light, on, picture, now: (seen.append((on, picture)), was(light, on, picture, now))[1])
+    running = time.monotonic() + 600 if stock else 0.0
+    fake = FakeKvm(FakeState(atx=True, atx_words=not stock, stock=stock, computer_on=False, signal=True, streamer_until=running, ports=[(32, 74, 135), (135, 74, 32)])).start()
+    try:
+        with wall(tmp_path) as admin:
+            device = add(admin, fake.url)
+            wait_until(lambda: admin.get("/api/v1/status").json()[device]["ports"] is not None and seen.count((False, None)) > 3, f"not looked at: {seen}", 10)
+            assert not kvm.UNWIRED_LIGHTS, seen
+    finally:
+        fake.stop()
+
+
 def test_what_a_kvm_has_shown_of_its_inputs_goes_only_to_a_client_of_the_same_kvm() -> None:
     # Carried where the client that takes over talks to the KVM the one before it saw (the same address, which is when one
     # takes over from the other at all, and the same check). Also over a certificate taken anew, fail closed, since the narrow

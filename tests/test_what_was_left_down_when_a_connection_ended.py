@@ -31,6 +31,7 @@ from qkvm.kvm import REJECTED, DeviceSpec, KvmError
 from qkvm.openbmc import OpenBmcScreen
 from qkvm.vncdevice import VncDevice
 from tests.fake_amt import FakeAmt
+from tests.fake_kvm import make_device_certificate
 from tests.fake_proxmox import SECRET, TOKEN_ID, FakeProxmox
 from tests.fake_vnc import FakeVnc, VncState
 from tests.test_live import Wall
@@ -39,8 +40,8 @@ from tests.test_proxmox import two_guests
 from tests.test_what_a_tile_keeps_of_its_kvms_inputs import a_manager
 from tests.test_wall import wait_until
 
-CTRL, KEY_C, KEY_L, KEY_S, ENTER = 0xE0, 0x06, 0x0F, 0x16, 0x28  # (as a live line names them: USB HID usages)
-XK_CTRL, XK_SHIFT, XK_C, XK_L, XK_S, XK_ENTER = 0xFFE3, 0xFFE1, 0x63, 0x6C, 0x73, 0xFF0D  # (as RFB's key events carry them: X11 keysyms)
+CTRL, SHIFT, KEY_C, KEY_L, KEY_S, ENTER, KEYPAD_1 = 0xE0, 0xE1, 0x06, 0x0F, 0x16, 0x28, 0x59  # (as a live line names them: USB HID usages)
+XK_CTRL, XK_SHIFT, XK_C, XK_L, XK_S, XK_ENTER, XK_KP_1 = 0xFFE3, 0xFFE1, 0x63, 0x6C, 0x73, 0xFF0D, 0xFFB1  # (as RFB's key events carry them: X11 keysyms)
 MIDDLE = live.FARTHEST // 2
 # (A line is opened and held by a `Viewer` for as long as a test wants it, not in a `with`: as in test_live.py.)
 pytestmark = pytest.mark.filterwarnings(r"ignore:connect\(\) must be used as a context manager:DeprecationWarning")
@@ -119,7 +120,7 @@ def pixels_asked(screen: VncState) -> int:
 
 def left_on(server: FakeVnc, *keys: int) -> None:
     """As if a connection to this server had ended with these keys down."""
-    vncdevice._LEFT_DOWN[f"{VncDevice.kind}\0{server.url}"] = rfb.LeftDown(keys, None)
+    vncdevice._LEFT_DOWN[f"{VncDevice.kind}\0{server.url}"] = (None, ""), rfb.LeftDown(keys, None)
 
 
 async def cut(server: FakeVnc, screen: VncDevice) -> None:
@@ -409,18 +410,153 @@ def test_an_answer_counts_whenever_it_comes_and_nothing_waits_for_it(vnc: FakeVn
     asyncio.run(run())
 
 
-def test_a_fault_in_the_taking_over_is_said_and_keeps_no_key_back(vnc: FakeVnc, caplog: pytest.LogCaptureFixture) -> None:
+@pytest.mark.parametrize("another", [True, False])
+def test_after_a_yes_to_another_certificate_no_character_is_said(tmp_path: Path, another: bool) -> None:
+    # What was cut short may have been a password, typed for the server before. Whoever has the address since shows another
+    # certificate, and somebody said yes to it: the next connection let go of every key there, characters too.
+    server = FakeVnc(VncState(width=160, height=100), tls_dir=tmp_path / "before").start()
+    seen = server.state
+
+    async def run() -> None:
+        async with on_the_wall(server) as device:
+            hid = await held_down(device.rfb_input(), seen)
+            for usage in (KEY_C, KEYPAD_1):
+                await hid.key(usage, True)
+            await until(lambda: seen.still_down() == ({XK_CTRL, XK_C, XK_KP_1}, 1), lambda: f"the server got {seen.events}")
+            if another:
+                assert server._tls is not None
+                server._tls.load_cert_chain(*make_device_certificate(tmp_path / "since"))
+            await cut(server, device)
+        before, (x, y, _) = len(seen.events), seen.pointers[-1]
+        for _ in range(2):  # (what is not said is forgotten, not kept for a later one)
+            async with on_the_wall(server) as anew:  # (as the yes makes it anew: whatever the address shows now is remembered)
+                await a_picture(anew)
+                await until(lambda: not vncdevice._LEFT_DOWN and seen.still_down()[1] == 0, lambda: f"the server got {seen.events[before:]}")
+                client = anew._connected_or_none()
+                assert client is not None and await client.read_by_now(20)  # (so that nothing is owed to the next)
+        characters = [] if another else [("key", (XK_KP_1, False)), ("key", (XK_C, False))]
+        assert seen.events[before:] == [*characters, ("key", (XK_CTRL, False)), ("pointer", (x, y, 0))]
+        assert not vncdevice._LEFT_DOWN
+
+    try:
+        asyncio.run(run())
+    finally:
+        server.stop()
+
+
+@pytest.mark.parametrize("kind", [VncDevice, amt.AmtScreen, proxmox.ProxmoxConsole, OpenBmcScreen])
+def test_whose_characters_are_said_to_whom(tmp_path: Path, kind: type[VncDevice]) -> None:
+    ours, theirs = (make_device_certificate(tmp_path / name)[0].read_text() for name in ("ours", "theirs"))
+    left = rfb.LeftDown((XK_CTRL, XK_C, XK_KP_1), (5, 6))
+    behind_a_door = (None,) if issubclass(kind, vncdevice.DoorScreen) else ()  # (its tile's own driver, which nothing here asks)
+
+    class Next:
+        """The connection after it: what it is told is still down."""
+
+        told: rfb.LeftDown | None = None
+
+        async def take_over(self, left: rfb.LeftDown, held: Any, button_held: bool) -> None:
+            self.told = left
+
+    def at(cert_pem: str | None, tls: str = "pinned", machine: str = "") -> VncDevice:
+        spec = DeviceSpec("v1", "server", "https://10.0.0.5", "", "secret", tls=tls, cert_pem=cert_pem, kind=kind.kind, machine=machine)
+        return kind(spec, *behind_a_door)
+
+    async def told(before: list[VncDevice], since: VncDevice) -> rfb.LeftDown | None:
+        for screen in before:
+            screen._note_left_down(left)
+        connection = Next()
+        await since._take_over(connection)  # type: ignore[arg-type]
+        assert not vncdevice._LEFT_DOWN
+        return connection.told
+
+    async def run() -> None:
+        whole, names_alone = (set(left.keys), (5, 6)), ({XK_CTRL}, (5, 6))
+        for before, since, expected in (
+            ([at(ours)], at(ours), whole),
+            ([at(ours), at(ours)], at(ours), whole),
+            ([at(ours)], at(theirs), names_alone),
+            ([at(ours, machine="one")], at(ours, machine="another"), names_alone),
+            ([at(ours)], at(None, "system"), names_alone),  # (known by its name from now on: another one's word)
+            ([at(None, "insecure")], at(ours), names_alone),
+            ([at(ours), at(theirs)], at(ours), names_alone),  # (of two that ended, no character is said to either's follower)
+        ):
+            got = await told(before, since)
+            assert got is not None and (set(got.keys), got.place) == expected
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("together", [False, True], ids=["one removed", "several removed at once"])
+def test_what_was_left_down_is_forgotten_with_the_last_tile_at_the_address(vnc: FakeVnc, monkeypatch: pytest.MonkeyPatch, together: bool) -> None:
+    # Whatever is added there later may be another machine, and one that shows neither a certificate nor a number.
+    monkeypatch.setattr(vncdevice, "LAST_WORDS_WITHIN", 0.2)
+
+    def at(name: str, url: str = vnc.url) -> VncDevice:
+        return VncDevice(DeviceSpec(id=name, name=name, base_url=url, username="", password="secret", kind="vnc"))
+
+    async def run() -> None:
+        manager = a_manager([])
+
+        async def remove(name: str) -> None:
+            if together:
+                await manager.retire_all(manager.take([name]))
+            else:
+                await manager.remove(name)
+
+        try:
+            one, two = at("one"), at("two")
+            manager.devices = {"one": one, "two": two}
+            left_on(vnc, XK_C)
+            await remove("one")
+            assert vncdevice._LEFT_DOWN, "another tile is at this address"
+            await a_picture(two)
+            await until(lambda: vnc.state.keys == [(XK_C, False)], lambda: f"the server got {vnc.state.keys}")
+            # The last one goes, and its server answers nothing any more: nobody knows whether Ctrl came up.
+            vnc.state.keeps_silent = True
+            await two.press(CTRL, True)
+            await until(lambda: (XK_CTRL, True) in vnc.state.keys, lambda: f"the server got {vnc.state.keys}")
+            await remove("two")
+            assert not vncdevice._LEFT_DOWN
+            # An edit: kept at the same address, forgotten at one the tile has left.
+            await manager.adopt(at("three"))
+            left_on(vnc, XK_C)
+            await manager.adopt(at("three"))
+            assert vncdevice._LEFT_DOWN
+            await manager.adopt(at("three", "vnc://192.0.2.1"))
+            assert not vncdevice._LEFT_DOWN
+        finally:
+            await manager.close()
+
+    asyncio.run(run())
+
+
+def test_which_keys_are_characters() -> None:
+    # (As the desktop app has it, key for key.)
+    for char in " aA0!~\xa0\xe4\xff\u20ac\U0001f511":
+        keysym = rfb.keysym_of(char)
+        assert keysym is not None and not rfb.types_nothing(keysym), char
+    names = {0x28, 0x29, 0x2A, 0x2B, *range(0x39, 0x54), 0x58, *range(0x68, 0x74), *range(0xE0, 0xE8)}  # (Return to Tab; the locks, F1 to F24, the keys between; KP_Enter)
+    keypad = {*range(0x54, 0x58), *range(0x59, 0x64), 0x67, 0x85, 0x86, 0xCD}
+    characters = {*range(0x04, 0x28), *range(0x2C, 0x39), 0x64, *keypad}
+    assert {usage for usage, (keysym, _) in rfb.KEYSYMS.items() if not rfb.types_nothing(keysym)} == characters
+    assert all(rfb.types_nothing(rfb.KEYSYMS[usage][0]) for usage in names) and rfb.types_nothing(0xFE03)
+
+
+def test_whoever_cannot_be_asked_what_they_hold_holds_nothing(vnc: FakeVnc, caplog: pytest.LogCaptureFixture) -> None:
+    # (Nothing was let go of then, though the record of it was taken out already: Ctrl stayed down for good.)
     def raises() -> tuple[set[int], bool]:
         raise RuntimeError("nobody thought of this")
 
-    left_on(vnc, XK_CTRL)
+    left_on(vnc, XK_CTRL, XK_SHIFT)
 
     async def run() -> None:
         async with on_the_wall(vnc) as device:
-            device.hands.append(raises)
+            device.hands += [raises, lambda: ({SHIFT}, False)]
             await device.act("keys", keys="KeyC")
-            await until(lambda: vnc.state.keys == [(XK_C, True), (XK_C, False)], lambda: f"the server got {vnc.state.keys}")
-        assert vnc.state.connections == 1 and "letting go of what a connection before left down failed" in caplog.text
+            await until(lambda: len(vnc.state.keys) >= 3, lambda: f"the server got {vnc.state.keys}")
+            assert vnc.state.keys == [(XK_CTRL, False), (XK_C, True), (XK_C, False)], "what somebody else holds is left alone all the same"
+        assert vnc.state.connections == 1 and "asking who holds a key or a button failed" in caplog.text
 
     asyncio.run(run())
 
@@ -461,7 +597,7 @@ def test_a_server_that_answers_nothing_is_told_again_for_as_long_as_qkvm_ends_th
     async def run() -> None:
         for times in (1, 2, 3, 4):
             await once_more(times)
-        assert vnc.state.keys == [(XK_CTRL, False)] * 4 and [left.keys for left in vncdevice._LEFT_DOWN.values()] == [(XK_CTRL,)]
+        assert vnc.state.keys == [(XK_CTRL, False)] * 4 and [left.keys for _, left in vncdevice._LEFT_DOWN.values()] == [(XK_CTRL,)]
 
     asyncio.run(run())
 

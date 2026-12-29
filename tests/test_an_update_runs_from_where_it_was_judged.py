@@ -307,6 +307,17 @@ def test_an_update_whose_file_cannot_be_opened_is_tried_three_times_and_then_the
         assert ran(done) == "installed" and "_version.py cannot be opened. This runs the version that was installed" in done.stderr, (done.stdout, done.stderr)
 
 
+@pytest.mark.parametrize(("version", "missed"), [("0.1.0", False), ("9.9.9", WINDOWS)], ids=["older than the copy installed", "newer"])
+def test_a_version_whose_folder_is_gone_is_named_only_where_it_would_be_run(tmp_path: Path, version: str, missed: bool) -> None:
+    # (Deleted by hand, long after pip installed a newer one: every start named it.)
+    data = tmp_path / "data"
+    (data / "updates").mkdir(parents=True)
+    (data / "updates" / "current.json").write_text(json.dumps({"version": version, "previous": None}), encoding="utf-8")
+    done = child(tmp_path, data, "")
+    assert ran(done) == "installed" and ("_version.py cannot be opened" in done.stderr) is missed, (done.stdout, done.stderr)
+    assert starter.newer(version) is (version == "9.9.9")
+
+
 @windows
 @pytest.mark.parametrize("told", [r"\\?\D:\_version.py", r"\\?\D:\updates\9.9.9\qkvm\_version.py", r"\\?\D:\a\b\c\d\_version.py", "\\\\?\\D:\\x\0\\a\\b\\c\\_version.py", "", "?"])
 def test_a_place_it_cannot_lie_at_ends_no_start(tmp_path: Path, told: str) -> None:

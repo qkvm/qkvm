@@ -25,6 +25,7 @@ from typing import Any
 import pytest
 
 from qkvm import __main__ as starter
+from qkvm import doors
 
 pytestmark = pytest.mark.skipif(sys.platform != "win32", reason="Windows' own event loop, which closes a connection with a shutdown() first")
 
@@ -173,3 +174,77 @@ def test_a_reset_as_a_connection_closes_is_no_error_in_the_wall_and_every_other_
             assert len(said) == 1 and "the program's own error" in said[0] and "10054" not in said[0], said
         else:
             assert len(said) == 1 and "ConnectionResetError(10054" in said[0] and "the program's own error" in said[0], said
+
+
+class Counting:
+    """A server of the loop's, for what it is told of its connections."""
+
+    def __init__(self) -> None:
+        self.has = 0
+
+    def _attach(self, *_: object) -> None:
+        self.has += 1
+
+    def _detach(self, *_: object) -> None:
+        self.has -= 1
+
+
+def closed_by_the_wall(whose: str, protocol: type[asyncio.Protocol] = asyncio.Protocol) -> tuple[doors.Taken, doors.Place, int, int]:
+    """A connection as the wall's door takes one in (doors.Taken), closed by the wall. What is left of it: the socket, its
+    place, how many are still in the door's number, and how many the loop's server still has."""
+
+    async def run() -> tuple[doors.Taken, doors.Place, int, int]:
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            caller = socket.create_connection(listener.getsockname())
+            came, address = listener.accept()
+        conn = doors.Taken(came.family, came.type, came.proto, fileno=came.detach())
+        conn.setblocking(False)
+        strangers, server = doors.Strangers(3, lambda _: False), Counting()
+        place = conn.place = strangers.came(address[0], address[1])
+        place.sock = conn
+        if whose == "of somebody signed in":
+            place.known()
+            assert not place.counted
+        elif whose == "that has no place any more":
+            strangers.left(place)
+            conn.place = place.sock = None
+        loop: Any = asyncio.get_running_loop()
+        transport = loop._make_socket_transport(conn, protocol(), server=server)
+        await asyncio.sleep(0.1)
+        assert server.has == 1 and conn.fileno() != -1
+        transport.close()
+        await asyncio.sleep(0.2)
+        caller.close()
+        strangers.close()
+        return conn, place, len(strangers), server.has
+
+    return asyncio.run(run())
+
+
+@pytest.mark.parametrize("loop", ["of this Python", "as from 3.14.11"])
+@pytest.mark.parametrize("whose", ["of somebody signed in", "that has no place any more", "of nobody signed in"])
+def test_a_connection_of_the_walls_door_that_is_reset_as_it_closes_is_closed_and_no_error(whose: str, loop: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """The door's connections have a shutdown() of the wall's own: the error comes from there, and not from the loop's callback,
+    by which the wall's process knows the line it lets pass. It was in the log for every connection of somebody signed in that
+    a browser reset as it closed, and the connection was left as it was, neither closed nor given back."""
+    from asyncio import base_events, proactor_events
+
+    monkeypatch.setattr(proactor_events.BaseProactorEventLoop, "default_exception_handler", base_events.BaseEventLoop.default_exception_handler, raising=False)
+    if loop == "as from 3.14.11":
+        monkeypatch.setattr(proactor_events._ProactorBasePipeTransport, "_call_connection_lost", as_3_14_11_call_connection_lost)
+    starter.quiet_resets()  # (as the wall's process has it)
+    caplog.set_level(logging.ERROR, logger="asyncio")
+    with a_reset_connection() as reset:
+        # (What a socket's own shutdown() is, a function of Windows': the door's connections call it as every socket's.)
+        monkeypatch.setattr(socket.socket, "shutdown", reset.recv, raising=False)
+        conn, place, counted, has = closed_by_the_wall(whose)
+        assert errors(caplog) == []
+        assert conn.fileno() == -1 and conn.place is None and place.sock is None
+        assert (counted, has) == (0, 0)
+        # An error of the program's own connection_lost() is said as before, and the connection is closed all the same.
+        conn, place, counted, has = closed_by_the_wall(whose, Failing)
+        said = errors(caplog)
+        assert len(said) == 1 and "the program's own error" in said[0] and "10054" not in said[0], said
+        assert conn.fileno() == -1 and place.sock is None and (counted, has) == (0, 0)

@@ -375,12 +375,19 @@ _NAMED = {
 KEYSYMS: dict[int, tuple[int, int]] = {**_LETTERS, **_DIGITS, **_SIGNS, **{usage: (keysym, keysym) for usage, keysym in _NAMED.items()}}
 SHIFT_USAGES = frozenset({0xE1, 0xE5})
 UNICODE_KEYSYM = 0x01000000  # a character that has no keysym of its own: this and its code point
+ALTGR_KEYSYM = 0xFE03  # (ISO_Level3_Shift)
+KEYPAD_CHARACTERS = frozenset({0xFF80, *range(0xFFAA, 0xFFBA), 0xFFBD})  # the keypad's space, * + , - . / and 0 to 9, and =
 
 
 def keysym_for(usage: int, shift: bool = False) -> int | None:
     """The keysym for a HID keyboard usage; None for a key this program has no keysym for."""
     pair = KEYSYMS.get(usage)
     return None if pair is None else pair[1 if shift else 0]
+
+
+def types_nothing(keysym: int) -> bool:
+    """Whether a keysym is that of a key with a name (Ctrl, Return, an arrow, F5), and of no character."""
+    return keysym == ALTGR_KEYSYM or (0xFF00 <= keysym <= 0xFFFF and keysym not in KEYPAD_CHARACTERS)
 
 
 def keysym_of(char: str) -> int | None:
@@ -826,6 +833,11 @@ class LeftDown(NamedTuple):
     keys: tuple[int, ...]  # keysyms, the ones pressed last at the end
     place: tuple[int, int] | None  # where a button of the mouse was last held, or let go of; None: none was down
     hang_ups: int = 0  # connections in a row that the server ended right after it was told to let go of this, and of nothing more
+
+    def for_another(self) -> LeftDown:
+        """What of it is said to another server than the one it was left at: no character, which may be one of a password
+        that was typed for that one."""
+        return LeftDown(tuple(keysym for keysym in self.keys if types_nothing(keysym)), self.place)
 
 
 class Client:

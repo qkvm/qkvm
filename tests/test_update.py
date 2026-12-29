@@ -86,7 +86,7 @@ def test_install_puts_the_new_version_in_front_and_can_go_back(github: FakeGitHu
     update = updater(github, tmp_path)
     run(update.check())
     assert run(update.install()) == "9.9.9"
-    assert update.state == "ready" and not update.available  # installed, waiting for a restart
+    assert update.state == "ready" and update.view()["error"] is None and not update.available  # installed, waiting for a restart
 
     package = tmp_path / "updates" / "9.9.9" / "qkvm"
     assert (package / "cli.py").exists() and (package / "static" / "index.html").exists()
@@ -361,7 +361,7 @@ def test_the_round_that_locks_up_once_nobody_is_signed_in_never_waits_for_a_rele
     # open as long as the package dripped in. The check is set going, and the round goes on.
     monkeypatch.setattr(vault, "SCRYPT_N", 2**12)
     monkeypatch.setattr("qkvm.server.HOUSEKEEPING_EVERY", 0.05)
-    monkeypatch.setattr("qkvm.security.IDLE_TTL", 2.0)  # (a sign-in runs out after two seconds left alone)
+    monkeypatch.setattr("qkvm.security.IDLE_TTL", 6.0)  # (a sign-in runs out after six seconds left alone)
     github.publish("9.9.9", make_wheel("9.9.9", extra={"qkvm/padding.bin": os.urandom(200_000)}))
     github.drip = 0.5
     package = "qkvm-9.9.9-py3-none-any.whl"
@@ -375,7 +375,7 @@ def test_the_round_that_locks_up_once_nobody_is_signed_in_never_waits_for_a_rele
             assert time.monotonic() < deadline, "the release check never asked for the package"
             time.sleep(0.05)
         assert core.vault.unlocked
-        deadline = time.monotonic() + 2 + 3  # (the sign-in runs out, and a round or few later the saved passwords are locked)
+        deadline = time.monotonic() + 6 + 10  # (the sign-in runs out, and a round or few later the saved passwords are locked)
         while core.vault.unlocked:
             assert time.monotonic() < deadline, "the saved passwords stayed open while a release's package came in"
             time.sleep(0.05)
@@ -979,6 +979,62 @@ def test_an_install_cut_off_ends_failed_and_says_so(github: FakeGitHub, tmp_path
     run(cut())
     assert update.state == "failed" and "stopped before it was done" in (update.error or "")
     assert not update._running
+
+
+def test_a_trial_under_way_ends_with_the_install_that_is_cut_off(github: FakeGitHub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # (A stop, or listeners opened anew, waited for the trial's own end: up to five minutes.)
+    github.publish("9.9.9", make_wheel("9.9.9"))
+    update = updater(github, tmp_path)
+    run(update.check())
+    trials: list[subprocess.Popen[bytes]] = []
+
+    def slow(command: list[str], **how: Any) -> subprocess.Popen[bytes]:
+        trials.append(subprocess.Popen([sys.executable, "-c", "import time; time.sleep(240)"], **how))
+        return trials[-1]
+
+    monkeypatch.setattr(update_module, "_Popen", slow)
+
+    async def cut() -> None:
+        work = asyncio.ensure_future(update.install())
+        while not trials:
+            await asyncio.sleep(0.01)
+            assert not work.done(), work
+        work.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await work
+
+    began = time.monotonic()
+    run(cut())  # (which ends once its threads have, as the wall's own loop does)
+    assert time.monotonic() - began < 120 and trials[0].returncode is not None
+    assert update.state == "failed" and "stopped before it was done" in (update.error or "")
+    assert not (tmp_path / "updates" / "9.9.9").exists() and starter.active_update(tmp_path) is None
+
+
+def test_an_install_cut_off_while_its_failure_is_cleared_up_is_not_left_installing(github: FakeGitHub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    github.publish("9.9.9", make_wheel("9.9.9"))
+    update = updater(github, tmp_path)
+    run(update.check())
+    clearing = asyncio.Event()
+
+    def fails(self: Updater, *given: Any) -> None:
+        raise UpdateError("The trial failed")
+
+    async def held(self: Updater, staging: Path | None) -> None:
+        clearing.set()
+        await asyncio.sleep(600)
+
+    monkeypatch.setattr(Updater, "_try", fails)
+    monkeypatch.setattr(Updater, "_discard", held)
+
+    async def cut() -> None:
+        work = asyncio.ensure_future(update.install())
+        await asyncio.wait_for(clearing.wait(), 60)
+        work.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await work
+
+    run(cut())
+    assert update.state == "failed" and "stopped before it was done" in (update.error or "") and not update._running
 
 
 def test_an_error_nobody_named_on_the_way_ends_an_installation_failed_not_installing(github: FakeGitHub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -224,9 +224,9 @@ def test_a_browser_signed_in_a_while_ago_types_the_password_again(tmp_path: Path
         expect(password).to_have_value("")
         assert poll()["state"] == "waiting"
 
-        # The notice that it is asked for lies over the button for some seconds. What the page does as a password is wrong is
-        # seen once it has gone: until then the button cannot be pressed, and looking for a way to it scrolls the page.
-        expect(page.locator("#toasts .toast")).to_have_count(0)
+        # Why, at the box itself: as a message at the window's edge it lay over the button for eight seconds.
+        expect(card(page).locator(".error")).to_have_text("You signed in here a while ago. Type your password as well to let a program in.")
+        assert page.locator("#toasts .toast").count() == 0
         before = where(page)
         code_box(page).fill(begun["code"])
         password.fill("not the password")

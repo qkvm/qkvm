@@ -249,7 +249,6 @@ def test_the_search_lists_the_tailnets_kvms_and_adds_nothing(tmp_path: Path, tai
         asked.append(target.host)
         return {"address": target.host, "kind": "kvmd", "url": target.kvmd, "name": target.name} if target.name == "rack-kvm" else None
 
-    monkeypatch.setattr(discover, "_own_addresses", lambda: [])
     monkeypatch.setattr(discover, "_what_is", what_is)
     with wall(tmp_path / "wall") as admin:
         result = admin.post("/api/v1/discover").json()

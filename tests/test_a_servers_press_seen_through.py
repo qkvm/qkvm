@@ -46,14 +46,14 @@ def pressed(client: object, device: str, action: str) -> tuple[int, str, str]:
 
 
 def test_an_off_server_started_into_its_setup_is_waited_for_through_the_boards_busy_minute(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # The real board's timings, scaled by a twentieth: a look's read 20 s -> 1 s, the change's wait a minute -> 3 s, the wait
-    # for "On" 25 s -> 1.25 s, the busy minute after a change of the boot override -> 3 s.
-    monkeypatch.setattr(redfish.RedfishDevice, "WAITS", httpx.Timeout(1.0, connect=1.0))
-    monkeypatch.setattr(redfish, "BOOT_WAITS", httpx.Timeout(3.0, connect=1.0))
-    monkeypatch.setattr(redfish, "CONFIRM_WITHIN", 1.25)
-    monkeypatch.setattr(redfish, "CONFIRM_EVERY", 0.1)
-    monkeypatch.setattr(redfish, "BOOT_BUSY", 3.0)
-    bmc = FakeBmc(BmcState(power="Off", busy_after_boot_change=3.0)).start()
+    # The real board's timings, scaled by a quarter: a look's read 20 s -> 5 s, the change's wait a minute -> 15 s, the wait
+    # for "On" 25 s -> 6.25 s, the busy minute after a change of the boot override -> 15 s.
+    monkeypatch.setattr(redfish.RedfishDevice, "WAITS", httpx.Timeout(5.0, connect=5.0))
+    monkeypatch.setattr(redfish, "BOOT_WAITS", httpx.Timeout(15.0, connect=5.0))
+    monkeypatch.setattr(redfish, "CONFIRM_WITHIN", 6.25)
+    monkeypatch.setattr(redfish, "CONFIRM_EVERY", 0.5)
+    monkeypatch.setattr(redfish, "BOOT_BUSY", 15.0)
+    bmc = FakeBmc(BmcState(power="Off", busy_after_boot_change=15.0)).start()
     try:
         with wall(tmp_path) as client:
             device = add(client, bmc.url)
@@ -67,9 +67,9 @@ def test_an_off_server_started_into_its_setup_is_waited_for_through_the_boards_b
 def test_a_server_switched_on_that_no_look_came_back_from_may_have_been_done(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Switched on, and then no read of it came back in the whole wait: whether it came on was not seen, which is "perhaps"
     # (504), never "still off, not carried out" (502, kept as failed, and offered again by a bulk run's "Retry failed").
-    monkeypatch.setattr(redfish.RedfishDevice, "WAITS", httpx.Timeout(0.5, connect=1.0))
-    monkeypatch.setattr(redfish, "CONFIRM_WITHIN", 1.0)
-    bmc = FakeBmc(BmcState(power="Off", busy_after_reset=5.0)).start()
+    monkeypatch.setattr(redfish.RedfishDevice, "WAITS", httpx.Timeout(5.0, connect=5.0))
+    monkeypatch.setattr(redfish, "CONFIRM_WITHIN", 5.0)
+    bmc = FakeBmc(BmcState(power="Off", busy_after_reset=25.0)).start()
     try:
         with wall(tmp_path) as client:
             device = add(client, bmc.url)
@@ -184,13 +184,13 @@ def test_a_press_that_never_went_out_is_said_to_be_not_done(tmp_path: Path, monk
     # session (its web service restarted), and its root is slow after it: the command is answered 401 (not done), and the sign-in
     # that follows does not get as far as the password, its root read before that not answering in time. Nothing was done:
     # that is what is said, never "done" (a controller's restart was), nor "it may have been done" (the reset button was).
-    monkeypatch.setattr(redfish.RedfishDevice, "WAITS", httpx.Timeout(0.5, connect=2.0, pool=2.0))  # (the root read waits twice this)
+    monkeypatch.setattr(redfish.RedfishDevice, "WAITS", httpx.Timeout(5.0, connect=5.0, pool=5.0))  # (the root read waits twice this)
     bmc = FakeBmc().start()
     try:
         with wall(tmp_path) as client:
             device = add(client, bmc.url)
             status_of(client, device, state="online")
-            bmc.state.forget_after = (last_read, 3.0)
+            bmc.state.forget_after = (last_read, 15.0)
             status, code, message = pressed(client, device, action)
             assert (status, code) == (502, "action_failed") and message.startswith("It was not done"), (status, code, message)
             assert bmc.state.actions == [] and bmc.state.forget_after is None
@@ -209,7 +209,7 @@ def test_a_command_whose_read_before_it_gets_no_answer_is_not_sent_and_says_so(b
         try:
             await device.identify()
             bmc_fast.state.tokens.clear()  # (forgotten: the read of what the reset offers is refused, and signed in again)
-            bmc_fast.state.root_takes = 3.0
+            bmc_fast.state.root_takes = 15.0
             with pytest.raises(kvm.KvmError) as refused:
                 await device.act("atx_reset")
             return refused.value
@@ -265,7 +265,7 @@ def test_a_press_that_found_no_connection_on_a_pinned_certificate_is_not_sent_an
 
 @pytest.fixture
 def bmc_fast(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeBmc]:
-    monkeypatch.setattr(redfish.RedfishDevice, "WAITS", httpx.Timeout(0.5, connect=2.0, pool=2.0))
+    monkeypatch.setattr(redfish.RedfishDevice, "WAITS", httpx.Timeout(5.0, connect=5.0, pool=5.0))
     server = FakeBmc().start()
     yield server
     server.stop()

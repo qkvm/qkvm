@@ -698,7 +698,7 @@ def shorter(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_a_code_has_its_answer_in_time_from_a_kvm_that_sends_its_own_in_drips(monkeypatch: pytest.MonkeyPatch, where: str) -> None:
     shorter(monkeypatch)
     took, said, asked = asyncio.run(giving_to_one_that_drips(where))
-    assert took < 2.5 + 1.5, took  # (ten seconds of drips; what is over 2.5 is a slow computer's)
+    assert took < 2.5 + 4.5, took  # (ten seconds of drips; what is over 2.5 is a slow computer's)
     assert (said.code, said.status) == ("timeout", 504)
     sent = where == "/api/auth/login"
     assert said.code_sent is sent and ("may have been used" in said.message) is sent

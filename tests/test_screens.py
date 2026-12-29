@@ -17,6 +17,7 @@ from qkvm import screens
 from qkvm.kvm import Snapshot
 from qkvm.screens import NO_SIGNAL, UNCHANGED, ScreenWatch, Watched
 from qkvm.video import RGBFrame, VideoSession, decode_jpeg, encode_jpeg
+from tests.no_threads import FewThreads
 
 ID = "ab12cd34"
 WORKER: dict[str, Any] = {}  # the video worker this file makes its pictures with, and shrinks them through: one for all of it
@@ -224,6 +225,32 @@ def test_no_signal_for_its_minutes_goes_off_with_the_last_picture_and_is_over_wi
     assert a_round(watch, Watched(ID, "offline", 1, 0)) == []  # gone: what went off stands
     assert [(e.watch, e.back) for e in a_round(watch, Watched(ID, "online", 1, 0))] == [(NO_SIGNAL, True)]
     assert watch.standing(ID) == []
+
+
+def test_an_alert_whose_picture_finds_no_thread_is_told_without_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # (It counted as told, the round ended with an error, and nobody ever heard of it.)
+    clock = SimpleNamespace(now=time.monotonic())
+    monkeypatch.setattr(screens, "time", SimpleNamespace(monotonic=lambda: clock.now, time=time.time, time_ns=time.time_ns))
+    watch = ScreenWatch(tmp_path)
+    a_round(watch, Watched(ID, "online", 1, 0))
+    Tile(watch).shows(jpeg(screen(blocks=((10, 10, 100, 40, 250),))))
+    assert a_round(watch, Watched(ID, "online", 1, 0)) == a_round(watch, Watched(ID, "no_signal", 1, 0)) == []
+    clock.now += screens.MINUTE * 1.1
+
+    async def with_no_thread() -> list[screens.Event]:
+        pool = FewThreads(1)
+        pool.hold()
+        asyncio.get_running_loop().set_default_executor(pool)
+        try:
+            return await watch.round([Watched(ID, "no_signal", 1, 0)], {ID}, False)
+        finally:
+            assert pool.refused
+            pool.came_free()
+
+    assert [(e.watch, e.back, e.stamp) for e in asyncio.run(with_no_thread())] == [(NO_SIGNAL, False, "")]
+    assert a_round(watch, Watched(ID, "no_signal", 1, 0)) == []  # told once
+    assert json.loads((tmp_path / screens.FILE).read_text(encoding="ascii")) == {"told": {ID: [NO_SIGNAL]}}
+    assert [(e.watch, e.back) for e in a_round(watch, Watched(ID, "online", 1, 0))] == [(NO_SIGNAL, True)]
 
 
 def test_while_alerts_are_paused_nothing_goes_off_and_what_is_so_afterwards_is_told_then(tmp_path: Path) -> None:

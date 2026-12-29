@@ -163,7 +163,7 @@
   ],
   "records": {
     "healthz": {"fields": {"status": "str", "version": "str", "api": "[str]", "page": "str", "locked": "bool"},
-                "optional": {"video": "str"}, "since": {"video": "0.4.0"}},
+                "optional": {"video": "str", "listening": "str"}, "since": {"video": "0.4.0", "listening": "0.6.1"}},
     "session": {
       "fields": {"initialized": "bool", "authenticated": "bool", "user": "account|null", "ask_name": "bool", "recovery": "bool", "recovery_created": "num|null", "setup_code_required": "bool", "min_password": "int", "unlocks_at_start": "bool", "handoff": "bool"},
       "optional": {"sso": "sso"}, "since": {"handoff": "0.5.0"}},
@@ -276,7 +276,7 @@
     "GET /api/v1/users", "POST /api/v1/users", "PUT /api/v1/users/{id}", "DELETE /api/v1/users/{id}", "POST /api/v1/users/{id}/logout",
     "POST /api/v1/devices", "PUT /api/v1/devices/{id}", "DELETE /api/v1/devices/{id}",
     "GET /api/v1/devices/{id}/certificate", "POST /api/v1/devices/{id}/trust", "POST /api/v1/devices/{id}/kvm", "PUT /api/v1/devices/{id}/open-in",
-    "POST /api/v1/discover", "GET /api/v1/netbird", "PUT /api/v1/netbird", "POST /api/v1/proxmox/guests",
+    "GET /api/v1/discover", "POST /api/v1/discover", "DELETE /api/v1/discover", "POST /api/v1/discover/count", "GET /api/v1/netbird", "PUT /api/v1/netbird", "POST /api/v1/proxmox/guests",
     "POST /api/v1/actions", "PUT /api/v1/actions/{id}", "DELETE /api/v1/actions/{id}",
     "GET /api/v1/settings", "PUT /api/v1/settings", "GET /api/v1/settings/media", "PUT /api/v1/settings/media",
     "GET /api/v1/backups", "PUT /api/v1/backups", "POST /api/v1/backups/key", "POST /api/v1/backups/run", "POST /api/v1/backups/verify",

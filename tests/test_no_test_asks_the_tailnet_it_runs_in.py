@@ -75,7 +75,6 @@ def test_a_search_asks_nothing_of_the_computers_own_tailnet(tmp_path: Path, ever
     async def what_is(client: Any, target: discover.Target) -> None:
         asked.append(target.host)
 
-    monkeypatch.setattr(discover, "_own_addresses", lambda: [])
     monkeypatch.setattr(discover, "_what_is", what_is)
     with wall(tmp_path / "wall") as admin:
         result = admin.post("/api/v1/discover").json()

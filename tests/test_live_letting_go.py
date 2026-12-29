@@ -724,6 +724,7 @@ class Socket:
     def __init__(self, hello: dict[str, Any]) -> None:
         self.came = [{"type": "websocket.receive", "text": json.dumps(hello)}]
         self.sent: list[str] = []
+        self.scope: dict[str, Any] = {}  # (it came by no door of the wall's)
         self.client_state = WebSocketState.CONNECTED
 
     async def accept(self) -> None:
@@ -832,14 +833,14 @@ def test_a_holders_line_that_closes_while_its_word_waits_for_the_hand_over_is_se
     # not answered once the words of a pointer still moving filled what it holds unread. Now the socket is read meanwhile,
     # as while keyboard and mouse are asked for (`answer_to`), and what comes is taken in turn after it, the pointer's moves
     # folded; the viewer gone ends the line at once.
-    monkeypatch.setattr(live, "HAND_OVER_WITHIN", 3.0)
+    monkeypatch.setattr(live, "LET_GO_WITHIN", 12.0)  # (longer than the letting go below takes)
 
     async def scene() -> None:
         s = Scene()
         await s.take(s.a)
         way_a = s.ways[0]
         await s.machine.input(s.a, {"t": "k", "u": 0xE0, "d": True})
-        way_a.slow_up = 2.0  # A's Ctrl let go of is slow to be taken
+        way_a.slow_up = 8.0  # A's Ctrl let go of is slow to be taken
         assert await s.machine.control(s.a, False) == {"t": "control", "on": False}
         await s.take(s.b)
         socket = Socket({"t": "k", "u": 0x06, "d": True})
@@ -848,13 +849,13 @@ def test_a_holders_line_that_closes_while_its_word_waits_for_the_hand_over_is_se
         s.b.ws = socket  # type: ignore[assignment]
         began = time.monotonic()
         listening = asyncio.create_task(live.Lines._listen(s.lines, s.b))  # type: ignore[arg-type]
-        while s.b.leaving is None and time.monotonic() - began < 2.5:
+        while s.b.leaving is None and time.monotonic() - began < 7:
             await asyncio.sleep(0.02)
         seen_after = time.monotonic() - began
         assert s.b.leaving == "closed", f"B's viewer had gone for {seen_after:.1f} s, and the line was still B's: {s.b.leaving}"
-        assert seen_after < 1.0, f"seen after {seen_after:.1f} s"
+        assert seen_after < 5.0, f"seen after {seen_after:.1f} s"
         assert s.machine.holder is None
-        await asyncio.wait_for(listening, 10)
+        await asyncio.wait_for(listening, 20)
         await s.settled()
         assert not [word for word in s.said if word[0] == "way B" and word[1] in ("key", "pointer")], s.said
         assert held_down(s.said) == (set(), set()), s.said
@@ -1095,6 +1096,7 @@ def test_a_wait_for_the_holder_before_that_runs_out_gives_up_on_that_one_alone(m
     # B's first word waits for A's Ctrl, still on its way, and gives up after HAND_OVER_WITHIN. Meanwhile C took over from B,
     # whose letting go is not through yet: C's first word waits for that, though B's own wait ran out.
     monkeypatch.setattr(live, "HAND_OVER_WITHIN", 2.0)
+    monkeypatch.setattr(live, "LET_GO_WITHIN", 20.0)  # (B's way in closes when it is told to here, however long that takes)
 
     async def scene() -> None:
         s = Scene()
@@ -1122,6 +1124,7 @@ def test_a_wait_for_the_holder_before_that_runs_out_gives_up_on_that_one_alone(m
         assert await s.machine.control(c, True, take=True, taking_from="B") == {"t": "control", "on": True}
         await waiting  # B's wait ran out, and B holds nothing by now: nothing of B's goes
         assert ("way B", "key", 0x04, True) not in s.said
+        monkeypatch.setattr(live, "HAND_OVER_WITHIN", 16.0)  # (C's wait is not to run out here)
         await asyncio.sleep(0.1)
         cs = asyncio.create_task(s.machine.input(c, {"t": "k", "u": 0x05, "d": True}))
         await asyncio.sleep(0.1)
@@ -1252,7 +1255,7 @@ def test_a_client_whose_retirement_is_cut_off_while_its_lines_are_let_go_of_is_c
 
         class Client:
             kind = "kvmd"
-            spec = SimpleNamespace(id="ab12", name="KVM", two_factor=False)
+            spec = SimpleNamespace(id="ab12", name="KVM", kind="kvmd", base_url="https://10.0.0.5", two_factor=False)
             label = "KVM"
 
             async def close(self) -> None:

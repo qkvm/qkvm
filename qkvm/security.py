@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import ipaddress
@@ -280,6 +281,7 @@ MOST_OF_ONE = 100  # sign-ins of one account at a time: the oldest goes when one
 MOST_KEPT_OF_ONE = 20  # of which this many are written down to outlast a restart (the newest); a person has a handful of browsers
 ENDED_KEPT = 3600.0  # seconds it is remembered at least that an account's sign-ins were ended together: what asks waits minutes (handoff.py)
 TRY_AGAIN = 60.0  # seconds before writing them down is tried again after it failed, where nothing else has changed
+NO_THREAD = "this computer is out of threads or memory just now"  # why, where the writer could not be started (see Sessions._not_handed)
 
 
 class Sessions:
@@ -303,7 +305,7 @@ class Sessions:
         self._behind = False  # the last write failed: what is held here is handed over again at the next occasion
         self._tried = 0.0  # ...and this is when that was
         self._stale: str | None = None  # why what is on disk may still name a browser that has signed out; None: it does not
-        self._waiting: queue.Queue[str | None] = queue.Queue()  # (None: the writer ends there, see close)
+        self._waiting: queue.Queue[dict[str, list[Any]] | None] = queue.Queue()  # (None: the writer ends there, see close)
         self._writer: threading.Thread | None = None
         self._starting = threading.Lock()
         self.ends = 0  # how often an account's sign-ins were ended together (drop_user), of all accounts
@@ -368,12 +370,30 @@ class Sessions:
         # (What failed is tried again, at a change or else once in a while: not at every occasion there is.)
         if kept == self._asked and not (self._behind and time.monotonic() - self._tried > TRY_AGAIN):
             return
-        self._asked = kept
         with self._starting:  # (with the writer's end, see close: nothing is left behind a writer that has ended)
-            self._waiting.put(json.dumps(kept))
             if self._writer is None:
-                self._writer = threading.Thread(target=self._write_on, name="kept-sign-ins", daemon=True)
-                self._writer.start()
+                try:
+                    writer = threading.Thread(target=self._write_on, name="kept-sign-ins", daemon=True)
+                    writer.start()
+                except (RuntimeError, MemoryError) as ex:
+                    self._not_handed(kept, ex)
+                    return
+                self._writer = writer  # (once it runs, and not before: one that never did was taken for one, and nothing was written any more)
+            self._tried = time.monotonic()  # (now: not handed over again while this is on its way)
+            self._waiting.put(kept)
+        self._asked = kept
+
+    def _not_handed(self, kept: dict[str, list[Any]], ex: BaseException) -> None:
+        """There is no writer, and no thread to be had for one: nothing was handed over, and `_asked` is still what the file names.
+
+        As a write that failed, then: tried again at the next occasion (housekeeping comes by every half a minute), with what
+        is to be kept by then, and whoever signs out a browser the file names is told at once that it is not done. Raised
+        instead, it went to whoever had signed in or out, whose doing it is not, and what came after that was not done."""
+        first, self._behind, self._tried = not self._behind, True, time.monotonic()
+        if any(key not in kept for key in self._asked):
+            self._stale = NO_THREAD
+        if first:
+            log.warning("Who is kept signed in over a restart cannot be written down just now: no thread could be started for it (%s). It is tried again", ex)
 
     def close(self, within: float = 10.0) -> str | None:
         """`flush`, and then the writer's thread ends (waited for within what is left of `within`); what is handed over after
@@ -390,9 +410,16 @@ class Sessions:
         return why
 
     def _write_on(self) -> None:
+        with self._starting:
+            if self._writer is not threading.current_thread():
+                return  # (its start was said to have failed, though it runs: another is started in its place)
         while True:
-            text = self._waiting.get()
-            if text is None:
+            try:
+                kept = self._waiting.get()
+            except Exception:  # (waiting takes a lock of its own, and that can be refused too; what was handed over is still there)
+                time.sleep(1)
+                continue
+            if kept is None:
                 with self._starting:
                     self._waiting.task_done()
                     if self._waiting.empty():
@@ -400,7 +427,14 @@ class Sessions:
                         return
                 continue  # (handed over after the close and before its end was come to: written by this one, in its turn)
             try:
-                self._write(text)
+                self._write(json.dumps(kept))
+            except Exception:
+                # No memory, most likely. The thread goes on (one that had ended was taken for one that writes), and what is not
+                # known to be written is said not to be, and handed over again at the next occasion.
+                first, self._behind, self._tried, self._stale = not self._behind, True, float("-inf"), NO_THREAD
+                if first:
+                    with contextlib.suppress(Exception):
+                        log.exception("Who is kept signed in over a restart could not be written down just now. It is tried again")
             finally:
                 self._waiting.task_done()
 
@@ -453,7 +487,8 @@ class Sessions:
         None: nothing on disk names a browser that has signed out since. Otherwise, why that could not be
         seen to: a restart would then let such a browser in again, and whoever signed out is to be told.
         Waits `within` seconds at the most: a disk that does not answer must not hold a thread for good,
-        one for every sign-out, until there is none left for anything else.
+        one for every sign-out, until there is none left for anything else. (Where the writer itself found no thread, there is
+        nobody to wait for, and the answer is there at once: _not_handed.)
         """
         if self._writer is not None:
             give_up = time.monotonic() + within
@@ -467,8 +502,10 @@ class Sessions:
 
     @property
     def stale(self) -> bool:
-        """Whether what is on disk is known to name a browser that should not be let in again, and could not be put right."""
-        return self._stale is not None
+        """Whether what is on disk may name a browser that should not be let in again: it could not be put right, or something is
+        still on its way there. (Pressed again while the disk had not answered, a sign-out was said to be done.) What is on its
+        way is asked first: asked last, a write that failed between the two was missed by both."""
+        return self._waiting.unfinished_tasks > 0 or self._stale is not None
 
     def flush(self, within: float = 10.0) -> str | None:
         """Wait until what was to be written down is (before the program ends: a sign-out is not to come back).
@@ -478,7 +515,7 @@ class Sessions:
         enough was still being written to, and what read the file next read what was there before.
         """
         if self._behind:
-            self._tried = 0.0
+            self._tried = float("-inf")
             self._keep()  # one more try at what failed
         return self.settled(within)
 

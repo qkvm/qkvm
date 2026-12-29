@@ -132,6 +132,21 @@ def test_switching_them_on_takes_a_key_and_a_folder_of_its_own(tmp_path: Path) -
         assert (changed["enabled"], changed["folder"], changed["hour"]) == (True, str(tmp_path / "backups"), 5)
 
 
+def test_a_folder_from_another_system_is_said_to_be_no_path_here(tmp_path: Path) -> None:
+    # (A data folder brought from Linux to Windows, or back: Settings showed the folder, and the run said that none was set.)
+    elsewhere = "/srv/backups" if sys.platform == "win32" else "D:\\backups"
+    with wall(tmp_path / "data") as admin:
+        made_key(admin)
+        set_up(admin, tmp_path / "backups")
+        assert admin.post("/api/v1/backups/run").json()["ok"] is True
+        admin.core.store.backups.folder = elsewhere
+        said = admin.post("/api/v1/backups/run").json()
+        assert said["ok"] is False and f"not a full path on this computer ({elsewhere})" in said["error"], said
+        verified = admin.post("/api/v1/backups/verify")
+        assert verified.status_code == 409 and f"not a full path on this computer ({elsewhere})" in verified.json()["message"], verified.text
+        assert admin.get("/api/v1/backups").json()["folder"] == elsewhere
+
+
 def test_back_up_now_and_verify_the_latest_say_what_it_holds(tmp_path: Path) -> None:
     folder = tmp_path / "backups"
     with wall(tmp_path / "data") as admin:
@@ -428,18 +443,21 @@ def test_a_locked_wall_makes_no_backup_and_says_why(tmp_path: Path) -> None:
 
 
 def test_only_one_run_at_a_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import threading
+
     with wall(tmp_path / "data") as admin:
         made_key(admin)
         set_up(admin, tmp_path / "backups")
-        real = backup.make
-        monkeypatch.setattr(backup, "make", lambda *given, **said: (time.sleep(1.0), real(*given, **said))[1])
+        real, let_go = backup.make, threading.Event()
+        monkeypatch.setattr(backup, "make", lambda *given, **said: (let_go.wait(20), real(*given, **said))[1])
         monkeypatch.setattr(server, "RUN_WAIT", 0.2)
         first = admin.post("/api/v1/backups/run").json()
         assert first == {"running": True}
         busy = admin.post("/api/v1/backups/run")
         assert (busy.status_code, busy.json()["code"]) == (409, "busy")
         assert admin.get("/api/v1/backups").json()["running"] is True
-        wait_until(lambda: not admin.get("/api/v1/backups").json()["running"], "the run ended")
+        let_go.set()
+        wait_until(lambda: not admin.get("/api/v1/backups").json()["running"], "the run ended", 20)
         assert len(backup.listed(tmp_path / "backups")) == 1
 
 
@@ -653,7 +671,7 @@ def test_a_folder_that_does_not_answer_never_locks_the_backup_settings(tmp_path:
     def saved(where: Path, enabled: bool) -> Any:
         return admin.put("/api/v1/backups", json={"enabled": enabled, "folder": str(where), "hour": 3, "keep": 7, "history": False})
 
-    monkeypatch.setattr(server, "FOLDER_WITHIN", 0.5)
+    assert server.FOLDER_WITHIN == 30.0
     with wall(tmp_path / "data") as admin:
         try:
             made_key(admin)
@@ -661,6 +679,7 @@ def test_a_folder_that_does_not_answer_never_locks_the_backup_settings(tmp_path:
             monkeypatch.setattr(unlock, "lies_in", lies_in)  # (the share's server goes)
             assert saved(dead, False).status_code == 200  # (switched off, the folder as the page shows it: not looked at again)
             assert saved(healthy, True).status_code == 200  # (moved to a healthy one)
+            monkeypatch.setattr(server, "FOLDER_WITHIN", 0.5)  # (for the dead ones alone: the healthy ones have the time there is)
             timed_out = saved(other_dead, True)
             assert (timed_out.status_code, timed_out.json()["code"]) == (504, "timeout") and str(other_dead) in timed_out.json()["message"]
             stuck_again = saved(dead, True)  # (the second look, at another dead folder, holds the last thread)
@@ -671,6 +690,7 @@ def test_a_folder_that_does_not_answer_never_locks_the_backup_settings(tmp_path:
             assert admin.core.store.backups.folder == str(healthy) and admin.core.store.backups.enabled is False
             gone.set()
             wait_until(lambda: admin.core.backup_looks.held == 0, "the looks let go")
+            monkeypatch.setattr(server, "FOLDER_WITHIN", 30.0)
             refused = saved(tmp_path / "data" / "backups", True)
             assert (refused.status_code, refused.json()["code"]) == (422, "invalid")
         finally:

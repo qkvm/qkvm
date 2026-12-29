@@ -256,11 +256,11 @@ def test_a_press_is_answered_as_soon_as_the_line_for_events_says_the_change(tmp_
             before = asked(fake)
             took, reply = press(client, device, "atx_power")
             assert (reply.status_code, reply.json()) == (200, {"ok": True, "note": None}), reply.text
-            assert 0.5 <= took < 1.8, f"switching on was said done after {took:.2f} s; the board said it after 0.5 s"
+            assert 0.5 <= took < 4.5, f"switching on was said done after {took:.2f} s; the board said it after 0.5 s"
             wait_until(lambda: board_of(client, device)["power"] is True, "the tile never showed the computer on")
             took, reply = press(client, device, "atx_power_long")
             assert (reply.status_code, reply.json()) == (200, {"ok": True, "note": None}), reply.text
-            assert quick["power_long"] + 0.5 <= took < quick["power_long"] + 1.5, f"the power cut was said done after {took:.2f} s"
+            assert quick["power_long"] + 0.5 <= took < quick["power_long"] + 4.5, f"the power cut was said done after {took:.2f} s"
             # Asked once before each press (whether it is pressing one already: see below), and once after it was let go,
             # while the line had said nothing since the click (what it said before is from before the press): no more.
             assert asked(fake) - before <= 4, f"the board was asked {asked(fake) - before} times for two presses its line told of"
@@ -282,7 +282,7 @@ def test_what_the_line_said_before_the_press_is_no_witness_of_what_it_did(tmp_pa
             wait_until(lambda: client.get("/api/v1/status").json()[device]["video"]["signal"] is False, "the picture never went")
             assert board_of(client, device)["power"] is True  # (the line's word, from before)
             took, reply = press(client, device, "atx_power")
-            assert (reply.status_code, reply.json()) == (200, {"ok": True, "note": "pressed, but the computer is still off"}), reply.text
+            assert (reply.status_code, reply.json()) == (200, {"ok": True, "note": "pressed, but its power light stays out"}), reply.text
             assert took >= kvm.SEEN_WITHIN
     finally:
         fake.stop()

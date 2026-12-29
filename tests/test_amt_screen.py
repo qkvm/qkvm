@@ -2405,8 +2405,8 @@ def test_the_stand_in_finds_its_two_ports_also_where_the_system_hands_out_the_la
 
     handed: list[int] = []
 
-    def last_first(port: int = 0) -> Any:
-        sock = local_socket(port)
+    def last_first(port: int = 0, **more: Any) -> Any:
+        sock = local_socket(port, **more)
         handed.append(sock.getsockname()[1])
         if len(handed) == 1:
             sock.close()

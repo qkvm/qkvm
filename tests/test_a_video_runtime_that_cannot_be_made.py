@@ -7,7 +7,9 @@ from __future__ import annotations
 from collections.abc import Iterator
 import contextlib
 import ctypes
+import io
 import logging
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -17,6 +19,7 @@ import threading
 import time
 from types import SimpleNamespace
 from typing import Any
+import zipfile
 
 import pytest
 
@@ -93,7 +96,7 @@ def test_it_is_taken_away_whatever_the_reason(reason: BaseException, temporary: 
         assert runtimes(temporary), "nothing was made yet: this looks at something else"
         raise reason
 
-    monkeypatch.setattr(windows.zipfile.ZipFile, "write", fails)
+    monkeypatch.setattr(windows.zipfile.ZipFile, "writestr", fails)
     with pytest.raises((type(reason), OSError)):
         windows.bundle(installed, SCRIPT)
     assert runtimes(temporary) == [] and windows._bundle is None
@@ -195,6 +198,109 @@ def test_a_runtime_is_held_from_before_its_first_file(temporary: Path, installed
     monkeypatch.setattr(shutil, "copyfile", copying)
     windows.bundle(installed, SCRIPT)
     assert seen == [[video.RUNTIME_HELD]]
+
+
+# --- its library, one archive --------------------------------------------------------------------------------------------
+
+
+def in_library(root: Path) -> set[str]:
+    (library,) = root.glob("python*.zip")
+    with zipfile.ZipFile(library) as archive:
+        return set(archive.namelist())
+
+
+def test_a_scanner_that_reads_the_library_as_it_is_written_costs_no_video(temporary: Path, installed: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """It was closed and opened for writing once more, to add what was compiled: refused, where a scanner had it open
+    meanwhile, and with it every worker."""
+    seen: list[str] = []
+    real = zipfile.ZipFile.close
+    with contextlib.ExitStack() as scanner:
+
+        def closed(self: zipfile.ZipFile) -> None:
+            real(self)
+            if self.mode == "w" and not seen:
+                seen.append(str(self.filename))
+                scanner.enter_context(kept(Path(seen[0]), share=1))  # (it shares the file for reading alone)
+
+        monkeypatch.setattr(zipfile.ZipFile, "close", closed)
+        root = windows.bundle(installed, SCRIPT)
+        assert seen and {"enum.py", "enum.pyc"} <= in_library(root)
+
+
+def test_a_library_that_cannot_be_opened_for_a_moment_is_never_left_empty(temporary: Path, installed: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Python's zipfile, refused a file it is to add to, makes it anew. The empty library was kept for as long as qKVM ran."""
+    refused: list[Any] = []
+    real = io.open
+
+    def once(file: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        if mode == "r+b" and str(file).endswith(".zip") and not refused:
+            refused.append(file)
+            raise PermissionError(13, "Permission denied", str(file))
+        return real(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(io, "open", once)
+    try:
+        root = windows.bundle(installed, SCRIPT)
+    except OSError:
+        return  # (not made, and said: that is all right)
+    assert "encodings/__init__.py" in in_library(root)
+
+
+def test_a_library_what_was_compiled_cannot_be_written_to_is_not_used(temporary: Path, installed: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """What the disk had no more room for may be missing from its middle."""
+    refused: list[str] = []
+    real = zipfile.ZipFile.writestr
+
+    def full(self: zipfile.ZipFile, name: Any, *args: Any, **kwargs: Any) -> None:
+        if (named := str(getattr(name, "filename", name))).endswith(".pyc"):
+            refused.append(named)
+            raise OSError(28, "No space left on device")
+        real(self, name, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "writestr", full)
+    with pytest.raises(OSError, match="No space left on device"):
+        windows.bundle(installed, SCRIPT)
+    assert len(refused) == 1 and runtimes(temporary) == [] and windows._bundle is None
+
+
+def test_a_folder_of_the_library_that_cannot_be_read_ends_the_making(temporary: Path, installed: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Python on a share, say. The folder was left out without a word, and what lacked it was kept for as long as qKVM ran:
+    without this one no worker starts."""
+    asked: list[Path] = []
+    real = os.scandir
+
+    def looking(path: Any = ".") -> Any:
+        if Path(path) == Path(sys.base_prefix) / "Lib" / "encodings":
+            asked.append(Path(path))
+            raise OSError(59, "An unexpected network error occurred", str(path))
+        return real(path)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "scandir", looking)
+        with pytest.raises(OSError, match=r"An unexpected network error occurred \(encodings\)"):
+            windows.bundle(installed, SCRIPT)
+    assert asked and runtimes(temporary) == [] and windows._bundle is None
+    monkeypatch.setattr(windows, "_not_before", 0.0)  # (the pause after a failure has tests of its own below)
+    assert {"encodings/__init__.py", "encodings/utf_8.pyc"} <= in_library(windows.bundle(installed, SCRIPT))
+
+
+# --- made, and damaged after it -------------------------------------------------------------------------------------------
+
+
+def test_a_lost_file_no_worker_needs_costs_no_video_however_many_run(temporary: Path) -> None:
+    """Something clears old files out of the temporary folder, or takes one out of each runtime as soon as it is made. A runtime
+    given up for that, and the pause before another, kept other tiles dark that needed nothing of what was lost."""
+    picture, lost = (3, 64, 64, 0, 5, bytes(64 * 64 * 3)), 0
+    with contextlib.ExitStack() as running:
+        for _ in range(4):
+            worker = video.Worker()
+            running.callback(worker.close)
+            assert worker.request(*picture)[:2] == (64, 64)
+            for root in runtimes(temporary):
+                if (file := root / "DLLs" / "_sqlite3.pyd").exists():
+                    file.unlink()
+                    lost += 1
+    assert lost and len(runtimes(temporary)) <= 2
 
 
 # --- the tries ----------------------------------------------------------------------------------------------------------
@@ -316,7 +422,7 @@ def test_whatever_the_reason_no_path_is_said(reason: Exception, temporary: Path,
     def fails(*args: Any, **kwargs: Any) -> None:
         raise reason
 
-    monkeypatch.setattr(windows.zipfile.ZipFile, "write", fails)
+    monkeypatch.setattr(windows.zipfile.ZipFile, "writestr", fails)
     with pytest.raises(OSError) as failed:
         windows.bundle(installed, SCRIPT)
     assert failed.value.strerror == f"the copy of its files in the temporary folder could not be made: {type(reason).__name__}"

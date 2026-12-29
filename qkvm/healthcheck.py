@@ -1,10 +1,11 @@
-"""Exit 0 if qKVM answers on this machine: python -m qkvm.healthcheck [port].
+"""Exit 0 if qKVM answers on this machine, and listens wherever it is to: python -m qkvm.healthcheck [port].
 
 For a container's HEALTHCHECK or a watchdog. Works whether HTTPS is switched on or not.
 """
 
 from __future__ import annotations
 
+import json
 import ssl
 import sys
 import urllib.error
@@ -19,7 +20,7 @@ def healthy(port: int) -> bool:
         try:
             with urllib.request.urlopen(f"{scheme}://127.0.0.1:{port}/healthz", timeout=3, context=unverified) as reply:
                 if reply.status == 200:
-                    return True
+                    return "listening" not in json.loads(reply.read(65536))  # (there only where it does not, at one of its addresses)
         except (OSError, urllib.error.URLError, ValueError):
             continue
     return False

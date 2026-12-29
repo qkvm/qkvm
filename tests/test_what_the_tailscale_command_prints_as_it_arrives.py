@@ -22,7 +22,7 @@ from typing import Any
 
 import pytest
 
-from qkvm import discover, netbind, tailnet, update, vault
+from qkvm import netbind, tailnet, update, vault
 from tests.test_wall import wall
 
 WRITES = "import sys\nsys.stdout.buffer.write(open(sys.argv[0] + '.out', 'rb').read())\n"
@@ -89,8 +89,7 @@ def test_bytes_that_are_not_what_it_writes(prints: Callable[[str, bytes], None],
 
 
 def test_the_search_for_devices_with_such_a_name_in_the_tailnet(tmp_path: Path, prints: Callable[[str, bytes], None], monkeypatch: pytest.MonkeyPatch) -> None:
-    # (Nobody is asked anything: this computer's own networks are left out, and the one machine is not online.)
-    monkeypatch.setattr(discover, "_own_addresses", lambda: [])
+    # (Nobody is asked anything: a test's computer is on no network, and the one machine is not online.)
     prints("status", as_the_command_writes({"Peer": {"k1": peer(f"{A_WITH_ACCENT}ngel-PC", online=False)}}))
     with wall(tmp_path / "wall") as admin:
         reply = admin.post("/api/v1/discover")

@@ -8,7 +8,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from qkvm import cli, kvm, update, vault
+from qkvm import cli, doors, kvm, update, vault
 from tests.test_totp import switch_on
 from tests.test_users import OTHER
 from tests.test_wall import PASSWORD, wait_until, wall
@@ -100,6 +100,22 @@ def test_the_second_step_is_the_identity_providers_for_those_it_signs_in(tmp_pat
         his.portal = admin.portal
         assert his.post("/api/v1/login", json={"name": "victor", "password": OTHER}).json()["user"]["must_enroll"] is True
         assert his.get("/api/v1/wall").status_code == 403
+
+
+def test_whoever_signs_in_with_a_password_at_a_browser_the_proxy_had_signed_in_is_signed_in_by_the_password(tmp_path: Path) -> None:
+    """The guard asks whose a connection is, in passing. The answer to the sign-in then took its second step for the proxy's."""
+    with wall(tmp_path, **STARTED) as admin:
+        wait_until(lambda: admin.core.store.unlock is not None, "never made to fit")  # type: ignore[attr-defined]
+        assert admin.post("/api/v1/users", json={"name": "olga", "role": "operator"}).status_code == 201
+        assert admin.post("/api/v1/users", json={"name": "victor", "role": "viewer", "password": OTHER}).status_code == 201
+        switch_on(admin, PASSWORD)
+        assert admin.put("/api/v1/security", json={"require_totp": "viewer"}).status_code == 200
+        both = through_proxy(admin, "olga", port=52012)
+        assert both.get("/api/v1/session").json()["user"]["sso"] is True
+        place = both.app_state[doors.PLACE] = doors.Strangers(3, lambda address: True).came(PROXY, 52012)  # (as on a real connection)
+        his = both.post("/api/v1/login", json={"name": "victor", "password": OTHER})
+        assert his.status_code == 200 and not place.counted
+        assert (his.json()["user"]["name"], his.json()["user"]["sso"], his.json()["user"]["must_enroll"]) == ("victor", False, True)
 
 
 def test_without_being_asked_to_qkvm_believes_no_header_about_who_somebody_is(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

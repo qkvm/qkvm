@@ -353,7 +353,9 @@ def test_a_server_that_costs_little_is_drawn_at_once_while_three_others_cost_the
     # (Less what the computer stood still, both threads in the middle of a drawing.)
     assert served - began - stood.between(began, served) < 5.0, (began, served)
     # ...and every server together had the threads for the share of all of them, however many there are.
-    drawn, lasted = sum(until - since - stood.between(since, until) for since, until in pool.spans), ended - started - stood.between(started, ended)
+    # (Of the time that went by, what the computer stood still with it: the share grows meanwhile, as the program counts it. Taken
+    # off here too, 1.7 s of it made the test red, once in thirty on Windows.)
+    drawn, lasted = sum(until - since - stood.between(since, until) for since, until in pool.spans), ended - started
     # (What the program charges is exact: 5.47 to 5.57 s of these 5.5, in 192 runs each of 0.5.0 and of 0.6.0 on a busy Linux.
     # This clock around each slice reads more, 5.60 to 6.14 s, 5.79 in the middle for both: a thread waits for Python's lock
     # before the program's clock begins and after it has ended, some 470 times. With no share of all together it read 8.4 and 9.)
@@ -1008,36 +1010,44 @@ def test_many_servers_each_within_its_limits_take_no_more_than_every_servers_sha
     monkeypatch.setattr(rfb, "MOST_RECTANGLES_A_SECOND", 10**9)
     monkeypatch.setattr(rfb, "MOST_MESSAGES_A_SECOND", 10**9)
     flood = update_message([rectangle_header((i % 64, 0, 1, 1), rfb.RAW) + b"\x10\x20\x30\x00" for i in range(1000)]) * 400
-    clients = [Client(Scripted(screen(1920, 1080) + flood), None) for _ in range(8)]
     window = 3.0
-    got = [0.0]
 
-    async def go() -> None:
+    async def go() -> tuple[float, float, float, float]:
+        """How long the rest of the program had the loop; when the window began and ended; and the processor time the loop had."""
+        clients = [Client(Scripted(screen(1920, 1080) + flood), None) for _ in range(8)]
         for client in clients:
             await client.handshake()
         # The share is nought as the window begins. (Set before the servers' bytes were made, it grew by three quarters of
         # the time that took, and the servers had as much more of the window: 0.4 s on a busy computer made the test red.)
         monkeypatch.setattr(rfb, "_ALL", [0.0, time.monotonic()])
         serving = [asyncio.create_task(client.serve()) for client in clients]
-        began = time.monotonic()
+        got, began, worked = 0.0, time.monotonic(), time.thread_time()
         try:
             while time.monotonic() - began < window:
                 # The rest of the program: a millisecond of work at a time, as often as it gets the loop.
                 start = time.perf_counter()
                 while time.perf_counter() - start < 0.001:
                     pass
-                got[0] += time.perf_counter() - start
+                got += time.perf_counter() - start
                 await asyncio.sleep(0)
             assert not any(task.done() for task in serving), [task.exception() for task in serving if task.done()]
+            return got, began, time.monotonic(), time.thread_time() - worked
         finally:
             for task in serving:
                 task.cancel()
             await asyncio.gather(*serving, return_exceptions=True)
 
-    run(go())
     # (Every server's share is DRAWING_ALL of the time; the rest, a quarter, went to the rest, and a little more where the
-    # servers waited. Measured beside the work, not against how fast this machine is.)
-    assert got[0] >= 0.6 * (1 - rfb.DRAWING_ALL) * window, got[0]
+    # servers waited. Measured beside the work, not against how fast this machine is; of the time in which the computer did not
+    # stand still; and once more where the program had less than half of a processor and that was not reached.)
+    for _ in range(6):
+        with Standstills() as stood:
+            got, began, ended, worked = run(go())
+        ran = ended - began - stood.between(began, ended)
+        reached = got >= 0.6 * (1 - rfb.DRAWING_ALL) * ran
+        if reached or worked >= 0.5 * ran:
+            break
+    assert reached, (round(got, 3), round(ran, 2), round(worked, 2))
 
 
 def test_an_ordinary_server_is_drawn_beside_servers_that_flood_what_is_read(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -52,6 +52,7 @@ from .kvm import (
     no_video,
     pinned_context,
     plain,
+    saved_mark,
     share_window,
     stopped,
     system_context,
@@ -238,8 +239,23 @@ def _pieces(events: list[tuple[int, bool]], most: int) -> list[list[tuple[int, b
 # they let go of by themselves as a viewer leaves (x11vnc of nothing, TigerVNC and QEMU of the keys alone): it stayed down
 # until somebody pressed it again. The next connection, whatever it is opened for, takes it over as its own, and lets go
 # first of what nobody holds any more (`VncDevice._take_over`). Kept here and not in the device, which is made anew whenever
-# its tile is edited; in memory only.
-_LEFT_DOWN: dict[str, rfb.LeftDown] = {}
+# its tile is edited; in memory only. With what the machine was known by then (`VncDevice._known_by`): where somebody has said
+# yes to another certificate at that address since, the next connection is to another server for all that can be told, and
+# the characters are not said to it, but forgotten with the rest (LeftDown.for_another).
+# Forgotten as well once no tile is at the address any more: what is added there later may be another machine.
+KnownBy = tuple[str | None, str]
+_LEFT_DOWN: dict[str, tuple[KnownBy, rfb.LeftDown]] = {}
+
+
+def _left_at(spec: DeviceSpec) -> str:
+    return f"{spec.kind}\0{spec.base_url}"
+
+
+def forget_left_down(spec: DeviceSpec) -> None:
+    """No tile is at this machine's address any more: what was left down there is forgotten, and what a session of its that is
+    still to end would leave (its screen has the tile's own spec, this one)."""
+    spec.off_the_wall = True
+    _LEFT_DOWN.pop(_left_at(spec), None)
 
 
 class VncDevice(Device):
@@ -483,8 +499,10 @@ class VncDevice(Device):
             if time.monotonic() >= deadline:
                 raise KvmError("no_stream", f"Waiting for {self.THING}", 503)
 
-    def _known_as(self) -> str:
-        return f"{self.kind}\0{self.spec.base_url}"
+    def _known_by(self) -> KnownBy:
+        """What the machine at the address is known by: the one certificate it is trusted by, and its own number, each where
+        there is one."""
+        return saved_mark(self.spec.cert_pem) if self.spec.tls == "pinned" else None, self.spec.machine
 
     async def _begin_input(self, session: _Session, client: rfb.Client) -> None:
         """The session's first words, once its server takes any (INPUT_AFTER): see `_take_over`. Then everything else may go."""
@@ -501,13 +519,23 @@ class VncDevice(Device):
         """What a connection before this one left down on the machine (_LEFT_DOWN) is this one's own from now on: what nobody
         holds any more is let go of, and what somebody holds still is left alone. Nothing is pressed anew: whether a key is
         held is known only as far as the line has been read, and one let go of since, unread, would be typed twice."""
-        left = _LEFT_DOWN.pop(self._known_as(), None)
-        if left is None:
+        kept = _LEFT_DOWN.pop(_left_at(self.spec), None)
+        if kept is None:
             return
+        known_by, left = kept
+        if known_by != self._known_by():
+            left = left.for_another()
+        keysyms: set[int] = set()
+        button_held = False
+        for holds in list(self.hands):
+            try:
+                usages, button = holds()
+                keysyms |= {keysym for usage in usages if (keysym := rfb.keysym_for(usage)) is not None}
+                button_held = button_held or button
+            except Exception as ex:  # (said, and counted as holding nothing: a key let go of too early is pressed again, one left down is not seen)
+                self._unexpected("asking who holds a key or a button failed", ex)
         try:
-            held = [holds() for holds in list(self.hands)]
-            keysyms = {keysym for usages, _ in held for usage in usages if (keysym := rfb.keysym_for(usage)) is not None}
-            await client.take_over(left, keysyms, any(button for _, button in held))
+            await client.take_over(left, keysyms, button_held)
         except rfb.RfbError:
             raise
         except Exception as ex:  # (said, and no reason to keep back every key of this session, or to end it)
@@ -518,7 +546,7 @@ class VncDevice(Device):
         what somebody holds still, as no next one may come), and its server is given LAST_WORDS_WITHIN to have read that.
         Nothing is waited for where nothing was down."""
         session, client = self._session, self._connected_or_none()
-        if session is None or client is None or (client.left_down() is None and self._known_as() not in _LEFT_DOWN):
+        if session is None or client is None or (client.left_down() is None and _left_at(self.spec) not in _LEFT_DOWN):
             return
         try:
             async with asyncio.timeout(self.INPUT_AFTER + LAST_WORDS_WITHIN):
@@ -531,15 +559,17 @@ class VncDevice(Device):
 
     def _note_left_down(self, left: rfb.LeftDown | None) -> None:
         """The session is over: what may still be down of what went through it is kept for the next one (see _LEFT_DOWN)."""
-        if left is None:
+        if left is None or self.spec.off_the_wall:
             return
         if left.hang_ups >= MOST_HANG_UPS:
             # (Told so at the start of every connection, a server that hangs up at it was never shown again.)
             log.warning("%s: %s ended %d connections in a row as it was told to let go of a key or a button: it is not told again", self.label, self.THING, left.hang_ups)
             return
-        if before := _LEFT_DOWN.pop(self._known_as(), None):  # (noted while this one was open: the one of its tile as it was before an edit)
+        known_by = self._known_by()
+        if kept := _LEFT_DOWN.pop(_left_at(self.spec), None):  # (noted while this one was open: the one of its tile as it was before an edit)
+            before = kept[1] if kept[0] == known_by else kept[1].for_another()
             left = rfb.LeftDown(tuple(dict.fromkeys((*before.keys, *left.keys))), left.place or before.place)
-        _LEFT_DOWN[self._known_as()] = left
+        _LEFT_DOWN[_left_at(self.spec)] = known_by, left
         while len(_LEFT_DOWN) > MOST_PACED:
             del _LEFT_DOWN[next(iter(_LEFT_DOWN))]
 
@@ -905,7 +935,7 @@ class VncDevice(Device):
             session.let_in_at = time.monotonic()
             self._let_in()
             session.client = client
-            if self.INPUT_AFTER <= 0 and self._known_as() not in _LEFT_DOWN:
+            if self.INPUT_AFTER <= 0 and _left_at(self.spec) not in _LEFT_DOWN:
                 session.input_begun.set()
             session.ready.set()
             if not self._failures and self.LOG_CONNECT:

@@ -23,6 +23,7 @@ from qkvm.vault_storage import key_path
 from tests.fake_kvm import FakeKvm
 from tests.fake_push import NAMES, Browser, FakePush, signed
 from tests.settings_file import settings_text
+from tests.test_alerts import baseline
 from tests.test_users import account, browser, visitor
 from tests.test_wall import add, wait_until, wall
 
@@ -137,7 +138,7 @@ def test_a_machines_alert_reaches_the_browsers_of_the_accounts_that_may_see_it_a
             assert suspended.status_code == 200, suspended.text  # told nothing while suspended
             # Alerts on, with no webhook at all: the browsers are where they go.
             assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
-            time.sleep(0.6)  # (two looks: what is normal for each machine)
+            baseline(admin)
             fake.state.signal = False
             wait_until(lambda: len(service.received) >= 2, "no alert reached the browsers", timeout=20)
             time.sleep(0.5)
@@ -240,7 +241,7 @@ def test_a_browser_its_push_service_says_is_gone_is_taken_off(tmp_path: Path, se
             assert [b["id"] for b in admin.get("/api/v1/push").json()["browsers"]] == [second["id"]]
             # ...and at an alert as well, in the background.
             assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
-            time.sleep(0.6)
+            baseline(admin)
             service.service.then = [404]
             fake.state.signal = False
             wait_until(lambda: admin.get("/api/v1/push").json()["browsers"] == [], "a browser its push service said is gone is still listed", timeout=20)
@@ -333,7 +334,7 @@ def test_an_alert_waiting_for_a_browser_is_dropped_once_alerts_are_switched_off_
     # machine: alerts switched off, it went to the phone all the same. Switched off, it is dropped. A pause stops new pushes
     # only, as it stops new alerts to the destinations: one already on its way goes (it was held once, and lost by another
     # path: the last look, M4); what changes within the pause is told when it ends.
-    monkeypatch.setattr(webpush, "RETRY_AFTER", (2.0,))
+    monkeypatch.setattr(webpush, "RETRY_AFTER", (6.0,))  # (switched off before it is tried again, on a slow computer too)
     fake = FakeKvm().start()
     phone = Browser("/send/stopped")
     try:
@@ -341,7 +342,7 @@ def test_an_alert_waiting_for_a_browser_is_dropped_once_alerts_are_switched_off_
             device = add(admin, fake.url, name="build-01")
             subscribe(admin, phone)
             assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
-            time.sleep(0.6)
+            baseline(admin)
             service.service.status = 503  # (its push service away: the alert waits to be tried again)
             fake.state.signal = False
             wait_until(lambda: len(service.received) >= 1, "the first alert was never tried", 15)
@@ -352,13 +353,13 @@ def test_an_alert_waiting_for_a_browser_is_dropped_once_alerts_are_switched_off_
             stopped_at = len(service.received)
             service.service.status = 201
             if how == "alerts switched off":
-                time.sleep(3.0)  # (its next try falls after the switch)
+                time.sleep(7.5)  # (its next try falls after the switch)
                 assert service.received[stopped_at:] == [], "a push waiting to be tried again went to the phone after alerts were switched off"
                 assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
                 time.sleep(1.0)
                 assert service.received[stopped_at:] == []  # (dropped: alerts switched off say nothing of what happened then)
                 return
-            wait_until(lambda: len(service.received) > stopped_at, "the push on its way when the pause began was never sent", 10)
+            wait_until(lambda: len(service.received) > stopped_at, "the push on its way when the pause began was never sent", 20)
             told = phone.read(service.received[stopped_at])
             assert told["title"].startswith("build-01") and told["kind"] == "no_signal", told
             # A pause stops what is new: the machine back within it is told when it ends.
@@ -394,7 +395,7 @@ def test_an_alert_waiting_for_a_browser_when_alerts_were_switched_off_goes_no_mo
             add(admin, fake.url, name="build-01")
             subscribe(admin, phone)
             assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
-            time.sleep(0.6)
+            baseline(admin)
             fake.state.signal = False
             assert answering.wait(15), "the alert was never tried"
             assert admin.put("/api/v1/alerts", json={"enabled": False}).status_code == 200
@@ -410,7 +411,7 @@ def test_an_alert_waiting_for_a_browser_when_alerts_were_switched_off_goes_no_mo
 def test_an_alert_waiting_for_a_browser_is_not_sent_once_its_account_is_suspended(tmp_path: Path, service: FakePush, monkeypatch: pytest.MonkeyPatch) -> None:
     # (The outside review of 0.3.0, L1: whether an account may be told an alert was asked when it was put in, and
     # not again: one waiting to be tried again went out after the account was suspended.)
-    monkeypatch.setattr(webpush, "RETRY_AFTER", (3.0,))
+    monkeypatch.setattr(webpush, "RETRY_AFTER", (8.0,))  # (suspended before it is tried again, on a slow computer too)
     seen: list[tuple[Any, str, bytes]] = []
     put = webpush.Pusher.put
 
@@ -428,17 +429,17 @@ def test_an_alert_waiting_for_a_browser_is_not_sent_once_its_account_is_suspende
             viewer = browser(admin, "viewer", port=50841)
             subscription = subscribe(viewer, phone)
             assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
-            time.sleep(0.6)
+            baseline(admin)
             service.service.status = 503  # (its push service away: the alert waits to be tried again)
             fake.state.signal = False
             wait_until(lambda: len(service.received) >= 1, "the first alert was never tried", 15)
             fake.state.signal = True
-            wait_until(lambda: any(b'"kind":"recovered"' in said for _, _, said in seen), "the second alert was never put in", 5)
+            wait_until(lambda: any(b'"kind":"recovered"' in said for _, _, said in seen), "the second alert was never put in", 10)
             pusher = seen[-1][0]
             reply = admin.put(f"/api/v1/users/{user_id}", json={"name": "viewer", "role": "viewer", "devices": [device], "suspended": True})
             assert reply.status_code == 200, reply.text
             service.service.status = 201
-            wait_until(lambda: not pusher.waiting(subscription["id"]), "what waited was never let go of", 10)
+            wait_until(lambda: not pusher.waiting(subscription["id"]), "what waited was never let go of", 30)
             assert not [phone.read(got) for got in service.received if phone.read(got)["kind"] == "recovered"]
     finally:
         fake.stop()

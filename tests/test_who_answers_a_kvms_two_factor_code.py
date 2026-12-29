@@ -606,7 +606,7 @@ def test_a_session_that_ends_is_told_once_and_written_down_as_what_it_is(tmp_pat
             device = add(admin, fake.url, name="Rack KVM", two_factor=True, code=code())
             assert admin.put("/api/v1/alerts", json={"enabled": True, "webhook": inbox.url}).status_code == 200
             wait_until(lambda: said(admin, device)["state"] == "online", "signed in")
-            baseline()
+            baseline(admin)
             fake.state.tokens.clear()
             wait_until(lambda: inbox.titles() == ["Rack KVM needs a two-factor code"], "nobody was told")
             assert answer(admin, device, code()).status_code == 200

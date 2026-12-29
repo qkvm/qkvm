@@ -238,7 +238,6 @@ def test_the_search_lists_its_machines_and_says_why_not(tmp_path: Path, manageme
         asked.append(target.host)  # (in place of asking it: no network is reached from a test)
         return {"address": target.host, "kind": "kvmd", "url": target.kvmd, "name": target.name}
 
-    monkeypatch.setattr(discover, "_own_addresses", lambda: [])
     monkeypatch.setattr(discover, "_what_is", what_is)
     with wall(tmp_path / "wall") as admin:
         assert admin.post("/api/v1/discover").json()["networks"] == []  # (nothing set up: nothing asked, nothing said)
@@ -277,7 +276,6 @@ def test_what_the_api_says_back_never_holds_the_token_whole_or_in_part(
     # empty, and into the search's notes. Nothing a request carried as a secret comes back in an error, a log line or an
     # answer, whole or in part.
     caplog.set_level(logging.DEBUG)
-    monkeypatch.setattr(discover, "_own_addresses", lambda: [])  # (the search asks no network of this computer's: the tailnet alone)
     with wall(tmp_path / "wall") as admin:
         assert admin.put("/api/v1/netbird", json={"url": URL, "token": TOKEN, "private": False}).status_code == 200
         management.answer = (500, ECHOES[echo])

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import errno
 import functools
@@ -271,6 +272,12 @@ FIRST_CONTACT_WAIT = 0.6  # how long a request for a picture waits for a device 
 PICTURE_PATIENCE = 1.5  # how long a request for a picture waits for the device before the tile is told to ask again
 ERROR_HOLD = 1.0  # after a failure, leave the device alone for this long; doubles while it stays down
 BACKOFF_MAX = 15.0  # ...up to this long between attempts
+# A KVM that had an H.264 line and whose web server says in its place that nothing answers behind it is asked again. Where it
+# says 500, kvmd itself is not there yet (the web server asks it about the session, and has no other word for no answer): so
+# often, a minute or two, as the KVM has no other picture either. Where it says 502, 503 or 504, kvmd is there and its media
+# service is not: each counts for so many of them, some fifteen seconds, as single pictures are to be had meanwhile.
+MEDIA_WAITS = 8
+MEDIA_WAIT_OF_ITS_OWN = 3
 STATUS_TTL = 4.0
 STATUS_FIRST_WAIT = 1.5  # how long the very first status of a device may hold a caller up
 ABOUT_TTL = 600.0  # model and firmware version rarely change
@@ -307,7 +314,8 @@ SEEN_EVERY = 1.0
 # reset is done once it is seen to change from what it was just before the press: its signal goes or comes, its size changes,
 # or at least RESET_SHARE of its squares (screens.GRID, each further than screens.LEVELS from before) changed, which a pointer
 # that moves or a clock that ticks does not do. Not seen: said so (NotSeen), never "not carried out". Where the screen could
-# not be read before the press in a way a change can be told by, within RESET_BEFORE_WITHIN, nothing is looked for. The
+# not be read before the press in a way a change can be told by, within RESET_BEFORE_WITHIN, or no video worker is up to
+# compare it, nothing is looked for, and that is said (NOT_LOOKED_AT: a plain "done" until 0.6.1). The
 # pictures are of RESET_TIER, and are compared in the video worker (a process of its own, as every picture that is read).
 # On a KVM of several inputs the one on screen is read from its switch before the screen at the press, and again once a
 # change is seen: the change is the restart only where that input is on screen still (another computer put on screen at
@@ -323,7 +331,8 @@ SWITCH_UNSAID = (
     "pressed; its screen changed, but its switch did not say which computer is on it, so the change was not taken for its "
     "restart: look at it before pressing again"
 )
-# What a restart for a mounted image says of a press whose effect nobody saw (`restart_pressed`).
+# A press whose effect nobody saw: a reset whose screen could not be read before it, or not be compared, and what a restart
+# for a mounted image says of either button (`restart_pressed`).
 NOT_LOOKED_AT = "pressed; qKVM did not see what became of it: look at the machine before pressing again"
 RESET_TIER = "480"
 # A KVM's power board says how it is on the KVM's line for events (kvmd's /api/ws), at once and at every change, as the KVM's
@@ -355,7 +364,8 @@ PRESS_ANSWERED: contextvars.ContextVar[bool] = contextvars.ContextVar("press_ans
 PRESS_SEEN: contextvars.ContextVar[bool] = contextvars.ContextVar("press_seen", default=False)
 # Said by a driver that knows when its press goes out (the Fingerbot's): False until the click is on its way, True from then
 # on; None where the driver does not say. A request cut off by qKVM stopping while it was False pressed nothing: the KVM was
-# only being asked (whether a Fingerbot is paired, say), and the log says so, not "it may have been done".
+# only being asked (whether a Fingerbot is paired, say), and the log says so, not "it may have been done". A server's driver
+# says False too where its start from an image failed before a restart went out, or that restart was refused.
 PRESS_SENT: contextvars.ContextVar[bool | None] = contextvars.ContextVar("press_sent", default=None)
 # Whether the request KvmDevice._request was asked to send last can have reached the KVM: False until it is handed to the
 # connection, True from then on, and False again where it failed in a way that shows it never got there (went_out: no
@@ -388,6 +398,15 @@ def input_refused(name: str, asked: int, on: int | None, why: str = "") -> KvmEr
     else:
         said = f"qKVM could not tell which computer {name} shows now ({why or 'the KVM did not say'}), and keys and text go to the one on screen."
     return KvmError("input_changed", f"{said} Nothing was sent: look at it again.", 409)
+
+
+def image_refused(name: str, asked: int, on: int | None, why: str = "") -> KvmError:
+    """`input_refused`, for an image that was to be connected: it is in the drive of the computer on screen."""
+    if on is not None:
+        said = f"{name} shows another computer than when you asked (input {asked + 1}): input {on + 1} is on screen now."
+    else:
+        said = f"qKVM could not tell which computer {name} shows now ({why or 'the KVM did not say'}), and an image goes to the one on screen."
+    return KvmError("changed", f"{said} Nothing was connected: look at it again.", 409)
 
 
 def one_input_refused(name: str) -> KvmError:
@@ -643,8 +662,17 @@ class AlreadySo(Exception):
 
 class NotSeen(AlreadySo):
     """A power button was pressed, and the change it was to bring was not seen within the time it was looked for. Done,
-    with a word on what was seen ("pressed, but the computer is still off"): not a failure, whose retry would press the
+    with a word on what was seen ("pressed, but its power light stays out"): not a failure, whose retry would press the
     button a second time on a computer that may be on its way."""
+
+
+class NotOff(Exception):
+    """A power button that was to be pressed only on a machine that is off (`if_off`) was not: its board, asked once more right
+    before the press, says that it is `on` by now, or says nothing (None)."""
+
+    def __init__(self, on: bool | None) -> None:
+        super().__init__("not known to be off")
+        self.on = on
 
 
 class SeenOnInput(AlreadySo):
@@ -659,7 +687,7 @@ def restart_pressed(said: object, on: bool | None, whose: str) -> str:
     """What a restart for a mounted image says where nobody saw the machine restart, or come on: `said`, the press's own word
     on it (NotSeen's, SeenOnInput's or NOT_LOOKED_AT), and whether the machine was `on` as its power board said it before.
     None: it was not known; reset was pressed then, which does nothing to a machine that is off, and that is said."""
-    button = "It was off, and its power button" if on is False else "Its reset button"
+    button = "Its power light was out, and its power button" if on is False else "Its reset button"
     unknown = " (whether it was on was not known: if it was off, it is off still)" if on is None else ""
     return f"{button} was {said}{unknown}; then pick the {whose}'s drive in its boot menu where it does not start from it by itself."
 
@@ -937,6 +965,8 @@ class DeviceSpec:
     # A KVM that kvmd runs on, with two-factor login switched on there (store.DeviceRecord.two_factor): its password is never
     # sent alone, and where it holds no session a person types the code (KvmDevice.give_code).
     two_factor: bool = False
+    # No tile is at its address any more (vncdevice.forget_left_down): what its last session leaves down is kept for nobody.
+    off_the_wall: bool = False
 
 
 @dataclass(frozen=True)
@@ -1395,12 +1425,13 @@ class _GoesOut:
     the HTTP library says as it goes (its `trace`) and by how it ended. In doubt it may have: a library that names its steps
     another way, or tells of none, must not have a press that went out said to be none. So it did not only where the library
     was never given it, was last heard to be connecting, or says itself that no connection was had, and where it was refused
-    here right before it was written: `still` (whether whoever wanted it may still have it) is asked once more there."""
+    here right before it was written: `ready` (which raises where what it goes by is no longer so) is awaited there, and
+    `still` (whether whoever wanted it may still have it) is asked once more after it."""
 
-    def __init__(self, request: httpx.Request, still: Callable[[], bool] | None) -> None:
+    def __init__(self, request: httpx.Request, still: Callable[[], bool] | None, ready: Callable[[], Awaitable[None]] | None = None) -> None:
         self.given = self.over = False  # given to the library; whoever asked has been told how it ended
         self._connecting = self._beyond = self._refused = False
-        self._still = still
+        self._still, self._ready = still, ready
         request.extensions["trace"] = self._said
 
     async def _said(self, event: str, info: Any) -> None:
@@ -1408,6 +1439,12 @@ class _GoesOut:
             self._connecting = not event.endswith(".complete")
             return
         if not self._beyond and not self._refused:
+            if event == GOES_OUT_NOW and self._ready is not None and not self.over:
+                try:
+                    await self._ready()
+                except BaseException:
+                    self._refused = True
+                    raise
             if self.over:  # (they were told that it never went out: it does not go now, whatever the library went on with)
                 self._refused = True
                 raise RETIRED.with_traceback(None)
@@ -1423,6 +1460,10 @@ class _GoesOut:
         if self._beyond:
             return True
         return went_out(ex) if isinstance(ex, httpx.HTTPError) else not self._connecting
+
+
+def board_is_busy() -> KvmError:
+    return KvmError("busy", "The KVM's power board is pressing a button at this moment (from its own page, or another program). Wait for it to finish.", 409)
 
 
 def no_longer_wanted() -> KvmError:
@@ -1715,11 +1756,72 @@ def power_said(atx: Any) -> bool | None:
     return flag(_dig(atx, "leds", "power"))
 
 
-def power_known(on: bool | None, status: dict[str, Any] | None) -> bool | None:
-    """Whether the computer is on, for a press of its buttons: what its board says (`on`), but "off" only where the last look
-    (`status`) said that there is no picture. Beside a picture the light is not wired to the board (POWER_LED_UNWIRED), and where
-    it is not known whether there is one, the light may be such a light: not known (None)."""
-    return None if on is False and flag(_dig(status, "video", "signal")) is not False else on
+def picture_said(streamer: Any) -> bool | None:
+    """Whether the machine sends a picture, by what kvmd's /api/streamer answered; None where it does not say (its streamer
+    stopped, as stock kvmd's is while nobody watches)."""
+    signal = _dig(streamer, "streamer", "hdmi", "signal")  # GLKVM only
+    return flag(_dig(streamer, "streamer", "source", "online") if signal is None else signal)
+
+
+def power_or_disk_said(atx: Any) -> bool | None:
+    """Whether the computer is on, for a restart after a mount: as `power_said`, but one whose disk light is lit is on, whatever
+    its power light says (that one may not be wired). Not where the answer has GLKVM's word: the word decides."""
+    if isinstance(atx, dict) and "power" not in atx and flag(_dig(atx, "leds", "hdd")) is True:
+        return True
+    return power_said(atx)
+
+
+# A power light found out beside a picture at every look for so many seconds is one that is not wired to its board
+# (PowerLight). Less may be a machine that is being shut down: its light goes out a moment before its picture.
+LIGHT_OUT_FOR = 10.0
+# The KVMs whose power light was found so, by their addresses: beside the clients, which are made anew at every edit and every
+# lock, and in memory only. Not let go of to make room (a machine would be taken for one that is off again), nor when a tile is
+# removed: it is one entry for each address at which such a KVM answered, and the worst it does to another KVM put there is a
+# reset of a machine that is off, until a look finds that machine on.
+UNWIRED_LIGHTS: set[str] = set()
+
+
+class PowerLight:
+    """Whether the power light that a KVM's power board reads is wired to it, as the looks at that KVM found it.
+
+    A board whose power-LED wires are not connected says "off" of a machine that runs. Beside its picture that shows; but once
+    its screen is dark (asleep, or its video cable out), nothing tells it from a machine that is off, and "Restart it now" after
+    a mount pressed its power button, which shuts it down. So a light found out beside a picture is remembered: found so at
+    every look for LIGHT_OUT_FOR, by two at the least. A look that finds the light on finds it wired, and ends that. The light
+    alone, or GLKVM's word: a lit disk light says that the machine is on, and nothing of the power light's wire.
+
+    Only that restart goes by it (`media_restart`): "off" is not known then, and the machine is reset, which does nothing to
+    one that is off. What it does not reach: a machine whose picture no look has seen since the program started. The Desktop
+    App has the same rule, for the same two kinds of KVM."""
+
+    def __init__(self, address: str) -> None:
+        self._address = address
+        self._out_since: float | None = None  # since when every look has found it out beside a picture
+
+    def seen(self, light: bool | None, picture: bool | None, now: float) -> None:
+        """What a look found: the light, as the board said it to that look, and whether the machine sent a picture (each None:
+        not known), at `now` (time.monotonic())."""
+        if light is True:
+            UNWIRED_LIGHTS.discard(self._address)
+        if light is not False or picture is not True:
+            self._out_since = None
+            return
+        if self._out_since is None:
+            self._out_since = now
+        elif now - self._out_since >= LIGHT_OUT_FOR:
+            UNWIRED_LIGHTS.add(self._address)
+
+    @property
+    def not_wired(self) -> bool:
+        return self._address in UNWIRED_LIGHTS
+
+
+def power_known(on: bool | None, picture: bool | None, light: PowerLight | None = None) -> bool | None:
+    """Whether the computer is on, for a press of its buttons: what its board says (`on`), but "off" only where the KVM said
+    that there is no `picture`. Beside a picture its power light is not wired to the board (POWER_LED_UNWIRED), and where it is
+    not known whether there is one, it may be such a light: not known (None). A restart after a mount names the `light` too:
+    nor is it "off" where that was found to be not wired."""
+    return None if on is False and (picture is not False or (light is not None and light.not_wired)) else on
 
 
 def board_heard(event: Any) -> dict[str, Any] | None:
@@ -2229,8 +2331,7 @@ class Device:
             return None  # it answered not long ago (with the no, for one): it is not asked at every look
         try:
             self._check_backoff()
-            client = await self._http()
-            await self._send(client, client.build_request("GET", path), MAX_REPLY)
+            await self._ask(path, MAX_REPLY)
         except httpx.HTTPError as ex:
             return self._failed(_transport_error(ex, self.spec.tls))
         except KvmError as ex:
@@ -2430,6 +2531,24 @@ class Device:
                 raise RETIRED.with_traceback(None) from None
             raise
 
+    async def _ask(self, path: str, limit: int, within: float | None = None, headers: dict[str, str] | None = None) -> httpx.Response:
+        """The answer to a question that changes nothing (a GET). Asked again where it went out on a connection kept from before
+        and nothing came back on it: one the device closed as it sat idle, or as it restarted, which says nothing of how it is
+        now (as KvmDevice._request has it; seen on Windows over HTTPS, where the HTTP library does not notice such an end by
+        itself). No more times than connections are kept: then it goes out on one made for it, and what comes of that is the
+        answer. A sign-in, an upload and whatever else does something do not go this way: they are never sent twice."""
+        again = self.LIMITS.max_keepalive_connections or 0
+        while True:
+            client = await self._http()
+            request = client.build_request("GET", path, headers=headers)
+            went = _HowItWent(request)
+            try:
+                return await self._send(client, request, limit, within)
+            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError):
+                if not went.on_a_kept_one_closed() or not again:
+                    raise
+                again -= 1
+
     def _landed(self, flight: asyncio.Future[Any]) -> None:
         self._flights.discard(flight)
         if not flight.cancelled():
@@ -2611,6 +2730,7 @@ class KvmDevice(Device):
         self._mouse_absolute: bool | None = None
         self._board_at: float | None = None  # when the KVM last said it has a power board
         self._power_seen: tuple[float, bool | None] = (float("-inf"), None)  # when its board last said whether the computer is on, and what
+        self._light = PowerLight(spec.base_url)  # whether its power light is wired to its board, as the looks found it
         # What the power board said last on the line for events the keepalive holds (see EVENTS_PING): None where no such
         # line is held, or it has not said yet. `_board_news` is set at every word of the board there, and when the line ends.
         self._events_heard_at = float("-inf")  # when that line was last heard from, of anything
@@ -2637,6 +2757,7 @@ class KvmDevice(Device):
         self._msd_heard_at = float("-inf")
         self._keepalive: asyncio.Task[None] | None = None
         self._keepalive_fails = 0  # keepalives in a row that did not get, or did not keep, their connection
+        self._media_waits = 0  # how often its web server may yet say that nothing answers behind it on the media line (MEDIA_WAITS once it had one)
         self._keepalive_again_at = 0.0  # ...and when one may be begun again
         self._wanted_at = 0.0
         self._ended_said = float("-inf")  # when it was last written down that the connection which keeps the picture coming ended
@@ -2694,7 +2815,7 @@ class KvmDevice(Device):
             if self.on_several is not None and not self._closed:
                 self.on_several(mark, False)
 
-    async def _input_still(self, asked: int) -> None:
+    async def _input_still(self, asked: int, refused: Callable[[str, int, int | None, str], KvmError] = input_refused) -> None:
         """Right before keys or text for the computer on input `asked` go (INPUT_ASKED), after any signing in: which input is on
         screen, asked of the KVM itself, never taken from a look. Refused where it is another, or the KVM does not say (its
         switch does not answer, or says it has none). What it says is what the status says from then on, where that has inputs:
@@ -2702,7 +2823,7 @@ class KvmDevice(Device):
         one input): refused where it has shown several, or its switch lists several now; sent only where kvmd itself says it has
         no switch (_switch_said), never where the read did not come to kvmd's word (a 502 while kvmd restarts, no answer, a
         proxy's page: a KVM of two inputs had keys sent as for one input on the computer on screen. The review of Z2, M1).
-        The read has a short wait of its own (INPUT_READ_WAIT): no answer within it is no word."""
+        The read has a short wait of its own (INPUT_READ_WAIT): no answer within it is no word. `refused`: the refusal's words."""
         # Retired while it is read, or as its answer came (the tile edited or removed, the wall locked): nothing went out, and
         # that is what is said, not "it may have been done" (RETIRED: the outside review 6.2 third re-check, MEDIUM 4).
         unsent = "it was being changed meanwhile"
@@ -2710,14 +2831,14 @@ class KvmDevice(Device):
             switch = await self._switch_said(urgent=True, timeout=INPUT_READ_WAITS, within=INPUT_READ_WAIT, extensions={ANSWERED_WITHIN: INPUT_READ_WAIT})
         except KvmError as ex:
             if ex is RETIRED or self._closed:
-                raise input_refused(self.spec.name, asked, None, unsent) from None
+                raise refused(self.spec.name, asked, None, unsent) from None
             if self._status is not None and self._status.get("ports"):
                 self._status = {**self._status, "ports": None}
             if asked == ONE_INPUT and self._shown_several:
                 raise one_input_refused(self.spec.name) from None
-            raise input_refused(self.spec.name, asked, None, f"its switch did not answer: {ex.message}") from None
+            raise refused(self.spec.name, asked, None, f"its switch did not answer: {ex.message}") from None
         if self._closed:
-            raise input_refused(self.spec.name, asked, None, unsent)
+            raise refused(self.spec.name, asked, None, unsent)
         ports = _ports_from(switch)
         if _inputs_listed(switch) >= 2:
             self._saw_several()
@@ -2732,7 +2853,23 @@ class KvmDevice(Device):
             return
         if ports is None or ports["active"] != asked:
             why = "it does not say which of its inputs is on screen" if _inputs_listed(switch) >= 2 else "it says it has no inputs to choose from"
-            raise input_refused(self.spec.name, asked, None if ports is None else ports["active"], why)
+            raise refused(self.spec.name, asked, None if ports is None else ports["active"], why)
+
+    async def _computer_shown(self) -> Callable[[], Awaitable[None]] | None:
+        """For an image that is to be connected to the computer on screen: what asks, right before it goes, whether that is still
+        the one of now. None for a KVM that has shown one input only."""
+        if not self._shown_several:
+            return None
+        why = "it does not say which of its inputs is on screen"
+        try:
+            ports = _ports_from(await self._switch_said(urgent=True, timeout=INPUT_READ_WAITS, within=INPUT_READ_WAIT, extensions={ANSWERED_WITHIN: INPUT_READ_WAIT}))
+        except KvmError as ex:
+            if ex is RETIRED or self._closed:
+                raise
+            ports, why = None, f"its switch did not answer: {ex.message}"
+        if ports is None:
+            raise image_refused(self.spec.name, 0, None, why)
+        return functools.partial(self._input_still, ports["active"], image_refused)
 
     def takes_over(self, retired: Device) -> None:
         # Which family the KVM is, as the client before found it (the same device at the same address), where this one
@@ -3096,7 +3233,9 @@ class KvmDevice(Device):
         `within`: the time for the whole exchange (see `bounded`); left out, what the request's own waits add up to.
 
         `ready`: awaited before each attempt, after its signing in (which may take a while), right before it goes: it raises
-        where the request is not to go after all (keys for a computer no longer on screen: _input_still).
+        where the request is not to go after all (keys for a computer no longer on screen: _input_still). With `alone` it is
+        awaited once the connection made for the request is there: neither the wait for one nor a KVM far off, whose every
+        new one takes a second, comes between what it reads and the request.
 
         `alone`: on a connection made for it, and closed after it. One of those kept may be ended by the KVM in the very moment
         the request goes out on it, and then nobody can say whether it arrived: for what is not to be said "may have been done"
@@ -3117,7 +3256,7 @@ class KvmDevice(Device):
             REQUEST_OUT.set(False)
             token = self._token or await self._login()
             client = await self._http()
-            if ready is not None:
+            if ready is not None and not alone:
                 await ready()  # (its own requests may sign in anew: their session is the one this goes on)
                 read_at = time.monotonic()  # (what it said holds for KEYS_AFTER_READ: SENT_BY)
                 REQUEST_OUT.set(False)  # (its own requests went out; this one has not, whatever comes next)
@@ -3126,7 +3265,7 @@ class KvmDevice(Device):
             went: _HowItWent | None = None
             try:
                 request = client.build_request(method, path, headers={"Cookie": f"auth_token={token}"}, **kwargs)
-                if ready is not None:
+                if ready is not None and not alone:
                     request.extensions[SENT_BY] = read_at + KEYS_AFTER_READ
                 went = _HowItWent(request) if method == "GET" else None
                 if still is not None and not still():
@@ -3136,7 +3275,7 @@ class KvmDevice(Device):
                 REQUEST_OUT.set(True)
                 sent_at = time.monotonic()
                 if alone:
-                    resp = await self._send_alone(request, _GoesOut(request, still), limit, within)
+                    resp = await self._send_alone(request, _GoesOut(request, still, ready), limit, within)
                 else:
                     resp = await self._send(client, request, limit, within)
             except _TooLate:
@@ -3564,7 +3703,9 @@ class KvmDevice(Device):
         """The KVM's own H.264 line (stock PiKVM's media WebSocket), signed in. KvmError `no_media` where it has none."""
         if self._glinet is None:
             await self._learn_family()  # (the line for events, held beside it by `hold_stream`, is to know where its session may go)
-        return await self._line("/api/media/ws", MOST_UNIT, KvmError("no_media", "The KVM has no H.264 line", 404))
+        ws = await self._line("/api/media/ws", MOST_UNIT, KvmError("no_media", "The KVM has no H.264 line", 404))
+        self._media_waits = MEDIA_WAITS
+        return ws
 
     async def input_line(self) -> ClientConnection:
         """The KVM's WebSocket for keys and the mouse, signed in, and not holding its streamer (`stream=0`): that is the picture's business."""
@@ -3614,6 +3755,11 @@ class KvmDevice(Device):
                             self._token = None
                         continue
                     raise KvmError("auth_failed", "Device keeps rejecting the session") from None
+                if refused.code == "no_media" and status in (500, 502, 503, 504) and self._media_waits:
+                    # Its web server's word while kvmd starts behind it; and, for good, where the media service does not run. So only
+                    # one that had the line is waited for, and not for ever: until then nobody gets a picture.
+                    self._media_waits = max(0, self._media_waits - (1 if status == 500 else MEDIA_WAIT_OF_ITS_OWN))
+                    raise KvmError("no_stream", f"The KVM's H.264 line is not there again yet (HTTP {status})", 503) from None
                 raise KvmError(refused.code, f"{refused.message} (HTTP {status})", refused.status) from None
             except TimeoutError as ex:
                 raise self._failed(KvmError("timeout", "Device did not respond in time", 504)) from ex
@@ -3624,7 +3770,7 @@ class KvmDevice(Device):
 
     # --- actions ------------------------------------------------------------
 
-    async def act(self, action: str, *, mac: str = "", keys: str = "", text: str = "", port: int = 0, still: Callable[[], bool] | None = None) -> None:
+    async def act(self, action: str, *, mac: str = "", keys: str = "", text: str = "", port: int = 0, still: Callable[[], bool] | None = None, if_off: bool = False) -> None:
         """Run one of ACTIONS, or:
 
         'wol'   wake `mac` from the device's network
@@ -3632,6 +3778,9 @@ class KvmDevice(Device):
         'text'  type `text` on the connected computer
         'port'  show input `port` (counted from 0) of a multi-port KVM
         'fingerbot_power', 'fingerbot_power_long'  the power button, pressed or held by a Fingerbot (FINGERBOT_PRESSES)
+
+        `if_off`: whoever asks (`media_restart`) knows the machine to be off, and wants its power button pressed only so. NotOff
+        where the board says anything else by now.
         """
         if action in FINGERBOT_PRESSES:
             await self._fingerbot_press(action, still)
@@ -3675,6 +3824,33 @@ class KvmDevice(Device):
         else:
             raise KvmError("invalid", "This KVM cannot do that", 422)
         before: bool | None = None  # whether the computer was on before a power button was pressed (None: not known)
+
+        async def off_and_free() -> None:
+            """What the board says now, for a press of `if_off`: as the press is asked for, and again right before it goes."""
+            nonlocal before
+            try:
+                before, busy = await self._board_now(ask=True, disk=if_off)
+            except KvmError:  # (taken away meanwhile: the press itself is refused for that below, as it was before)
+                before, busy = None, False
+            if busy:
+                raise board_is_busy()
+            if if_off and before is not False:
+                raise NotOff(before)
+
+        async def still_free() -> None:
+            """For a reset, right before it goes: that nobody presses a button by now. The screen was read since the board was, and a
+            connection made, which takes seconds. (`before` stays as it was judged beside the picture.) A board that says nothing
+            within RESET_BEFORE_WITHIN holds the reset up no longer: what it said last on its line counts then."""
+            looking = asyncio.ensure_future(self._board_now(ask=True))
+            looking.add_done_callback(_looked_at)  # (one still under way goes on by itself: see `bounded`)
+            await asyncio.wait({looking}, timeout=RESET_BEFORE_WITHIN)
+            if looking.done() and not looking.cancelled() and looking.exception() is None:
+                busy = looking.result()[1]
+            else:
+                busy = flag(_dig(self._board_heard(), "busy")) is True
+            if busy:
+                raise board_is_busy()
+
         if action in HELD and (left := self._fingerbot_turn.held()) > 0:
             # (Two power buttons of one machine: pressed together, the one undoes the other.)
             raise KvmError("busy", f"Its Fingerbot may still be pressing the power button: its last press got no clear answer. Try again in {int(left) + 1} seconds.", 409)
@@ -3682,21 +3858,22 @@ class KvmDevice(Device):
             PRESS_SENT.set(False)  # (until its click goes out: see REQUEST_OUT)
             self._board_not_now()
             extra = {"timeout": httpx.Timeout(BOARD_ANSWER, connect=WAITS.connect)}
-            try:
-                before, busy = await self._board_now(ask=True)
-            except KvmError:  # (taken away meanwhile: the press itself is refused for that below, as it was before)
-                before, busy = None, False
-            if busy:
-                raise KvmError("busy", "The KVM's power board is pressing a button at this moment (from its own page, or another program). Wait for it to finish.", 409)
-            before = power_known(before, self._status)  # (a light that is not wired up is no witness of what a press does)
+            await off_and_free()
+            if not if_off:
+                before = power_known(before, flag(_dig(self._status, "video", "signal")))  # (a light that is not wired up is no witness of what a press does)
         screen = await self._screen_before() if action == "atx_reset" else None  # (what a reset is judged by: RESET_SHARE)
         asked = INPUT_ASKED.get() if action in KEYBOARD_ACTIONS else None
-        ready = None if asked is None else functools.partial(self._input_still, asked)
+        ready: Callable[[], Awaitable[None]] | None = None
+        if if_off:
+            ready = off_and_free
+        elif action == "atx_reset":
+            ready = still_free
+        elif asked is not None:
+            ready = functools.partial(self._input_still, asked)
         try:
             resp = await self._request("POST", path, urgent=True, params=params, still=still, ready=ready, alone=action in HELD, **extra)
         except asyncio.CancelledError:
             if action in HELD and REQUEST_OUT.get():
-                PRESS_SENT.set(True)
                 self._board_may_be_pressing(action)  # (qKVM stopping, or its listeners reopened: cut off while the click was on its way)
             raise
         except KvmError as ex:
@@ -3719,6 +3896,9 @@ class KvmDevice(Device):
                 if ex.code == "dropped":
                     raise KvmError("dropped", "The KVM's answer to the press broke off. It may have pressed: look at the machine before pressing again.") from None
             raise
+        finally:
+            if action in HELD and REQUEST_OUT.get():
+                PRESS_SENT.set(True)  # (whatever came of it: from now on nobody says that nothing went out)
         if resp.status_code != 200 and action in HELD and not 400 <= resp.status_code < 500:
             # Neither its yes nor a no: its web server's 502, 503 or 504 while kvmd restarts, or kvmd's own 500, after the board
             # may have been told. Whether it pressed is not known, and a press is not offered again on the strength of it.
@@ -3743,7 +3923,7 @@ class KvmDevice(Device):
                 self._status["ports"]["active"] = port
             self._status_at = 0.0
 
-    async def _board_now(self, ask: bool = False, since: int | None = None) -> tuple[bool | None, bool]:
+    async def _board_now(self, ask: bool = False, since: int | None = None, disk: bool = False) -> tuple[bool | None, bool]:
         """What the KVM's power board says at this moment: whether the computer is on (None: it does not say), and whether
         it is pressing a button. From the keepalive's line where that says the board is there (see `_board_heard`); asked
         otherwise, and a second time where the first answer said there is no board: a Comet's board says so to whoever asks
@@ -3758,14 +3938,21 @@ class KvmDevice(Device):
         `since`: the count of the board's words on the line (`_board_words`) at the click. What the line said before is from
         before the press (the Comet's reading of its board may be a second and a quarter old), and is no witness of what
         the press did: the board is asked until the line has said something since.
+
+        `disk`: a lit disk light is a computer that is on (`power_or_disk_said`).
         """
+        said, busy = await self._board_says(ask, since)
+        return power_or_disk_said(said) if disk else power_said(said), busy
+
+    async def _board_says(self, ask: bool = False, since: int | None = None) -> tuple[dict[str, Any] | None, bool]:
+        """`_board_now`, with all that the board said (None: nothing) in place of what that says of the computer's power."""
         heard = self._board_heard()
         if heard is not None and flag(heard.get("enabled")) is not True:
             heard = None  # (a "no board" on the line: asked, as above)
         if heard is not None and since is not None and self._board_words == since:
             heard = None
         if heard is not None and not ask:
-            return power_said(heard), flag(heard.get("busy")) is True
+            return heard, flag(heard.get("busy")) is True
         heard_busy = heard is not None and flag(heard.get("busy")) is True
         for _ in range(2):
             try:
@@ -3774,10 +3961,10 @@ class KvmDevice(Device):
                 if ex is RETIRED or self._closed:
                     raise RETIRED.with_traceback(None) from None
                 break
-            if flag(_dig(atx, "enabled")) is True:
-                return power_said(atx), heard_busy or flag(_dig(atx, "busy")) is True
+            if isinstance(atx, dict) and flag(atx.get("enabled")) is True:
+                return atx, heard_busy or flag(atx.get("busy")) is True
         if heard is not None:
-            return power_said(heard), heard_busy
+            return heard, heard_busy
         return None, False
 
     def _board_not_now(self) -> None:
@@ -3797,12 +3984,13 @@ class KvmDevice(Device):
         press that must change the computer's power, until the board shows the change, SEEN_WITHIN at the most. Where it
         does not, the press was made all the same, and NotSeen says what was seen instead. `words`: how many words the board
         had said on its line when the click was answered (see `_board_now`). A reset: until its screen is seen to change from
-        `screen`, as it was just before the press (see RESET_SHARE)."""
+        `screen`, as it was just before the press (see RESET_SHARE); None: not known, and said so (NOT_LOOKED_AT)."""
         await asyncio.sleep(HELD[action])
         self._status_at = 0.0  # what the tile says may be out of date now
         if action == "atx_reset":
-            if screen is not None:
-                await self._restart_seen(screen)
+            if screen is None:
+                raise NotSeen(NOT_LOOKED_AT)
+            await self._restart_seen(screen)
             return
         changes: dict[tuple[str, bool | None], bool] = {("atx_power", False): True, ("atx_power_long", True): False}
         wanted = changes.get((action, before))
@@ -3836,7 +4024,8 @@ class KvmDevice(Device):
             if time.monotonic() >= deadline:
                 if not said:
                     raise NotSeen(f"{pressed}; its board has not said since")
-                raise NotSeen("pressed, but the computer is still off" if wanted else "held, but the computer is still on")
+                # (Not "still off": a light that is not wired stays out while the machine starts, and a second press would shut it down.)
+                raise NotSeen("pressed, but its power light stays out" if wanted else "held, but the computer is still on")
             if looking is None:
                 left = min(SEEN_EVERY, max(0.0, deadline - time.monotonic()))
                 if self._board_heard() is None:  # (no line held: asked again in a moment)
@@ -3937,9 +4126,9 @@ class KvmDevice(Device):
         """After a reset was let go: done once the screen is seen to change from `before` (`restarted`), SEEN_WITHIN at the
         most, looked at every RESET_LOOK_EVERY. Not seen: NotSeen, which says it was pressed and the restart not seen (a
         machine may keep its picture a while through a restart), never that it was not done. Where `before`'s picture cannot
-        be read (no video worker here), nothing is looked for. On a KVM of several inputs a change is the restart only where
-        its switch, read after the screen, says the input of `before` is on screen still: else NotSeen says why it was not;
-        and SeenOnInput says whose screen it was."""
+        be read (no video worker here, or none up in time), nothing is looked for, and NotSeen says so. On a KVM of several
+        inputs a change is the restart only where its switch, read after the screen, says the input of `before` is on screen
+        still: else NotSeen says why it was not; and SeenOnInput says whose screen it was."""
         from .video import VideoSession
 
         deadline = time.monotonic() + SEEN_WITHIN
@@ -3948,14 +4137,14 @@ class KvmDevice(Device):
             reference: bytes | None = None
             if before.picture is not None:
                 # (Its worker starts with the first picture, which may take seconds where none ran before: within the time
-                # a reset is looked for, or nothing is looked for.)
+                # a reset is looked for, or nothing is looked for: 2.6 to 5.6 s on a loaded Windows.)
                 session = VideoSession()
                 reading = asyncio.ensure_future(asyncio.to_thread(squares_of, before.picture, session))
                 reading.add_done_callback(_looked_at)
                 await asyncio.wait({reading}, timeout=max(0.0, deadline - time.monotonic()))
                 reference = reading.result() if reading.done() and not reading.cancelled() and reading.exception() is None else None
                 if reference is None:
-                    return
+                    raise NotSeen(NOT_LOOKED_AT)
             decoder = session
 
             async def look() -> bool | str:
@@ -4016,8 +4205,11 @@ class KvmDevice(Device):
                 await asyncio.sleep(max(0.0, min(began + RESET_LOOK_EVERY - time.monotonic(), left)))
         finally:
             if session is not None:
-                # (Its worker ended in a thread, not waited for: a look still under way gets no picture read, and says so.)
-                asyncio.get_running_loop().run_in_executor(None, session.close)
+                # (Its worker ended in a thread, not waited for: a look still under way gets no picture read, and says so. Where
+                # no thread can be started the first to come free ends it, and what is said of the press stays as it is: a reset
+                # that was pressed was answered as gone wrong, and stood in no log.)
+                with contextlib.suppress(RuntimeError, MemoryError):
+                    asyncio.get_running_loop().run_in_executor(None, session.close)
 
     # --- a Fingerbot paired with the KVM (see FINGERBOT_PRESSES) -------------------------------------------------
 
@@ -4354,9 +4546,12 @@ class KvmDevice(Device):
             "space": {"free": free, "size": size} if free is not None and size is not None else None,
         }  # fmt: skip
 
-    async def _msd_post(self, path: str, params: dict[str, str], what: str, still: Callable[[], bool] | None) -> None:
-        """One of kvmd's changes of its drive or storage, sent once (`what`, for the words of a refusal)."""
-        resp = await self._request("POST", path, urgent=True, params=params, still=still)
+    async def _msd_post(
+        self, path: str, params: dict[str, str], what: str, still: Callable[[], bool] | None, ready: Callable[[], Awaitable[None]] | None = None
+    ) -> None:
+        """One of kvmd's changes of its drive or storage, sent once (`what`, for the words of a refusal; `ready`: as `_request` has
+        it, on a connection made for the change)."""
+        resp = await self._request("POST", path, urgent=True, params=params, still=still, ready=ready, alone=ready is not None)
         if resp.status_code == 200:
             return
         try:
@@ -4372,6 +4567,7 @@ class KvmDevice(Device):
             raise KvmError("invalid", "A kvmd KVM takes an image as a CD-ROM drive (read-only) or as a USB flash drive", 422)
         if self._msd_name(image) is None:
             raise KvmError("invalid", "That is not an image of the KVM's that qKVM lists", 422)
+        shown = await self._computer_shown()  # (first of all: the computer it is for is the one on screen as it was asked)
         state = await self._msd_asked(urgent=True)
         if (against := self._msd_stands_against(state)) is not None:
             raise against
@@ -4388,8 +4584,8 @@ class KvmDevice(Device):
                 return "It was mounted so already."
             raise KvmError("changed", f"{now['name']} is mounted on it now: unmount it first.", 409)
         # (CD-ROM: always read-only, `rw` ignored by kvmd; a USB flash drive read-only unless chosen.)
-        await self._msd_post("/api/msd/set_params", {"image": image, "cdrom": "1" if drive == "cd" else "0", "rw": "1" if writable else "0"}, "choose the image", still)
-        await self._msd_post("/api/msd/set_connected", {"connected": "1"}, "connect its drive", still)
+        await self._msd_post("/api/msd/set_params", {"image": image, "cdrom": "1" if drive == "cd" else "0", "rw": "1" if writable else "0"}, "choose the image", still, shown)
+        await self._msd_post("/api/msd/set_connected", {"connected": "1"}, "connect its drive", still, shown)
         MEDIA_NOTES.mounted_by(self._media_key, image, by)
         self._status_at = 0.0
         await self._msd_asked(urgent=True)
@@ -4410,31 +4606,44 @@ class KvmDevice(Device):
         if "reset" not in self.abilities():
             raise KvmError("invalid", "This KVM has no power board to restart the machine with", 422)
         # (Its power button only where it is known to be off: a running machine would be shut down by it.)
-        on = power_known((await self._board_now(ask=True))[0], self._status)
-        action = "atx_power" if on is False else "atx_reset"
-        said = "It was off, and was switched on with its power button" if action == "atx_power" else "It was restarted with its reset button"
+        # Its picture is asked for now, as the last look may be from before the mount: a screen that woke since is a machine that
+        # runs. (Not of a KVM with several inputs, whose board may be wired to another computer than the one on screen: that one is
+        # never known there to be off.)
+        picture: bool | None = None
+        if not self.several_inputs():
+            with contextlib.suppress(KvmError):  # (no answer: not known. What stands in the way of the press as well, `act` says)
+                picture = picture_said(await self._get_result("/api/streamer", urgent=True, vital=False))
+        board, _ = await self._board_says(ask=True)
+        on = power_known(power_or_disk_said(board), picture, self._light)
         PRESS_SEEN.set(False)
         try:
-            await self.act(action, still=still)
+            try:
+                await self.act("atx_power" if on is False else "atx_reset", still=still, if_off=on is False)
+            except NotOff as now:  # (switched on between the two questions, or no longer said to be off: nothing was pressed yet)
+                on = now.on
+                await self.act("atx_reset", still=still)
         except AlreadySo as so:
             # (Not seen to come on, or to restart, or seen on a KVM of several inputs, `_let_go`: as it is said there.)
             return restart_pressed(so, on, "KVM")
         if not PRESS_SEEN.get():
             return restart_pressed(NOT_LOOKED_AT, on, "KVM")
+        said = "Its power light was out, and came on after its power button was pressed" if on is False else "It was restarted with its reset button"
         return f"{said}: pick the KVM's drive in its boot menu where it does not start from it by itself."
 
     async def media_unmount(self, image: str, *, still: Callable[[], bool] | None = None) -> str | None:
-        state = await self._msd_asked(urgent=True)
-        if flag(state.get("enabled")) is not True:
-            raise KvmError("no_virtual_media", "The KVM's own drive is switched off in its own settings", 404)
-        now = self.media_now()
-        if now is None:
-            raise AlreadySo("nothing was mounted")
-        if now["image"] != image:
-            raise KvmError("changed", f"{now['name']} is mounted on it now, and not {image}: nothing was taken out. Look at it again.", 409)
-        if flag(state.get("busy")) is True:
-            raise KvmError("busy", "The KVM's drive is busy with something else (an upload, or its own page): try again in a moment", 409)
-        await self._msd_post("/api/msd/set_connected", {"connected": "0"}, "disconnect its drive", still)
+        async def in_its_drive() -> None:
+            state = await self._msd_asked(urgent=True)
+            if flag(state.get("enabled")) is not True:
+                raise KvmError("no_virtual_media", "The KVM's own drive is switched off in its own settings", 404)
+            now = self.media_now()
+            if now is None:
+                raise AlreadySo("nothing was mounted")
+            if now["image"] != image:
+                raise KvmError("changed", f"{now['name']} is mounted on it now, and not {image}: nothing was taken out. Look at it again.", 409)
+            if flag(state.get("busy")) is True:
+                raise KvmError("busy", "The KVM's drive is busy with something else (an upload, or its own page): try again in a moment", 409)
+
+        await self._msd_post("/api/msd/set_connected", {"connected": "0"}, "disconnect its drive", still, in_its_drive)
         MEDIA_NOTES.mounted.pop(self._media_key, None)
         self._status_at = 0.0
         await self._msd_asked(urgent=True)
@@ -4683,13 +4892,10 @@ class KvmDevice(Device):
             return_exceptions=True,
         )
         source = _dig(streamer, "streamer", "source")
-        signal = _dig(streamer, "streamer", "hdmi", "signal")  # GLKVM only
-        if signal is None:
-            signal = _dig(source, "online")  # None while the streamer is stopped
+        signal = picture_said(streamer)
         health = _dig(info, "health") or _dig(info, "hw", "health")  # GLKVM / stock PiKVM
         width = number(_dig(source, "resolution", "width"), 1, 100_000)
         self._source_width = width if isinstance(width, int) else None
-        signal = flag(signal)
         # The power board, and what it says of the computer: only from an answer in which it says it is there. One that
         # says it is not, or that did not come, from a KVM whose board was there a moment ago leaves the buttons where
         # they are and keeps what the board said last of the computer, for a while (a Comet's board says "none" and
@@ -4724,6 +4930,9 @@ class KvmDevice(Device):
             keyboard = mouse = None
         has_ports = isinstance(ports, dict)
         self._shown_several = self._shown_several or has_ports
+        # (What this look heard, not what is kept of the board. Never by the picture of a KVM of several inputs, whose board may be
+        # wired to another computer than the one on screen.)
+        self._light.seen(power_said(atx) if board else None, None if self.several_inputs() else signal, now)
         if self._glinet is False:
             about = _stock_about(info)  # (stock kvmd says what it is in /api/info, which is read anyway)
         if isinstance(hid, dict):

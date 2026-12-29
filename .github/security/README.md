@@ -60,7 +60,7 @@ The composite action in this directory also tests the archived image's health un
 release commit, including integrations that the Tests workflow otherwise allows
 to fail. Missing jobs, failed steps, mismatched commits and run identifiers are
 rejected. The release workflow also rejects evidence collected across different
-run attempts and waits up to 330 minutes within a 345-minute job timeout.
+run attempts and waits up to 350 minutes within a 360-minute job timeout.
 
 `check-required-ci.py --on-main` decides whether the release commit is on
 `main` from GitHub's answers for the branch and for the comparison of the two;

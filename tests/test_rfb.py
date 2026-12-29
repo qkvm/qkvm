@@ -311,7 +311,7 @@ def test_a_server_that_pushes_frames_unasked_is_read_and_its_frames_let_go_of_wh
         serving = asyncio.create_task(client.serve())
         try:
             async with asyncio.timeout(10):
-                while server.state.updates_sent < 20:
+                while server.state.updates_sent < 20 or not client.stale:  # (read here, too: all 20 can be out before that begins)
                     await asyncio.sleep(0.02)
             assert client.frames == 0 and client.stale and not any(client.rgb)  # nothing drawn, nothing decoded
             assert not serving.done()

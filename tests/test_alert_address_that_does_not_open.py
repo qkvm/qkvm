@@ -14,7 +14,7 @@ import pytest
 
 from qkvm import alerts, kvm, update, vault
 from tests.fake_kvm import FakeKvm
-from tests.test_alerts import Inbox
+from tests.test_alerts import Inbox, baseline
 from tests.test_wall import add, snap, wait_until, wall
 
 
@@ -49,7 +49,7 @@ def test_an_alert_that_goes_nowhere_because_its_address_does_not_open_is_said(tm
             assert admin.put("/api/v1/alerts", json={"enabled": True, "webhook": inbox.url}).status_code == 200
             assert admin.post("/api/v1/alerts/test").status_code == 200 and inbox.titles() == ["Test alert from qKVM"]
             assert admin.get(snap(device)).status_code == 200
-            time.sleep(0.6)  # (the two looks after which the watcher knows what is normal)
+            baseline(admin)
 
             first = admin.core.store.destinations[0]  # type: ignore[attr-defined]  # (where 0.4.0 keeps the address: the first destination)
             first.secret = {"nonce": "!", "data": first.secret["data"]}

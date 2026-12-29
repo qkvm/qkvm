@@ -78,9 +78,13 @@ def request_for(url: str, form: str, alert: Alert) -> destinations.Post:
     return sent
 
 
-def baseline() -> None:
-    """Give the watcher time for the two looks after which it knows what "normal" is for each KVM."""
-    time.sleep(0.6)
+def baseline(admin: Any) -> None:
+    """Wait until the watcher knows each KVM of the wall as online, which takes it two looks: what it knows first is no news.
+
+    (Six tenths of a second were given it. On a slow computer the signal went before the second look: "no signal" was the
+    first thing known, and the alert the test waited for never came.)"""
+    known = admin.core.watcher.state
+    wait_until(lambda: all(known(each.id) == "online" for each in admin.core.store.devices), "the watcher never knew what is normal", timeout=30)
 
 
 def test_a_change_counts_once_it_has_settled() -> None:
@@ -199,7 +203,7 @@ def test_alerts_are_posted_when_a_kvm_changes(tmp_path: Path, inbox: Inbox) -> N
             assert admin.post("/api/v1/alerts/test").status_code == 200
             assert inbox.titles() == ["Test alert from qKVM"]
             assert admin.get(snap(device)).status_code == 200
-            baseline()
+            baseline(admin)
 
             fake.state.signal = False
             wait_until(lambda: "Build server has no video signal" in inbox.titles(), "no alert for the lost signal")
@@ -244,18 +248,18 @@ def test_a_stock_pikvm_whose_streamer_stops_while_nobody_watches_keeps_what_it_l
                 return now[device]["state"], now[shown]["state"]
 
             wait_until(lambda: states() == ("online", "online"), "they never answered a look")
-            baseline()
+            baseline(admin)
             dark.state.signal = False
             wait_until(lambda: inbox.titles() == ["Dark has no video signal"], f"no alert for the lost signal: {inbox.titles()}")
             for _ in range(3):  # (nobody watches, and somebody looks again: three times)
                 watched(False)
                 looked(4)
                 assert states() == ("no_signal", "online")
-                baseline()
+                time.sleep(0.6)  # (time for an alert that is not to come)
                 watched(True)
                 looked(4)
                 assert states() == ("no_signal", "online")
-            baseline()
+            time.sleep(0.6)
             assert inbox.titles() == ["Dark has no video signal"]
             assert admin.get("/api/v1/status").json()[device]["video"]["signal"] is False  # (said again while it is watched)
     finally:
@@ -276,7 +280,7 @@ def test_only_the_wanted_kinds_and_only_admins(tmp_path: Path, inbox: Inbox) -> 
 
             settings = {"enabled": True, "webhook": inbox.url, "no_signal": False}
             assert admin.put("/api/v1/alerts", json=settings).json()["no_signal"] is False
-            baseline()
+            baseline(admin)
             fake.state.signal = False
             fake.state.password = "changed on the device"
             fake.state.tokens.clear()
@@ -311,7 +315,7 @@ def test_with_alerts_on_the_kvms_stay_watched_after_signing_out(tmp_path: Path, 
             assert admin.get("/api/v1/wall").status_code == 401
             assert admin.core.vault.unlocked is True  # type: ignore[attr-defined]
             wait_until(lambda: len(admin.core.sessions) == 0, "still signed in")  # type: ignore[attr-defined]
-            baseline()
+            baseline(admin)
             fake.state.signal = False
             wait_until(lambda: "NAS has no video signal" in inbox.titles(), "nobody was watching", timeout=20)
         with wall(tmp_path / "other", locked_start=True) as admin:  # without alerts, and started locked: signing out locks everything
@@ -354,7 +358,7 @@ def test_a_muted_kvm_and_a_pause_keep_quiet_and_what_is_still_wrong_is_told_afte
             assert admin.get("/api/v1/wall").json()["devices"][0]["alerts"] is False
             for device in (bench, build):
                 assert admin.get(snap(device)).status_code == 200
-            baseline()
+            baseline(admin)
 
             quiet.state.signal = loud.state.signal = False
             wait_until(lambda: "Build server has no video signal" in inbox.titles(), "no alert for the lost signal")

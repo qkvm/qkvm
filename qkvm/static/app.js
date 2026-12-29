@@ -166,8 +166,9 @@ const SETUP_PATIENCE = 240000;  // ms
 // the usual 30 s on a real one: the wall added it while the page said it took too long, and it was added again).
 const ADD_PATIENCE = 180000;  // ms
 const CODE_PATIENCE = 60000;  // ms: a KVM's two-factor code (it is asked whether it is there first, and may take its time to say no)
-// Find KVMs asks every address of a network, 64 at once, and most of them answer nothing: each 64 take four seconds, and a
-// tailnet's machines come on top (a real one took 40 s: the wall found 15 KVMs, and the page had said it took too long).
+// Find KVMs asks every address of a network, 64 at once, and most of them answer nothing: each 64 take four seconds (1,024, the
+// most one search asks, 65 in all), and a tailnet's machines come on top (a real one took 40 s: the wall found 15 KVMs, and the
+// page had said it took too long). The wall ends every search after 150 s (Looking.LONGEST), and what it found then is waited for.
 const FIND_PATIENCE = 180000;  // ms
 
 // The words the wall shows for a state, a device's trouble or a kind of device, what a tile can be asked
@@ -226,27 +227,51 @@ async function api(method, path, body, patience = 30000) {
 const TOAST_ICONS = { ok: 'check', error: 'alert', info: 'info' };
 
 function toast(message, kind = 'info') {
+  const el = h('div', { class: `toast ${kind}` }, icon(TOAST_ICONS[kind] || 'info'), h('span', {}, message));
+  // A click takes it away; not one that ends marking its words, to copy them.
+  el.addEventListener('click', () => { if (getSelection().isCollapsed) toastLeaves(el); });
+  showToast(el);
+  // Long enough to read: errors stay longer, and so does a longer sentence.
+  setTimeout(() => toastLeaves(el), Math.min(12000, Math.max(kind === 'error' ? 8000 : 4000, message.length * 70)));
+}
+
+function toastLeaves(el) {
+  if (el.classList.contains('leaving')) return;
+  el.classList.add('leaving');  // plays the exit animation
+  setTimeout(() => el.remove(), 300);
+}
+
+// The button pressed last, by a click or a key. What is said of it stands at the window's lower edge, and at the upper one
+// where it would lie over that button: it is mostly the one to press again.
+let pressed = null;
+document.addEventListener('click', event => { pressed = event.target.closest?.('button') || pressed; }, true);
+
+function showToast(el) {
   const box = $('#toasts');
   // Modal dialogs sit above the page, so the toasts have to live inside the topmost one.
   const host = [...document.querySelectorAll('dialog[open]')].pop() || document.body;
   if (box.parentElement !== host) host.append(box);
-  const el = h('div', { class: `toast ${kind}` }, icon(TOAST_ICONS[kind] || 'info'), h('span', {}, message));
   box.append(el);
-  // Long enough to read: errors stay longer, and so does a longer sentence.
-  const stay = Math.min(12000, Math.max(kind === 'error' ? 8000 : 4000, message.length * 70));
-  setTimeout(() => {
-    el.classList.add('leaving');  // plays the exit animation
-    setTimeout(() => el.remove(), 300);
-  }, stay);
+  box.classList.remove('up');
+  const [a, b] = [box, pressed?.isConnected ? pressed : null].map(each => each?.getBoundingClientRect());
+  if (b?.width && a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom) box.classList.add('up');
 }
+
+// Escape takes what was said away as well. An error goes first, and nothing else by that press: it can lie over a box with
+// words in it that Escape would close. The rest goes along with whatever Escape does.
+window.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || event.isComposing || focus?.control?.on) return;  // (the key is the machine's while keyboard and mouse are held)
+  const said = [...document.querySelectorAll('.toast:not(.working, .leaving)')];
+  said.forEach(toastLeaves);
+  if (!said.some(el => el.classList.contains('error'))) return;
+  event.preventDefault();
+  event.stopImmediatePropagation();
+}, true);
 
 // A notice that stays for as long as something is under way. Returns what takes it away again.
 function working(message) {
-  const box = $('#toasts');
-  const host = [...document.querySelectorAll('dialog[open]')].pop() || document.body;
-  if (box.parentElement !== host) host.append(box);
   const el = h('div', { class: 'toast working', role: 'status' }, h('span', { class: 'spinner' }), h('span', {}, message));
-  box.append(el);
+  showToast(el);
   return () => el.remove();
 }
 
@@ -670,7 +695,7 @@ function handoffSaid(title, text, again) {
     h('p', { role: 'status' }, text),
     h('div', { class: 'actions' },
       h('button', { type: 'button', class: again ? 'link left' : 'primary', onclick: () => { keepHandoff(null); startWall(); } }, 'Go to the wall'),
-      again && h('button', { type: 'button', class: 'primary', onclick: showHandoff }, 'Try again'))));
+      again && h('button', { type: 'button', class: 'primary', onclick: () => showHandoff() }, 'Try again'))));
 }
 
 const HANDOFF_ENDED = ['not_found', 'denied', 'not_offered', 'not_allowed'];
@@ -682,8 +707,8 @@ function handoffRefused(ex) {
 }
 
 // The request, named: when and from where it was made, by a program connected to which address, and as whom it would be signed
-// in. A yes needs the code, typed.
-async function showHandoff() {
+// in. A yes needs the code, typed. `asks`: why it is shown again, { code, message } of what the wall said to the answer before.
+async function showHandoff(asks = null) {
   const id = keptHandoff();
   if (!id) {
     startWall();
@@ -727,8 +752,7 @@ async function showHandoff() {
     } catch (ex) {
       if (shown !== wallRun) return;
       if (ex.code === 'changed' || ex.code === 'password_needed') {  // (signed in as somebody else in another tab by now; or ten minutes ago by now)
-        toast(ex.message, 'error');
-        showHandoff();
+        showHandoff(ex);
       } else if (ex.code === 'unauthorized' || HANDOFF_ENDED.includes(ex.code)) {
         handoffRefused(ex);
       } else if (again && ex.code === 'bad_password') {
@@ -781,6 +805,12 @@ async function showHandoff() {
     if (shown === wallRun && form.isConnected && !submit.disabled) handoffSaid('The program was not signed in', 'This took too long. Begin it again in the program.');
   }, asked.left * 1000);
   code.focus();  // (not the tick: a blank typed on from somewhere else would set it)
+  if (asks) {
+    // At the box it is about, and not over the buttons. (Said now that the page stands: what is there from the start is read out to nobody.)
+    const at = again && asks.code === 'password_needed' ? under : below;
+    at.textContent = asks.message;
+    at.classList.add('error');
+  }
 }
 
 // The word a refused sign-in through the provider came back with, taken out of the address at once. '' for none.
@@ -995,7 +1025,7 @@ async function setupNetwork() {
 }
 
 function setupDevices(settings, wanted) {
-  const finish = h('button', { type: 'button', class: 'primary' }, 'Finish');
+  const finish = h('button', { type: 'button', class: 'left' }, 'Finish');
   finish.addEventListener('click', () => busy(finish, async () => {
     if ($('#auth-card textarea')?.value.trim() && !(await confirmBox({
       title: 'Finish without adding them?',
@@ -1016,8 +1046,7 @@ function setupDevices(settings, wanted) {
     'welcome',
     steps(3),
     h('h2', {}, 'Add your KVMs'),
-    addDevicesForm(() => {}),
-    h('div', { class: 'actions' }, finish),
+    addDevicesForm(() => {}, finish),
   );
 }
 
@@ -1039,7 +1068,7 @@ function networkForm(settings, advanced) {
 
   // Its lines, for whoever lays them out: the first run stacks them (`el`), Settings puts them into cards.
   const listen = [
-    check(local, 'This computer', 'http://127.0.0.1, always on, so you can never lock yourself out.'),
+    check(local, 'This computer', '127.0.0.1, always on, so you can never lock yourself out.'),
     check(ts, tailscale ? `Tailscale: ${tailscale}` : 'Tailscale: not connected on this computer',
       tailscale ? 'Reachable from your other Tailscale devices; Tailscale encrypts the traffic.'
         : 'qKVM starts listening there as soon as Tailscale connects.'),
@@ -1118,7 +1147,9 @@ async function applyNetwork(values) {
 const ASKS_FOR_CODE = 'This KVM asks for a two-factor code';
 const ASKS_FOR_CODE_HINT = 'For a KVM with two-factor login switched on. qKVM then never sends the password alone: somebody types the code from the authenticator app when one is needed.';
 
-function addDevicesForm(onAdded) {
+// `finish`: the first run's button, where the form is its last step. The two buttons are then at the foot of the step, in sight
+// however long the form is, and what became of each address is over them.
+function addDevicesForm(onAdded, finish = null) {
   const addresses = h('textarea', { rows: 4, required: true, spellcheck: false, placeholder: '192.168.1.20\n192.168.1.21' });
   const username = h('input', { type: 'text', value: 'admin', autocomplete: 'off', required: true });
   // new-password: stops the browser from filling in the wall's own password here.
@@ -1160,61 +1191,16 @@ function addDevicesForm(onAdded) {
   const results = h('ul', { class: 'results' });
   const submit = h('button', { type: 'submit', class: 'primary' }, 'Check and add');
 
-  // Looking for KVMs on this computer's own network and among the machines of its tailnet (Tailscale, NetBird).
-  const found = h('div', { class: 'found', hidden: true });
+  // Looking for KVMs on the networks of the computer qKVM runs on and among the machines of its tailnets: a box of its own.
   const find = h('button', { type: 'button' }, icon('search'), 'Find KVMs on my network');
-  find.addEventListener('click', () => busy(find, async () => {
-    let result;
-    try {
-      result = await api('POST', 'api/v1/discover', undefined, FIND_PATIENCE);
-    } catch (ex) {
-      toast(ex.message, 'error');
-      return;
-    }
-    const fresh = result.found.filter(entry => !entry.known);
-    // On the wall, and not where the wall has it any more: found by its certificate at another address.
-    const moved = result.found.filter(entry => entry.moved_from).map(entry => {
-      const row = h('li', {}, h('span', {},
-        `${entry.known_as} is on the wall at ${entry.moved_from}, where it no longer answers. It answers at ${entry.address}.`));
-      row.append(h('button', { type: 'button', onclick: () => relocate(entry, row) }, 'Use this address'));
-      return row;
-    });
-    const picks = fresh.map(entry => {
-      const box = h('input', { type: 'checkbox', checked: true });
-      const row = check(box, entry.name ? `${entry.address} · ${entry.name}` : entry.address, KINDS[entry.kind]);
-      // One KVM that answered at two addresses (on the network, and over the VPN) is one line, with a
-      // choice of which address the wall is to use for it. The nearer one comes first.
-      const others = entry.also || [];
-      const where = others.length > 0 && h('select', { 'aria-label': `Address to use for ${entry.address}` },
-        [entry, ...others].map(one => h('option', { value: one.url }, one.address)));
-      return { entry, box, where, row: where ? h('div', { class: 'pick-twice' }, row, h('span', { class: 'muted' }, 'use'), where) : row };
-    });
-    const twice = picks.some(pick => pick.where);
-    const use = h('button', { type: 'button', class: 'primary' }, 'Put the ticked ones in the list');
-    use.addEventListener('click', () => {
+  find.addEventListener('click', () => findDialog({
+    relocate,
+    use: urls => {
       const list = new Set(addresses.value.split(/[\s,;]+/).filter(Boolean));
-      for (const pick of picks) if (pick.box.checked) list.add(pick.where ? pick.where.value : pick.entry.url);
+      for (const url of urls) list.add(url);
       addresses.value = [...list].join('\n');
-      found.hidden = true;
       password.focus();
-    });
-    const where = result.networks.join(' and ') || 'no network';
-    const already = result.found.length - fresh.length - moved.length;
-    // (Through the filter, as showAuth does: the browser's own replaceChildren writes a false or a list out as text.)
-    found.replaceChildren(...[
-      h('p', { class: 'muted' }, `Asked ${result.scanned} addresses on ${where}. `,
-        fresh.length ? `${fresh.length} KVM${fresh.length === 1 ? '' : 's'} not on the wall yet:` : 'No KVM was found that is not on the wall already.',
-        already ? ` (${already} already on the wall.)` : ''),
-      // A tailnet that is there and could not be asked (its local API said no, its management API took no token): why.
-      (result.notes || []).map(note => h('p', { class: 'muted' }, note)),
-      fresh.length > 0 && h('div', { class: 'picklist' }, picks.map(pick => pick.row)),
-      moved.length > 0 && h('ul', { class: 'results' }, moved),
-      twice && h('p', { class: 'muted' }, 'A KVM that answered at two addresses, on your network and on Tailscale or NetBird, is listed once. Choose which address the wall uses for it.'),
-      result.container && h('p', { class: 'muted' },
-        'qKVM runs in a container, and what it can look through is the network the container is on, which is usually not yours. ',
-        'Type the addresses above instead, or start the container on the network of its host (--network host, on Linux).'),
-      fresh.length > 0 && h('div', { class: 'actions' }, use)].flat().filter(Boolean));
-    found.hidden = false;
+    },
   }));
 
   // A KVM that needs a two-factor code for what was just tried: asked for, and tried `again` with it, once.
@@ -1398,7 +1384,9 @@ function addDevicesForm(onAdded) {
           const row = h('li', {}, h('span', {}));
           row.dataset.url = url;
           results.append(row);
+          row.scrollIntoView({ block: 'nearest' });
           if (!(await (typed.kind === 'proxmox' ? fromProxmox(url, row, typed) : add(url, row, typed, false, false, given)))) failed.push(url);
+          row.scrollIntoView({ block: 'nearest' });  // (it may say more by now, and have buttons)
         }
         addresses.value = failed.join('\n');
         addresses.required = failed.length > 0;
@@ -1407,9 +1395,7 @@ function addDevicesForm(onAdded) {
   },
     field('What to add', what),
     field('Addresses', addresses, addressHint),
-    h('div', { class: 'field' }, h('div', { class: 'actions left' }, find),
-      h('small', {}, 'Looks on the network of the computer qKVM runs on, and among its Tailscale and NetBird machines if it has any. This can take half a minute.')),
-    found,
+    h('div', { class: 'field' }, h('div', { class: 'actions left' }, find)),
     h('div', { class: 'row' },
       field('User name', username, 'A JetKVM and a VNC server have none; it is ignored there. For Proxmox: the API token\'s ID, and its secret as the password.'),
       passwordBox),
@@ -1418,9 +1404,294 @@ function addDevicesForm(onAdded) {
     field('Group', groupName, 'Optional: a rack, a room, a customer. The wall can show one group at a time.'),
     h('p', { class: 'muted' },
       'Each one is contacted to check the login. Its certificate is remembered, so qKVM will refuse to send the password to anything else at that address.'),
-    h('div', { class: 'actions' }, submit),
-    results,
+    finish ? [results, h('div', { class: 'actions foot' }, finish, submit)] : [h('div', { class: 'actions' }, submit), results],
   );
+}
+
+// What the search was last told to look through, for as long as this page is open. It is saved nowhere: a list kept for the
+// wall would be one press for every admin to search a network somebody typed once.
+const findChoice = { ticked: new Map(), typed: '' };
+const FIND_AT_ONCE = 64;  // addresses asked at the same time (discover.AT_ONCE)
+const FIND_SILENT = 4.2;  // seconds one of them that answers nothing takes
+const FIND_TYPING = 200;  // ms after the last key until the wall is asked what a typed network is
+const FIND_END_TRIES = 40;  // times a stop is said again, four a second, while the search it is for is on its way
+const FIND_LOOK_EVERY = 1000;  // ms between two looks at how far it has come
+// No answer that is the wall's own word on the search: whoever stands between (a proxy) gave the request up, or the line was cut.
+const FIND_CUT_OFF = ex => ['timeout', 'network', 'invalid_response'].includes(ex.code) || (ex.code === 'error' && ex.status >= 502);
+
+const inWords = words => (words.length > 1 ? `${words.slice(0, -1).join(', ')} and ${words.at(-1)}` : words[0] || '');
+
+// "Find KVMs on my network": which networks there are, before anybody is asked; how far the search has come; what it found.
+// One box of one size: its first line says what is searched as it is ticked now, with Stop and Search at its right; under it
+// the one part that scrolls (the networks, then what was found), the field for a network that is not among them, a line for
+// what is said, and at its foot the way back to the networks and the button that takes what was found over.
+function findDialog({ use, relocate }) {
+  openDialog('Find KVMs', body => {
+    const dialog = body.closest('dialog');
+    const what = h('p', { class: 'find-what', role: 'status' });
+    const stop = h('button', { type: 'button', disabled: true }, 'Stop');
+    const search = h('button', { type: 'button', class: 'primary', disabled: true }, icon('search'), 'Search');
+    const list = h('div', { class: 'find-list' }, h('p', { class: 'loading' }, h('span', { class: 'spinner' }), 'Looking which networks there are...'));
+    const said = h('p', { class: 'media-said', role: 'status' });
+    const back = h('button', { type: 'button', class: 'left', disabled: true }, 'Networks');
+    const take = h('button', { type: 'button', class: 'primary', disabled: true }, 'Put the ticked ones in the list');
+    const typed = h('input', { type: 'text', value: findChoice.typed, spellcheck: false, autocomplete: 'off', placeholder: '10.0.5.0/24' });
+    const boxes = [];  // [its checkbox, 'networks' or 'tailnets', the word the wall has for it, its name]
+    let may = false;  // (as far as the wall has said)
+    let reckoned = 0;  // how often it was asked: only its last answer counts
+    let picks = [];
+    let running = false;
+    let started = false;  // (by this box, and not only followed by it)
+    let theirs = null;  // the search of another admin's that stands in the way, where one does: Stop ends that one
+
+    const tell = (text, bad = false, working = false) => {
+      said.textContent = text || '';
+      said.classList.toggle('error', Boolean(text) && bad);
+      said.classList.toggle('working', working);
+    };
+    const written = () => typed.value.split(/[\s,;]+/).filter(Boolean);
+
+    const ticked = part => boxes.filter(([box, is]) => is === part && box.checked);
+    const chosen = () => ({ networks: [...ticked('networks').map(([, , word]) => word), ...written()], tailnets: ticked('tailnets').map(([, , word]) => word) });
+    const fit = () => {
+      search.disabled = running || !may;
+      stop.disabled = !running && !theirs;
+      for (const [box] of boxes) box.disabled = running;
+      typed.disabled = running;
+    };
+    const say = (words, can) => {
+      what.textContent = what.title = words;
+      may = can;
+      fit();
+    };
+
+    // What would be searched as it is ticked now, in words, and whether it may be: the wall's to say, and so is the number of its
+    // addresses. (Until it has said so the button can be pressed: the wall refuses a search by the same words.)
+    const reckon = async (wait = 0) => {
+      const turn = ++reckoned;
+      findChoice.typed = typed.value;
+      const { networks, tailnets } = chosen();
+      const machines = inWords(ticked('tailnets').map(([, , , name]) => name));
+      if (!networks.length) {
+        say(tailnets.length ? `Asks the machines of ${machines}.` : 'Nothing is ticked. Tick a network, or type one.', tailnets.length > 0);
+        return;
+      }
+      may = true;
+      fit();
+      if (wait) await sleep(wait);
+      if (turn !== reckoned || !dialog.open) return;
+      let there = null;
+      let no = null;
+      try {
+        there = await api('POST', 'api/v1/discover/count', { networks });
+      } catch (ex) {
+        no = ex;
+      }
+      if (turn !== reckoned || !dialog.open) return;
+      if (no) {
+        say(`${no.message}.`, no.code !== 'invalid');
+        return;
+      }
+      const count = there.addresses;
+      const seconds = Math.ceil(count / FIND_AT_ONCE) * FIND_SILENT;
+      say(`Asks the ${count.toLocaleString('en')} ${count === 1 ? 'address' : 'addresses'} of ${inWords(there.networks)}${machines ? `, and the machines of ${machines}` : ''}. ${
+        seconds < 25 ? 'This takes some seconds.' : seconds < 45 ? 'This can take about half a minute.' : 'This can take about a minute.'}`, true);
+    };
+
+    const choose = h('div', {});
+    const another = h('form', { onsubmit: event => { event.preventDefault(); if (!search.disabled) search.click(); } },
+      field('Another network', typed, 'With its size: 10.0.5.0/24 is 254 addresses. Private networks only; several with a space between them.'));
+    const line = (part, word, on, label, hint) => {
+      const box = h('input', { type: 'checkbox', checked: findChoice.ticked.has(word) ? findChoice.ticked.get(word) : on });
+      box.addEventListener('change', () => { findChoice.ticked.set(word, box.checked); reckon(); });
+      boxes.push([box, part, word, label]);
+      return check(box, label, hint);
+    };
+    const showNetworks = () => {
+      list.replaceChildren(choose);
+      back.disabled = true;
+      take.disabled = true;
+    };
+    const offer = there => {
+      boxes.length = 0;
+      choose.replaceChildren(...[
+        there.left_out && h('p', { class: 'muted' }, there.left_out),
+        h('div', { class: 'lines' },
+          there.networks.map(one => line('networks', one.network, one.main, one.network, [
+            one.name, one.main && 'the main network of the computer qKVM runs on', one.virtual && (one.about ? `virtual (${one.about})` : 'virtual'),
+            one.part_of && `the part of ${one.part_of} around ${one.address}`, one.guessed && `the 254 addresses around ${one.address}, as its size is not known`,
+          ].filter(Boolean).join(', '))),
+          there.tailnets.map(one => line('tailnets', one.id, true, one.name, 'its machines that are online, whatever network they are on')),
+          !there.networks.length && !there.tailnets.length && h('p', { class: 'nothing' }, 'No network of the computer qKVM runs on is known. Type one.')),
+        there.container && h('p', { class: 'muted' },
+          'qKVM runs in a container, and the networks above are the container\'s, which are usually not yours. Type yours if the container reaches it, ',
+          'or start the container on the network of its host (--network host, on Linux).'),
+      ].filter(Boolean));
+      showNetworks();
+      reckon();
+    };
+
+    const show = result => {
+      const fresh = result.found.filter(entry => !entry.known);
+      // On the wall, and not where the wall has it any more: found by its certificate at another address.
+      const moved = result.found.filter(entry => entry.moved_from).map(entry => {
+        const row = h('li', {}, h('span', {},
+          `${entry.known_as} is on the wall at ${entry.moved_from}, where it no longer answers. It answers at ${entry.address}.`));
+        row.append(h('button', { type: 'button', onclick: () => relocate(entry, row) }, 'Use this address'));
+        return row;
+      });
+      picks = fresh.map(entry => {
+        const box = h('input', { type: 'checkbox', checked: true });
+        const row = check(box, entry.name ? `${entry.address} · ${entry.name}` : entry.address, KINDS[entry.kind]);
+        // One KVM that answered at two addresses (on the network, and over the VPN) is one line, with a
+        // choice of which address the wall is to use for it. The nearer one comes first.
+        const others = entry.also || [];
+        const where = others.length > 0 && h('select', { 'aria-label': `Address to use for ${entry.address}` },
+          [entry, ...others].map(one => h('option', { value: one.url }, one.address)));
+        return { entry, box, where, row: where ? h('div', { class: 'pick-twice' }, row, h('span', { class: 'muted' }, 'use'), where) : row };
+      });
+      const already = result.found.length - fresh.length - moved.length;
+      tell([
+        `Asked ${result.scanned.toLocaleString('en')} ${result.scanned === 1 ? 'address' : 'addresses'} on ${inWords(result.networks) || 'no network'}.`,
+        fresh.length ? `${fresh.length} KVM${fresh.length === 1 ? '' : 's'} not on the wall yet.` : 'No KVM was found that is not on the wall already.',
+        already && `${already} already on the wall.`,
+      ].filter(Boolean).join(' '));
+      list.replaceChildren(...[
+        fresh.length > 0 && h('div', { class: 'lines' }, picks.map(pick => pick.row)),
+        moved.length > 0 && h('ul', { class: 'results' }, moved),
+        picks.some(pick => pick.where) && h('p', { class: 'muted' }, 'A KVM that answered at two addresses, on your network and on Tailscale or NetBird, is listed once. Choose which address the wall uses for it.'),
+        // A tailnet that is there and could not be asked (its local API said no, its management API took no token): why.
+        (result.notes || []).map(note => h('p', { class: 'muted' }, note)),
+        !result.found.length && !result.notes?.length && h('p', { class: 'nothing' }, 'Nothing found. A KVM on another network is found once that network is ticked or typed.'),
+      ].flat().filter(Boolean));
+      list.scrollTop = 0;
+      back.disabled = false;
+      take.disabled = !picks.length;
+    };
+
+    // How far the search `id` has come, looked at until it is over: its answer, where that is to be had this way alone.
+    const follow = async (over, id) => {
+      let missed = 0;
+      while (dialog.open && !over()) {
+        await sleep(FIND_LOOK_EVERY);
+        if (!dialog.open || over()) break;
+        let now;
+        try {
+          now = (await api('GET', 'api/v1/discover')).search;
+          missed = 0;
+        } catch (ex) {
+          if (++missed > 5 || ex.status === 401 || ex.status === 403) throw ex;
+          continue;
+        }
+        if (over()) break;
+        if (now?.mine && !now.running && id.of === now.id) return now.result;  // (and not that of the one before it)
+        if (!now?.mine || !now.running) {
+          if (!id.lost) continue;  // (its answer is on its way by the request that waits for it)
+          throw id.of ? new ApiError('The search ended, and its answer did not come. Search again.', 'error', 0) : id.lost;  // (it never began)
+        }
+        id.of = now.id;
+        tell(now.of ? `Asking ${now.network || 'the first of them'}: ${now.asked.toLocaleString('en')} of ${now.of.toLocaleString('en')} addresses done.` : 'Asking which machines there are...', false, true);
+      }
+      return null;
+    };
+
+    const inTheWay = search => {
+      theirs = search;
+      tell(`${search.by} is looking for KVMs just now. One search runs at a time: Stop ends that one.`);
+      fit();
+    };
+
+    const run = async (choice, id) => {
+      running = true;
+      theirs = null;
+      started = Boolean(choice);
+      fit();
+      back.disabled = true;
+      take.disabled = true;
+      if (choose.isConnected === false) showNetworks();
+      tell('Asking...', false, true);
+      let over = false;
+      try {
+        let result = null;
+        if (choice) {
+          id = { of: null, lost: false };
+          const asked = api('POST', 'api/v1/discover', choice, FIND_PATIENCE);
+          asked.catch(() => {});
+          follow(() => over || id.lost, id).catch(() => {});
+          try {
+            result = await asked;
+          } catch (ex) {
+            if (!FIND_CUT_OFF(ex)) throw ex;
+            id.lost = ex;  // it goes on without the request that asked for it: looked after until it is over
+          }
+        }
+        result = result || await follow(() => false, id);
+        if (result && dialog.open) show(result);
+      } catch (ex) {
+        const other = ex.code === 'busy' && await api('GET', 'api/v1/discover').then(there => there.search, () => null);
+        if (other?.running && !other.mine) inTheWay(other);
+        else tell(ex.message, true);
+      } finally {
+        over = true;
+        running = false;
+        said.classList.remove('working');
+        fit();
+      }
+    };
+
+    // The search this box asked for is to end. Where the wall knows of none, this may have overtaken the request that asks for
+    // the search: said again while that one is on its way.
+    const end = async () => {
+      for (let tries = 1; running; tries++) {
+        try {
+          await api('DELETE', 'api/v1/discover');
+          return;
+        } catch (ex) {
+          if (ex.code !== 'not_found' || tries === FIND_END_TRIES) throw ex;
+        }
+        await sleep(250);
+      }
+    };
+
+    search.addEventListener('click', () => { run(chosen()); });
+    stop.addEventListener('click', () => {
+      stop.disabled = true;
+      if (theirs) {
+        const { id, by } = theirs;
+        theirs = null;
+        api('DELETE', `api/v1/discover?of=${encodeURIComponent(id)}`)
+          .then(() => tell(`The search of ${by} is stopped.`), ex => tell(ex.code === 'not_found' ? `The search of ${by} is over.` : ex.message, ex.code !== 'not_found'));
+        return;
+      }
+      tell('Stopping...', false, true);
+      end().catch(fit);
+    });
+    back.addEventListener('click', () => { showNetworks(); tell(''); });
+    typed.addEventListener('input', () => { reckon(FIND_TYPING); });
+    take.addEventListener('click', () => {
+      const urls = picks.filter(pick => pick.box.checked).map(pick => (pick.where ? pick.where.value : pick.entry.url));
+      dialog.close();
+      use(urls);
+    });
+    // Closed while it looks: nobody is there for what it finds, and the next search has to wait for it. One that is only followed
+    // here may have its own box open elsewhere: the wall ends it when no page asks for it any more.
+    dialog.addEventListener('close', () => { if (running && started) end().catch(() => {}); });
+
+    body.append(
+      h('div', { class: 'find-head' }, what, h('div', { class: 'section-does' }, stop, search)),
+      list, another, said,
+      h('div', { class: 'actions' }, back, take));
+    api('GET', 'api/v1/discover').then(there => {
+      offer(there);
+      // One this account asked for is under way: its page was loaded anew. It is taken up again.
+      if (there.search?.mine && there.search.running) run(null, { of: there.search.id, lost: true });
+      else if (there.search?.running) inTheWay(there.search);
+      else search.focus();
+    }).catch(ex => {
+      list.replaceChildren();
+      tell(ex.message, true);
+    });
+  }, { size: 'finder' });
 }
 
 function addDevicesDialog() {
@@ -4375,7 +4646,7 @@ const EVENTS = {
   oidc_changed: 'Identity provider settings changed', provider_signed_out: 'Everybody of the identity provider signed out',
   handoff_begun: 'A program asked to be signed in through the browser', handoff_approved: 'Program let in through the browser',
   handoff_denied: 'Program turned away in the browser',
-  netbird_changed: 'NetBird settings changed',
+  netbird_changed: 'NetBird settings changed', networks_searched: 'Other networks searched for KVMs', search_stopped: 'Search for KVMs of another admin stopped',
   user_suspended: 'Account suspended', user_resumed: 'Account no longer suspended', user_signed_out: 'Account signed out everywhere',
   live_opened: 'Live view opened', live_closed: 'Live view closed', console_failed: 'Console not opened',
   activity_left_out: 'Entries not written',
@@ -4385,7 +4656,7 @@ const EVENTS = {
   backup_settings_changed: 'Backup settings changed', backup_not_started: 'Backup not started', backup_ended_late: 'Backup cut off, ended late', backup_still_waiting: 'Backup still waiting for its folder', backup_times_mended: 'Backup times set right', wall_restored: 'Restored from a backup',
   media_mounted: 'Image mounted', media_mount_failed: 'Image not mounted', media_booted: 'Started from the image',
   media_boot_failed: 'Not started from the image', media_unmounted: 'Image taken out', media_unmount_failed: 'Image not taken out',
-  media_restarted: 'Restarted for the image', media_restart_failed: 'Not restarted for the image',
+  media_restarted: 'Restart for the image', media_restart_failed: 'Not restarted for the image',
   media_uploaded: 'Image uploaded', media_upload_failed: 'Image not uploaded', media_deleted: 'Image deleted', media_delete_failed: 'Image not deleted',
   media_settings_changed: 'Server image settings changed',
 };
@@ -4953,6 +5224,8 @@ async function networkTab(refresh, does) {
   return [
     settings.bind_error && h('div', { class: 'note bad' },
       `The last change could not be applied and was undone: ${settings.bind_error}`),
+    (settings.not_listening || []).length > 0 && h('div', { class: 'note bad' },
+      `qKVM cannot listen on ${settings.not_listening.join(' and ')} at the moment. It keeps trying.`),
     settings.overridden && h('div', { class: 'note warn' },
       'qKVM was started with --bind or --port, which take priority over what is saved here.'),
     form,
@@ -5601,11 +5874,12 @@ async function activityTab(refresh, does) {
     entry.event === 'user_changed' && entry.by === 'provider' && entry.was && `by its groups at the identity provider (was ${ROLE_NAMES[entry.was] || entry.was})`,
     entry.event === 'oidc_changed' && (entry.enabled ? `on, ${entry.issuer}` : 'off'),
     entry.event === 'oidc_changed' && entry.secret && 'client secret replaced',
+    entry.event === 'networks_searched' && `${inWords(entry.networks || [])}: ${entry.asked} addresses asked, ${entry.found} found`,
     entry.event === 'open_in_changed' && (Object.keys(entry.open_in || {}).map(kind => OPEN_IN[kind] || kind).join(', ') || 'none left'),
     entry.no_such_account && 'no account of the name that was typed',
     entry.event?.startsWith('media_') && entry.image, entry.event?.startsWith('media_') && entry.drive && entry.drive !== 'cd' && MEDIA_DRIVES_SAID[entry.drive],
     entry.event?.startsWith('media_') && entry.writable && 'writable', entry.event?.startsWith('media_') && MEDIA_BOOT_SAID[entry.boot],
-    entry.event?.startsWith('media_') && entry.restart && 'restarted',
+    entry.event?.startsWith('media_') && entry.restart && 'with a restart',
     entry.event?.startsWith('media_') && entry.size != null && (entry.sent != null ? `${bytesText(entry.sent)} of ${bytesText(entry.size)} came` : bytesText(entry.size)),
     entry.event?.startsWith('media_') && entry.sha256 && `SHA-256 ${entry.sha256}`,
     entry.event === 'export_made' && (entry.encrypted ? 'encrypted, with the passwords' : 'plain, without passwords'),
@@ -6222,43 +6496,54 @@ function stateOf(status, view) {
   return ['online', null];
 }
 
-// What a tile's footer says of the machine: which it is, or how it is; and what is in its virtual drive, for everybody.
-function metaText(status) {
-  return [machineText(status), status?.media ? `${MEDIA_DRIVES[status.media.drive] || 'Media'}: ${status.media.name}` : ''].filter(Boolean).join(' · ');
+// What a tile's footer says of the machine: which it is, or how it is; what is in its virtual drive, for everybody; and `note`,
+// what the tile shows (viewNote). In the order it gives way where the line is short (`.meta` in app.css): the model, what else is
+// known, and what stays, a warning above all. Pairs of the kind and its words, none without words.
+function metaParts(status, note = '') {
+  const { model = [], known = [], stays = [] } = machineParts(status);
+  if (status?.media) known.push(`${MEDIA_DRIVES[status.media.drive] || 'Media'}: ${status.media.name}`);
+  return [['model', model], ['known', known], ['stays', [...stays, note]]]
+    .map(([kind, words]) => [kind, words.filter(Boolean).join(' · ').replace(/\s+/g, ' ')]).filter(([, words]) => words);
 }
 
-function machineText(status) {
-  if (!status || !status.video) return '';
+function metaText(status, note = '') {
+  return metaParts(status, note).map(([, words]) => words).join(' · ');
+}
+
+function machineParts(status) {
+  if (!status || !status.video) return {};
   if (status.picture === false) {
     // A PC with Intel AMT reached over its plain port (only where it offers no other): said on its tile, every time.
     const plain = status.kind === 'amt' && status.server?.amt?.plain ? 'over plain HTTP' : null;
     // A server's panel already says whether it is on and how warm: its footer says which machine it is.
-    if (!status.video.width) return [status.about?.model, plain].filter(Boolean).join(' · ');
+    if (!status.video.width) return { model: [status.about?.model], stays: [plain] };
     // With its screen on the tile, the footer says what the panel would have.
     const health = status.server?.health;
     const word = powerWord(status, status.atx?.power !== false);
-    return [`${status.video.width}×${status.video.height}`, word !== 'On' && word !== 'Off' ? word : null, health && health !== 'OK' ? health : null,
-      status.health?.temp != null ? `${Math.round(status.health.temp)}°C` : null, plain].filter(Boolean).join(' · ');
+    return { known: [`${status.video.width}×${status.video.height}`, status.health?.temp != null ? `${Math.round(status.health.temp)}°C` : null],
+      stays: [word !== 'On' && word !== 'Off' ? word : null, health && health !== 'OK' ? health : null, plain] };
   }
-  const parts = [];
+  const known = [];
+  const stays = [];
   const shown = status.ports?.list[status.ports.active];
-  if (shown) parts.push(portName(shown, status.ports.active));
-  if (status.video.width) parts.push(`${status.video.width}×${status.video.height}`);
+  if (shown) known.push(portName(shown, status.ports.active));
+  if (status.video.width) known.push(`${status.video.width}×${status.video.height}`);
   if (status.atx?.enabled) {
     // A computer that sends a picture is on. A power light that says otherwise is not wired up, and
     // "Power off" under a running machine is worse than saying nothing.
-    if (status.atx.power) parts.push('Power on');
-    else if (status.atx.power === false && !status.video.signal) parts.push('Power off');
+    if (status.atx.power) known.push('Power on');
+    else if (status.atx.power === false && !status.video.signal) stays.push('Power off');
     // Off beside a picture: no witness. Why, where the wall can say (the wall's words, powerNote); on a KVM with several
     // inputs it cannot, its board perhaps another computer's than the one on screen.
-    else if (status.atx.power === false && (status.atx.note || status.ports)) parts.push('Power unknown');
+    else if (status.atx.power === false && (status.atx.note || status.ports)) stays.push('Power unknown');
   }
   // A Fingerbot paired with the KVM, and its battery where that is low.
-  if (status.fingerbot) parts.push(status.fingerbot.low ? `Fingerbot battery low (${status.fingerbot.battery}%)` : 'Fingerbot');
+  if (status.fingerbot?.low) stays.push(`Fingerbot battery low (${status.fingerbot.battery}%)`);
+  else if (status.fingerbot) known.push('Fingerbot');
   // (A computer that is off has no USB for the KVM to be plugged into: that is not a cable that is out.)
-  if (status.usb?.keyboard === false && !switchedOff(status)) parts.push('USB not connected');
-  if (status.health?.temp != null) parts.push(`${Math.round(status.health.temp)}°C`);
-  return parts.join(' · ');
+  if (status.usb?.keyboard === false && !switchedOff(status)) stays.push('USB not connected');
+  if (status.health?.temp != null) known.push(`${Math.round(status.health.temp)}°C`);
+  return { known, stays };
 }
 
 // Why a KVM's power board is no witness of the computer's power, in the wall's words (`atx.note`: a light that says off beside
@@ -6451,6 +6736,7 @@ async function switchKvmOff(pc, close) {
 
 // A mount that restarts the machine waits for it to stop and to start again, each as long as a power button's.
 const MEDIA_LOOK_AGAIN = 5000;  // ms: a look at the box's machine that got no answer is asked again once, this much later
+const MEDIA_LIST_PATIENCE = 60000;  // ms: a server's controller is asked first, and its folder of images then has 30 s to answer
 const MEDIA_PATIENCE = 420000;  // ms: a server's mount may wait for its drive to show (90 s), its answer (60 s) and its task (120 s)
 const MEDIA_DRIVES = { cd: 'CD', flash: 'Flash', disk: 'Disk' };  // (on the tile: "CD: debian-13.iso")
 const MEDIA_DRIVES_SAID = { cd: 'CD-ROM drive', flash: 'USB flash drive', disk: 'disk' };
@@ -6593,7 +6879,7 @@ function mediaDialog(id) {
       again = null;
       let answer;
       try {
-        answer = await api('GET', `api/v1/devices/${encodeURIComponent(device.id)}/media${seen}`);
+        answer = await api('GET', `api/v1/devices/${encodeURIComponent(device.id)}/media${seen}`, undefined, MEDIA_LIST_PATIENCE);
       } catch (ex) {
         if (mine !== turn) return;
         if (ex.code === 'machine_changed') {  // (its tile is at another machine now: closed, as on `moved`)
@@ -6720,7 +7006,7 @@ function mediaDialog(id) {
         // and not the answer: the box said that it may have been done, and stayed open, where nothing was (the independent
         // review of 0.3.2, L4). Where the tile is at another machine by now, that is said and the box closes, as for the
         // other changes, and nothing is sent. (Where that look gets no answer, the upload goes: the wall still refuses it.)
-        const relisted = await api('GET', `api/v1/devices/${encodeURIComponent(device.id)}/media${seen}`)
+        const relisted = await api('GET', `api/v1/devices/${encodeURIComponent(device.id)}/media${seen}`, undefined, MEDIA_LIST_PATIENCE)
           .catch(ex => { if (ex.code === 'machine_changed') throw ex; return null; });
         if (controller.signal.aborted) throw new ApiError('The upload was stopped: the box was closed', 'disconnected', 0);
         if (relisted?.listed && listed && relisted.listed !== listed) {
@@ -6820,7 +7106,7 @@ function mediaDialog(id) {
           ? 'and starts from it until it is unmounted: it is restarted now, stopped at once (unsaved work on it is lost) and started.'
           : 'and starts from it at its next start, until it is unmounted.',
       }[boot] : again
-        ? 'and is restarted now with its reset button (its power button where it is off): unsaved work on it is lost. Pick the KVM\'s drive in its boot menu.'
+        ? 'and is restarted now with its reset button (its power button where it is known to be off): unsaved work on it is lost. Pick the KVM\'s drive in its boot menu.'
         : 'and nothing else is done: pick the KVM\'s drive in its boot menu at its next start.';
       const drops = offers.drops_input ? ' Its keyboard and mouse drop for a moment if this switches its drive between CD-ROM and disk.' : '';
       // (A KVM's drive is Linux's USB gadget, whose CD-ROM drive reads no further than 256*60*75 sectors: kvm.MOST_CD.)
@@ -6862,7 +7148,7 @@ function mediaDialog(id) {
         h('div', { class: 'setting' }, h('div', { class: 'what' }, h('strong', {}, 'In its drive'), now), h('div', { class: 'does' }, unmount)),
         field('Mount as', as),
         field('Start from it', how),
-        check(restart, 'Restart it now', 'At once: unsaved work on it is lost. One that is stopped is started.')),
+        check(restart, 'Restart it now', 'At once: unsaved work on it is lost. One that is known to be off is started.')),
       list,
       said,
       foot);
@@ -7106,7 +7392,7 @@ function makeTile(device, index) {
         type: 'button', class: 'twin', title: `The same device as ${device.same_as.map(twin => twin.name).join(', ')}`,
         onclick: () => twinsDialog(device),
       }, 'twice'),
-      h('span', { class: 'host' }, device.host),
+      device.host !== device.name && h('span', { class: 'host' }, h('span', {}, device.host)),  // (not twice where it is called by its address)
       h('span', { class: 'meta' })),
   );
   el.style.setProperty('--i', Math.min(index, 24));  // staggers the entrance
@@ -7172,16 +7458,29 @@ function render(tile) {
   tile.el.classList.toggle('has-panel', Boolean(tile.device.picture === false && !screen && state !== 'connecting' && fillPanel(tile.panel, tile.status)));
   tile.el.classList.toggle('pictured', screen);
   if (state !== 'online') fillVeil(tile.veil, state, veilContent(tile.device, tile.status, tile.view, state, message));
-  const meta = $('.meta', tile.el);
-  meta.textContent = [metaText(tile.status), viewNote(tile, tile.view, screen)].filter(Boolean).join(' · ');
-  const why = powerNote(tile.status);
-  if (why) meta.title = why;
-  else meta.removeAttribute('title');
+  fillLine(tile, metaParts(tile.status, viewNote(tile, tile.view, screen)), powerNote(tile.status));
   fillPorts(tile.ports, tile);
   if (state !== tile.state) {
     tile.state = state;
     tallySoon();
   }
+}
+
+// The line under the picture: `parts` as metaParts gives them, each in an element of its own, which gives way by its kind (app.css).
+// What is cut there is whole in the line's title; `why`, the reason for "Power unknown", is the title of what it says it of.
+function fillLine(tile, parts, why) {
+  const meta = $('.meta', tile.el);
+  const said = parts.map(([, words]) => words).join(' · ');
+  if (meta.textContent !== said) {
+    meta.replaceChildren(...parts.map(([kind, words], i) => h('span', { class: kind },
+      h('span', {}, `${i ? ' ' : ''}${words}${i < parts.length - 1 ? ' ·' : ''}`))));
+  }
+  if (why) meta.title = why;
+  else meta.removeAttribute('title');
+  const { name, host } = tile.device;
+  const whole = [name, host !== name && host, said, why].filter(Boolean).join('\n');
+  const line = meta.parentElement;
+  if (line.title !== whole) line.title = whole;
 }
 
 // When a switch goes away, or qKVM itself, every tile changes state within the same moment. The counts on
@@ -8412,7 +8711,7 @@ function renderFocus() {
   $('#focus-health').setAttribute('aria-pressed', String(Boolean(focus.health)));
   $('#focus-state').textContent = stateLabel(state, tile.status, focus.view);
   if (state !== 'online') fillVeil($('#focus-veil'), state, veilContent(tile.device, tile.status, focus.view, state, message));
-  $('#focus-meta').textContent = [tile.device.host === tile.device.name ? '' : tile.device.host, metaText(tile.status), viewNote(tile, focus.view, screen, true)].filter(Boolean).join(' · ');
+  $('#focus-meta').textContent = [tile.device.host === tile.device.name ? '' : tile.device.host, metaText(tile.status, viewNote(tile, focus.view, screen, true))].filter(Boolean).join(' · ');
   $('#focus-scale-pick').hidden = !showsScreen(tile.device, tile.status);  // (the size of a picture: none in health only, nor on a server's panel)
   fillPorts($('#focus-ports'), tile);
   renderLive();

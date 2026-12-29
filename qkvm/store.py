@@ -1787,9 +1787,33 @@ class AuditLog:
             self._given += 1
             self._behind.append((self._given, made))
             self._waiting.put(item)
-            if self._writer is None:
-                self._writer = threading.Thread(target=self._write_on, name="activity-log", daemon=True)
-                self._writer.start()
+            self._have_a_writer()
+
+    def _have_a_writer(self) -> bool:
+        """(Holding _starting.) The writer's thread is started where there is none. Whether there is one now.
+
+        A computer without threads left has none to give. That is not raised: it went to whoever had made the entry, a press
+        that was done or a sign-out, and what came after it was not done. What was given waits in its order, is said to be
+        behind (flush), and the next entry, reading or round of housekeeping tries again (catch_up)."""
+        if self._writer is not None:
+            return True
+        try:
+            writer = threading.Thread(target=self._write_on, name="activity-log", daemon=True)
+            writer.start()
+        except (RuntimeError, MemoryError) as ex:
+            now = time.time()
+            if now - self._told > 60:
+                self._told = now
+                log.error("the activity log cannot be written just now: no thread could be started for it (%s). Its entries wait, and it is tried again", ex)
+            return False
+        self._writer = writer  # (once it runs, and not before: one that never did was taken for one, and nothing was written any more)
+        return True
+
+    def catch_up(self) -> None:
+        """Where something waits and there is no writer for it, one is tried for again. Waits for nothing."""
+        with self._starting:
+            if self._behind:
+                self._have_a_writer()
 
     def seal(self, why: str, **detail: Any) -> Sealing | None:
         """A seal written in its turn, after what was given before it (None where the log has no key: no chain). Never waits."""
@@ -1802,7 +1826,7 @@ class AuditLog:
     def sealed(self, why: str, within: float = 10.0, **detail: Any) -> tuple[int, bytes] | None:
         """A seal, waited for (in a worker thread): its place in the chain, (number, head), or None where none was written."""
         sealing = self.seal(why, **detail)
-        if sealing is None or not sealing.done.wait(within):
+        if sealing is None or not sealing.done.wait(within if self._writer is not None else 0.0):  # (no writer to be had: not waited for)
             return None
         return sealing.head
 
@@ -1813,6 +1837,7 @@ class AuditLog:
 
         For a wall that ends (its listeners closed, and opened anew where the network settings changed): one ended in a
         test went on waiting for an entry that never came, a thread for every wall, some 1,400 in one run of the tests."""
+        self.catch_up()  # (one more try, where no thread was to be had before)
         with self._starting:
             writer = self._writer
             if writer is None:
@@ -1821,12 +1846,18 @@ class AuditLog:
         writer.join(within)
 
     def _write_on(self) -> None:
+        with self._starting:
+            if self._writer is not threading.current_thread():
+                return  # (its start was said to have failed, though it runs: another is started in its place, and two would break the chain)
         self._chain = None  # (a writer of its own reads where the chain stands before its first line: see _begin)
         while True:
             try:
                 item = self._waiting.get(timeout=self._seal_due())
             except queue.Empty:
                 self._seal_every()
+                continue
+            except Exception:  # (waiting takes a lock of its own, and that can be refused too; what was given is still there)
+                time.sleep(1)
                 continue
             if item is None:
                 with self._starting:
@@ -2275,11 +2306,12 @@ class AuditLog:
         """Wait until what has been given so far is written, though not for ever: None where all of it is, else what is not
         yet. (Entries wait behind a seal, which is written through to the disk: as long as that takes, nothing given since is
         in the files.) Whoever reads the log after this says so (short_of): entries were left out of the page, a download and
-        a check, and nothing said that they were."""
+        a check, and nothing said that they were. (Where no thread is to be had for the writer, that is said at once.)"""
         deadline = time.monotonic() + (FLUSH_WITHIN if within is None else within)
         with self._starting:
             given = self._given
-        while time.monotonic() < deadline:
+            goes_on = not self._behind or self._have_a_writer()
+        while goes_on and time.monotonic() < deadline:
             with self._starting:
                 if not self._behind or self._behind[0][0] > given:
                     return None

@@ -214,7 +214,7 @@ def test_a_change_that_was_refused_is_not_what_the_next_start_finds(tmp_path: Pa
         made = admin.post("/api/v1/devices", json={"url": url, "password": "secret", "kind": "kvmd", "force": True})
         assert made.status_code == 201, made.text
         device = made.json()["device"]["id"]
-        manager = next(o for o in gc.get_objects() if isinstance(o, DeviceManager) and o.core is admin.core)  # type: ignore[attr-defined]
+        manager = next(o for o in gc.get_objects() if type(o) is DeviceManager and o.core is admin.core)  # type: ignore[attr-defined]
         monkeypatch.setattr(Vault, "rewrap", rewrap_and_wait)
         monkeypatch.setattr(Store, "write", write)
 

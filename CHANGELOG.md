@@ -1,5 +1,142 @@
 # Changes
 
+## 0.6.1
+
+Find KVMs asks the networks you choose, video starts sooner on Windows, and a JetKVM's picture no longer stands still
+while somebody signs in. Two faults by which somebody without an account could stop qKVM are mended: update soon if
+others can reach its port.
+
+### Security
+
+- **Somebody without an account could use up the memory of the computer qKVM runs on.** They only had to reach its port.
+  If a connection was cut off after an answer, qKVM kept what belonged to it for up to 130 seconds more. Connections that
+  said nothing, and callers who asked for a large file and took nothing of it, were held to no number. In our test on
+  Linux one computer took 2 GB within 12 seconds. The system then ends the program, or the whole computer comes to a stop.
+  No password, picture or setting can be read or changed this way. All versions before 0.6.1 are hit, over HTTP and over
+  HTTPS.
+- Now qKVM lets go of what belongs to a connection as soon as it ends. Connections on which nobody has signed in are held to
+  300 at once, and to 100 from one address. One that ended is still among them until its caller has taken the last answer.
+  If there is one too many, the oldest one is closed. A connection on which somebody is signed in is not cut off for that.
+  A caller has 10 seconds to agree on the encryption, where it was a minute.
+- Where people sign in through an identity provider that is slow to answer, qKVM asks it once for everybody who waits. It
+  asked anew each time somebody pressed the button, and anybody can press it.
+- **On Windows, a connection that was cut off could make qKVM unreachable until it was restarted.** If it was cut off at the
+  very moment qKVM took it in, qKVM took in no other connection any more. The program ran on, but no page opened and nobody
+  could sign in. Somebody who could reach the port could bring that about in less than a second, without an account. A
+  monitoring check that only opens the port and cuts the connection off could do it too, over HTTPS. All versions before
+  0.6.1 are hit, on Windows only.
+- Now such a connection ends alone. If qKVM cannot listen on an address for any other reason, it tries again until it can,
+  and says so in its log and in *Settings > Network*.
+- If you cannot update yet, let only the networks you trust reach the port, with a firewall or a VPN. The option
+  `--allow-from` did not help against either of the two.
+- **"Sign out everywhere" could say that it was done, and a restart then undid it.** This is about browsers signed in with
+  *Keep this browser signed in for 30 days*, in every version from 0.1.0 on. qKVM writes down which of them stay signed
+  in. Where the computer was out of threads or memory the first time it did so after a start, nothing of it was written
+  any more until a restart. The first press failed, the second one said that it was done, and after the restart that
+  browser was let in again, and so was whoever had a copy of its cookie. A slow or stuck disk was enough as well, where
+  somebody pressed a second time and qKVM was restarted before the disk answered. A press no longer says that it is done
+  before the sign-out is written down, and where a thread or memory was missing, qKVM tries again every half a minute.
+  One thing is still so: if qKVM is restarted before it could write, that browser is let in again. The answer says that
+  too. If you signed an account out everywhere because a browser or a computer was lost, do it once more after the update.
+- **A change that qKVM had refused could be in force later.** Where the computer was out of threads or memory as an admin
+  saved a change, qKVM answered "so nothing was changed", and a moment later it was written to the settings file all the
+  same, in every version from 0.1.0 on. After a crash or a power cut it was in force (before 0.4.0 after any restart): an
+  account whose suspension an admin had just tried to lift could sign in, or an account had the role an admin had just
+  tried to give it, though the wall had gone on saying otherwise. The same shortage could leave more behind that had been
+  answered as failed: network settings that came into force with the next restart, an update that was installed and ran
+  from the next start, a first setup of qKVM with a recovery key that nobody had seen, and, where an account and its
+  password were changed in one go, the rest of that change, in no log. None of these is done any more where it is answered
+  as failed. If qKVM ended by a crash or a power cut after such an answer, look at *Settings > Accounts*.
+- **Characters that were held down are not said to a machine under another certificate.** This is about VNC servers, PCs
+  with Intel AMT, Proxmox guests and OpenBMC servers, in 0.6.0 only. Where a connection ended while keys were held down,
+  the next one to that address began by letting go of them, each by its name. It did so too after you had trusted another
+  certificate there, or had taken the tile off the wall and added another machine of that kind at the same address: what
+  answered there by then was told which characters they were, and they may have been part of a password typed for the
+  machine before. Now only Ctrl, Shift, Alt, other keys with a name and the mouse buttons are let go of there. If you
+  trusted a certificate in 0.6.0 that you cannot account for, change the password you were typing as the connection ended.
+
+### Added
+
+- **Find KVMs shows which networks it looks through before it asks anybody.** The computer's main network and the
+  tailnets are ticked. Tick any other network the computer is on, or type one, a management network behind a router say.
+  The main network is never a VPN's. One search asks up to 1,024 addresses of networks and says how far it has come,
+  and *Stop* ends it with what it has found. A search beyond the main network and the tailnets is a line in the activity
+  log.
+- **The API:** `POST /api/v1/discover` takes the networks to look through, `GET` lists the networks there are and says how
+  far a search has come, `DELETE` stops it, and `POST /api/v1/discover/count` says how many addresses a search would ask.
+  A search that names no network asks the main network and the tailnets. Until now it asked the network that the
+  computer's traffic leaves by, which could be a VPN's.
+
+### Changed
+
+- **On Windows, video starts sooner.** The process that decodes a machine's video takes about half the processor time to
+  start, a third to a half of a second less on a slow computer, and more where many tiles start at once. The first
+  picture after qKVM itself starts comes as fast as before.
+- A machine's name comes first in the line under its picture. Beside a long model it was cut to a letter or two. Now it is
+  whole up to two thirds of the line, and the address, the model and the numbers give way before it. The whole line shows
+  when you point at it.
+- The last step of the first run keeps *Finish* and *Check and add* in sight at every window size.
+- Settings > Updates says at once where qKVM's data folder is open to others, and what to do about it. It offered the
+  update and refused it only after you had typed your password.
+- A backup says so where the folder set for it is not a full path on this computer, as after a move from Linux to
+  Windows. It said that no folder was set.
+- Where something that is no HTTP request reaches qKVM's port, the log says from which address it came and what is wrong
+  with it, once a minute at most and never what was sent.
+- The hole in GL.iNet's KVMs of November 2026 is named by its number, CVE-2026-156900.
+- qKVM stops at once while a new version is being tried on this computer. It could wait for that up to five minutes.
+- On Windows an update that fails because the data folder's path is too long says so, and what to do about it.
+- "Done" is only said of a reset where qKVM looked. On a JetKVM, and on a Comet or a PiKVM whose screen could not be
+  looked at, a reset says that it was pressed and that qKVM did not see what became of it.
+- **The API:** `GET /healthz` has `listening` with "not everywhere" while qKVM cannot listen on one of its addresses, and
+  the Docker image's health check fails then. An admin finds the addresses in `not_listening` of `GET /api/v1/settings`.
+- qKVM runs on Python's own event loop, also where uvloop is installed beside it for something else.
+- **The API:** such an `atx_reset` is answered `ok` as before, and its `note` holds that sentence, where it was null.
+- After a press of the power button that brought no light, qKVM says "its power light stays out", and no longer that the
+  computer is still off: that light may not be wired, and a second press would shut the machine down as it starts.
+- A message at the window's edge goes away when you click it or press *Escape*, and none lies over the button you pressed.
+  *Escape* takes an error away first, and leaves the box under it open with what you typed. The page that signs a program
+  in says at the password box itself why it asks for it: a message about that lay over *Sign it in* for eight seconds.
+
+### Fixed
+
+- A JetKVM's live picture no longer stands still for up to a second while somebody else signs in, or while the computer
+  qKVM runs on is very busy. A sign-in can take a quarter of a second longer there.
+- **The live picture of a PiKVM could stand still for good.** If the KVM's video connection was cut once, as when the KVM
+  restarts, qKVM connected again and never asked for the picture. The last picture stayed up until everybody who had the
+  machine open had closed it. Now the picture goes on by itself, also where the KVM's web server is up again before its
+  video is.
+- On a Windows computer that is very busy, a mouse button that you held as qKVM closed the connection to a JetKVM could
+  stay down on the machine. It is let go of now.
+- **Restart it now, after an image was mounted, could still shut down a running machine whose power light is not wired to
+  its KVM:** while its screen was dark, on a JetKVM beside a picture too, and on a KVM with several inputs while another
+  computer's dark screen was shown. Where qKVM cannot be sure that the machine is off, it now presses the reset button and
+  says so. A machine that was off is still off then: switch it on yourself. Leave *Restart it now* unticked for such a
+  machine where qKVM has not seen its picture since it was started, or since the address of the tile was changed.
+- Where a PiKVM, a Comet or a Proxmox was slow, and something was changed there in the very seconds that qKVM's request
+  waited, the request could still go by what was so before. On a PiKVM and a Comet, an image went to the computer that
+  somebody had just switched the KVM to, an unmount took out another image, or *Restart it now* pressed the power button of
+  a machine that had just come on. On a Proxmox, a power command reached a guest made anew under the same number. qKVM now
+  looks once more right before it sends these. Where the image, the input or the guest is another by then, it sends nothing
+  and says so; where the machine has come on, it presses the reset button.
+- On a PiKVM and a Comet, a reset could go out while somebody was already pressing a button at the KVM's own page, if they
+  had begun in the few seconds in which qKVM read the screen and made its connection. qKVM now asks the power board once
+  more right before the reset goes, and sends nothing where the board is busy.
+- Where a restart after a mount got no answer, qKVM says that it does not know whether the machine was restarted. It said
+  that the machine was not restarted, and a second try could have restarted it again.
+- For up to ten seconds after a server's settings had changed, *Virtual media* could offer a start from the image that the
+  server does not allow, or refuse one that it does, and be wrong about whether the image is first in its boot order.
+- After a moment in which the computer is out of threads or memory, the activity log goes on by itself, and has every
+  entry that came meanwhile, unless qKVM ends first. Its search, its copy to a collector and the history go on with the
+  next entry. A press or a sign-out is no longer answered as failed because its entry in the log could not be written yet,
+  and qKVM starts though such a moment comes at its start. A reset that was pressed, or settings that were saved, are said
+  to be done: they could be answered as failed too.
+- **A folder for server images on a share that no longer answers could keep everybody from signing in.** Every opening of
+  *Virtual media* for a server left a look into that folder waiting. With the sixth on a computer with two processors (the
+  twelfth with eight), nobody could sign in and no setting could be saved, until the share answered or qKVM was restarted.
+  Now everything else goes on, and qKVM says so where the folder does not answer.
+- Whoever changed the *Open in* links of a machine more than once saw an empty list under *Done to it* in the Desktop App.
+  A change from before this version still has that effect in a Desktop App before 0.6.1: update it as well.
+
 ## 0.6.0
 
 Alerts to Pushover, Gotify, Matrix and Google Chat, and by mail through Microsoft 365. KVMs that ask for a two-factor

@@ -38,7 +38,7 @@ import hashlib
 import logging
 import re
 import time
-from collections.abc import Callable, Collection
+from collections.abc import Awaitable, Callable, Collection
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
@@ -59,6 +59,7 @@ from .kvm import (
     KvmError,
     MediaOffer,
     Snapshot,
+    _GoesOut,
     _transport_error,
     can_do,
     number,
@@ -738,9 +739,11 @@ class ProxmoxGuest(Device):
         data: dict[str, str] | None = None,
         params: dict[str, str] | None = None,
         until: float | None = None,
+        ready: Callable[[], Awaitable[None]] | None = None,
     ) -> httpx.Response:
         """A request to Proxmox's API with the token. `urgent`, `vital` and `still` mean what they mean for a KVM (see
-        KvmDevice._request); `again`: it may be sent a second time on a connection Proxmox closed while it sat idle
+        KvmDevice._request), and `ready` what it means there with `alone`: awaited at each sending, once the connection made for
+        it is there; `again`: it may be sent a second time on a connection Proxmox closed while it sat idle
         (a power command is not: it is not pressed twice); `until`: the moment (time.monotonic()) by which the answer is
         to be in, as far as `bounded` lets a request be held to one (never less than getting a connection may take)."""
         if not urgent:
@@ -763,7 +766,10 @@ class ProxmoxGuest(Device):
                 waits = request.extensions.get("timeout") or {}
                 within = min(until - time.monotonic(), (waits.get("connect") or 0.0) + (waits.get("read") or 0.0) + kvm.TRANSFER_TIME)
             try:
-                reply = await self._send(client, request, limit, within)
+                if ready is None:
+                    reply = await self._send(client, request, limit, within)
+                else:
+                    reply = await self._send_alone(request, _GoesOut(request, still, ready), limit, within)
             except KvmError as ex:
                 raise failed(ex) from None
             except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError) as ex:
@@ -1225,7 +1231,8 @@ class ProxmoxGuest(Device):
             raise KvmError("action_failed", "The guest is stopped: there is nothing to reset")
         verb = POWER_VERBS.get(action) or ("shutdown" if running else "start")
         try:
-            said = await self._guest("POST", f"status/{verb}", f"{verb} this guest", urgent=True, again=False, still=still)
+            # (Asked once more on the way: a wait for a connection, or signing in again, may come before it goes.)
+            said = await self._guest("POST", f"status/{verb}", f"{verb} this guest", urgent=True, again=False, still=still, ready=self._whose_command)
         except AnswerLost as ex:
             # Its answer did not come back, and the command may have been carried out (said as not done, the history kept it
             # as not pressed, and "Retry failed" pressed it again): said as a press with no answer is, as for a server.
@@ -1241,6 +1248,16 @@ class ProxmoxGuest(Device):
         self._following = asyncio.create_task(self._follow_up())  # and again while the guest gets round to it
         if verb in ("start", "stop"):
             await self._carried_out(verb, said, began)
+
+    async def _whose_command(self) -> None:
+        """`_same_guest`, asked in the command's own request right before that goes. An answer to it that was lost is not the
+        command's, which "may have been done": the command was not sent."""
+        try:
+            await self._same_guest(urgent=True)
+        except KvmError as ex:
+            if isinstance(ex, AnswerLost) or ex.code in ("timeout", "dropped"):
+                raise KvmError("action_failed", f"Nothing was sent: Proxmox did not say which guest has this number now ({ex.message})") from None
+            raise
 
     async def _carried_out(self, verb: str, upid: str, began: float) -> None:
         """Wait until the guest is seen running (or stopped, for `verb` "stop"): only then was the command carried out.

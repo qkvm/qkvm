@@ -7,6 +7,7 @@ What an ID token is held to, refusal by refusal, is tests/test_id_tokens_as_an_a
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 import json
 import time
@@ -19,7 +20,7 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from qkvm import kvm, oidc, update, vault
+from qkvm import egress, kvm, oidc, update, vault
 from qkvm.store import OidcSettings, Store, StoreError
 from qkvm.vault_storage import key_path
 from tests.fake_oidc import CLIENT, IDP, ISSUER, SECRET, FakeIdp
@@ -321,6 +322,88 @@ def test_nobody_fills_the_wall_with_sign_ins_or_its_log_with_ways_back(tmp_path:
             assert refused_as(come_back(flooding, f"/api/v1/oidc/callback?code=x&state={number:043d}")) == "state"
         assert len(entries(admin, "login_failed")) - before == 1
         assert len(idp.at("/realms/team/token")) == 1  # (and none of them was taken to the provider)
+
+
+def test_a_provider_that_takes_its_time_is_asked_once_for_everybody_who_waits(monkeypatch: pytest.MonkeyPatch, idp: FakeIdp) -> None:
+    """Anybody may press the button. While the provider was slow or away, each press was a connection of the wall's own to it,
+    which went on when the one who pressed was gone."""
+    asked: list[str] = []
+    made = OidcSettings(enabled=True, issuer=ISSUER, client_id=CLIENT)
+
+    async def own() -> egress.Own:
+        return egress.Own(frozenset(), frozenset())
+
+    async def tried() -> None:
+        go_on = asyncio.Event()
+        answers: list[bool] = [True]
+
+        async def request(method: str, url: str, *_: Any, **__: Any) -> egress.Reply:
+            asked.append(url)
+            await go_on.wait()
+            if not answers[0]:
+                raise egress.NotReached("it does not answer", True)
+            said = {"keys": [key.jwk() for key in idp.keys]} if url.endswith("/keys") else idp.discovery()
+            return egress.Reply(200, body=json.dumps(said).encode())
+
+        async def all_of(wants: list[asyncio.Task[Any]]) -> list[Any]:
+            """What each of them got, the first having hung up meanwhile."""
+            wants[0].cancel()
+            await asyncio.sleep(0.05)
+            go_on.set()
+            got = await asyncio.gather(*wants, return_exceptions=True)
+            go_on.clear()
+            assert isinstance(got[0], asyncio.CancelledError) and not client._asking and not client._waiting
+            return got[1:]
+
+        monkeypatch.setattr(egress, "request", request)
+        client = oidc.Client(own)
+        wants = [asyncio.create_task(client.provider(made)) for _ in range(oidc.MOST_WAITING + 10)]
+        await asyncio.sleep(0.05)
+        assert [want.done() for want in wants] == [False] * oidc.MOST_WAITING + [True] * 10  # (told at once)
+        got = await all_of(wants)
+        found = got[0]
+        assert isinstance(found, oidc.Provider) and all(each is found for each in got[: oidc.MOST_WAITING - 1])
+        assert all(isinstance(each, oidc.Refusal) and each.code == "not_reached" for each in got[oidc.MOST_WAITING - 1 :])
+        assert asked == [f"{ISSUER}/.well-known/openid-configuration"]
+
+        # Its keys: asked for by whoever it has just signed in, so nobody is told to come back.
+        asked.clear()
+        got = await all_of([asyncio.create_task(client.keys(found, made)) for _ in range(4 * oidc.MOST_WAITING)])
+        assert asked == [f"{ISSUER}/keys"] and all(each is got[0] for each in got) and got[0][0].kid == idp.keys[0].kid
+
+        # It does not answer: the one refusal is everybody's, and nobody asks again so soon.
+        asked.clear()
+        answers[0] = False
+        client = oidc.Client(own)
+        got = await all_of([asyncio.create_task(client.provider(made)) for _ in range(20)])
+        assert len(asked) == 1 and {(each.code, each.said) for each in got} == {("not_reached", "The provider could not be asked: it does not answer")}
+        assert len({id(each) for each in got}) == len(got)
+        with pytest.raises(oidc.Refusal):
+            await client.provider(made)
+        assert len(asked) == 1
+
+        # What it said once holds for so long, and for a sign-in that began with it as long as that may take.
+        client._provider = (ISSUER, time.monotonic() - oidc.KEPT_FOR - oidc.STARTED_WITHIN / 2, found)
+        assert await client.provider(made, began=True) is found
+        with pytest.raises(oidc.Refusal):
+            await client.provider(made)
+        client._provider = (ISSUER, time.monotonic() - oidc.KEPT_FOR - oidc.STARTED_WITHIN - 1, found)
+        with pytest.raises(oidc.Refusal):
+            await client.provider(made, began=True)
+
+    asyncio.run(tried())
+
+
+def test_a_sign_in_that_began_well_is_finished_while_the_provider_does_not_say_what_it_is(tmp_path: Path, idp: FakeIdp, monkeypatch: pytest.MonkeyPatch) -> None:
+    with wall(tmp_path) as admin:
+        set_up(admin)
+        hers = stranger(admin)
+        url = begin(hers)
+        monkeypatch.setattr(oidc, "KEPT_FOR", 0.0)  # (its hour is over)
+        idp.said = {"issuer": "https://another.example.org"}
+        other = stranger(admin, 51072, "192.0.2.72").post("/api/v1/oidc/begin")
+        assert (other.status_code, other.json()["code"]) == (502, "provider_refused")
+        assert refused_as(come_back(hers, idp.authorize(url, "olga"))) == "" and hers.get("/api/v1/wall").status_code == 200
 
 
 def test_what_changes_while_the_provider_is_asked_is_asked_again_before_anybody_is_let_in(tmp_path: Path, idp: FakeIdp) -> None:
@@ -643,19 +726,19 @@ def test_a_sign_in_by_the_provider_lasts_so_long_at_the_most_however_much_it_is_
     # The role is read at sign-in. Renewed by every request (and the open page asks every few seconds), a sign-in lasted 30
     # days, and somebody the provider took out of the admins' group stayed an admin all that time (review M1, probe p2).
     assert oidc.SIGNED_IN_FOR == 8 * 3600
-    monkeypatch.setattr(oidc, "SIGNED_IN_FOR", 2.0)  # (so long, here: the test waits for its end)
+    monkeypatch.setattr(oidc, "SIGNED_IN_FOR", 5.0)  # (so long, here: the test waits for its end)
     with wall(tmp_path) as admin:
         idp.people["olga"].groups = ["wall-admins"]
         set_up(admin)
         hers = stranger(admin)
+        began = time.monotonic()  # (before it: its time runs from the sign-in, not from when that was answered)
         assert refused_as(signed_in_by(hers, idp, "olga")) == ""
-        began = time.monotonic()
         assert hers.get("/api/v1/users").status_code == 200
         idp.people["olga"].groups = []  # taken out at the provider: her sign-in here ends within its time, used or not
         while hers.get("/api/v1/wall").status_code == 200:
-            assert time.monotonic() - began < 15, "the sign-in went on past its time, renewed by its use"
+            assert time.monotonic() - began < 20, "the sign-in went on past its time, renewed by its use"
             time.sleep(0.2)
-        assert time.monotonic() - began >= 2.0
+        assert time.monotonic() - began >= 5.0
         assert hers.get("/api/v1/session").json()["authenticated"] is False
         assert admin.get("/api/v1/wall").status_code == 200  # (a sign-in with a password is not the provider's: as before)
         # The button signs her in again, with the role her groups give her now: none.

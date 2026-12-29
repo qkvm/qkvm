@@ -25,7 +25,7 @@ import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
-from typing import Annotated, Any, Literal, TypeVar
+from typing import Annotated, Any, ClassVar, Literal, TypeVar
 from urllib.parse import urlsplit
 
 import httpx
@@ -37,17 +37,20 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.requests import ClientDisconnect
 
-from . import about, activity, alerts, amt, backup, chain, destinations, discover, egress, exchange, firmware, handoff, history, live, m365, metrics, oidc, open_in, proxmox, qr, screens, tailcert, tailnet, totp, unlock, video, vncdevice, webpush
+from . import about, activity, alerts, amt, backup, chain, destinations, discover, egress, exchange, firmware, handoff, history, live, m365, metrics, networks, oidc, open_in, proxmox, qr, screens, tailcert, tailnet, totp, unlock, video, vncdevice, webpush
 from ._version import __version__
 from .core import RUN_STILL_WAITING, Core, DeviceManager, auth_mark, driver_for, identity, unknown_kind
 from .devicecode import CODES
-from .kvm import FINGERBOT_PRESSES, INPUT_ASKED, KEYBOARD_ACTIONS, KEYS, MAX_PROBE, MAX_TEXT, MOST_UPLOAD, ONE_INPUT, POWER_KEY_REFUSED, PRESS_ANSWERED, PRESS_SENT, REJECTED, RETIRED, AlreadySo, Carried, Device, DeviceSpec, KvmDevice, KvmError, MediaOffer, UploadCut, bounded, can_do, fetch_certificate, fingerprint, https_instead, input_refused, listens, names_the_power_key, on_https, one_input_refused, other_way, plain, publicly_trusted, read_json, saved_fingerprint, saved_mark, system_context
+from .doors import WAITS_AT_MOST, busy, came_by, place_of
+from .kvm import FINGERBOT_PRESSES, INPUT_ASKED, KEYBOARD_ACTIONS, KEYS, MAX_PROBE, MAX_TEXT, MOST_UPLOAD, ONE_INPUT, POWER_KEY_REFUSED, PRESS_ANSWERED, PRESS_SENT, REJECTED, RETIRED, AlreadySo, Carried, Device, DeviceSpec, KvmDevice, KvmError, MediaOffer, UploadCut, bounded, can_do, fetch_certificate, fingerprint, https_instead, input_refused, listens, names_the_power_key, on_https, one_input_refused, other_way, plain, publicly_trusted, read_json, saved_fingerprint, saved_mark, stopped, system_context
 from .netbind import BindError, lan_ip, normalize, resolve, tailscale_ip
-from .served import SERVED_PATH, MOST_AT_ONCE, Binding, identity_follows, MOST_REFUSED_SAID, Lending, Opening, Slot, address_of, basic_matches, byte_range, hand_to_readers, let_go_and_give_back, read_at, same_address, scrubbed
+from .pool import done_or_not
+from .served import SERVED_PATH, MOST_AT_ONCE, Binding, identity_follows, MOST_REFUSED_SAID, Lending, NoAnswer, Opening, Slot, address_of, basic_matches, byte_range, hand_to_readers, let_go_and_give_back, read_at, same_address, scrubbed
 from .served import READERS as SERVED_READERS
 from .served import PIECE as SERVED_PIECE
 from .security import (
     COOKIE,
+    NO_THREAD,
     REMEMBER_TTL,
     SSO_LIVE_UNCONFIRMED,
     SECURITY_HEADERS,
@@ -148,6 +151,8 @@ LOG_SEAL_FIRST, LOG_SEAL_EVERY, LOG_SEAL_LOOK = 600.0, 86400.0, 900.0
 # A Microsoft 365 destination's client secret that ends soon (m365.py): looked for first so long after a start, then so often.
 SECRETS_FIRST, SECRETS_LOOK = 60.0, 900.0
 MOST_PROBLEMS_SHOWN = 50  # problems of a check of the activity log the page is given; the rest are counted
+# A failure that is no refusal: no answer in time, or one that broke off on its way. What was sent may have been done.
+MAY_BE_DONE = frozenset({"timeout", "dropped"})
 # The actions the history keeps as power events, pressed from the wall. The rest (keys, text) is the activity log's.
 POWER_ACTIONS = frozenset({"atx_power", "atx_power_long", "atx_reset", "fingerbot_power", "fingerbot_power_long", "power_on", "power_off", "bios_setup", "wol", "reboot"})
 # Hostnames every device has out of the box; useless as a tile name.
@@ -455,6 +460,14 @@ class NetbirdIn(BaseModel):
     url: str = Field("", max_length=600)
     token: str = Field("", max_length=600)
     private: bool = False
+
+
+class DiscoverIn(BaseModel):
+    """What a search for KVMs is to look through, where it is not left to itself (discover.py): networks, as 10.0.5.0/24, and
+    the tailnets whose machines are asked."""
+
+    networks: list[Annotated[str, Field(max_length=64)]] = Field([], max_length=networks.MOST_TYPED)
+    tailnets: list[Literal["tailscale", "netbird"]] = Field([], max_length=8)
 
 
 class OidcIn(BaseModel):
@@ -840,6 +853,27 @@ def _let_go_of_what_is_left() -> None:
             log.exception("what an answer that was never sent was made from could not be let go of")
 
 
+@dataclasses.dataclass
+class Looking:
+    """A search for KVMs, by whom it was asked for (discover.Search: how far it has come)."""
+
+    LOOK_EVERY: ClassVar[float] = 1.0  # seconds between two looks at whether it is still wanted
+    LEFT: ClassVar[float] = 20.0  # seconds after its page is gone, and no other of the account has asked for it, until it is stopped
+    # Seconds it takes at the most, with all it waits for: a network that answers slowly on purpose would keep everybody else from
+    # searching. Less than its page waits (static/app.js, FIND_PATIENCE), and more than the largest search where nobody answers.
+    LONGEST: ClassVar[float] = 150.0
+    KEPT: ClassVar[float] = 120.0  # seconds its answer is kept for the account that asked, whose page may not have got it
+    ON_REQUEST: ClassVar[str] = "stopped by whoever asked for it"
+
+    user_id: str
+    by: str
+    seen: float  # when a page of the account asked for it last
+    id: str = dataclasses.field(default_factory=lambda: secrets.token_hex(6))
+    search: discover.Search = dataclasses.field(default_factory=discover.Search)
+    result: dict[str, Any] | None = None  # once it has ended
+    ended: float = 0.0
+
+
 async def page_gone(request: Request) -> None:
     """Returns once the connection a request came by is gone (its body has been read). Waited for: Starlette's own question,
     `is_disconnected`, never says so behind a guard that is a middleware of its "http" kind, as this wall's is: it lets go of
@@ -948,6 +982,27 @@ class SentOnlyWhile:
                 raise
 
         await self.app(scope, receive, asked)
+
+
+class InPieces:
+    """Outside the guard: an answer goes to somebody who is not signed in a piece at a time. The web server waits for a caller
+    that takes nothing only before the next thing it is given, so a file given to it in one was out of our hands whole."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        place = place_of(scope.get("state"))
+
+        async def in_pieces(message: Any) -> None:
+            body, at = message.get("body") or b"", 0
+            while len(body) - at > WAITS_AT_MOST and place is not None and place.counted:
+                await send({**message, "body": body[at : at + WAITS_AT_MOST], "more_body": True})
+                at += WAITS_AT_MOST
+                await asyncio.sleep(0)  # (where the caller is gone, that is heard of before the next: Python writes a line for each)
+            await send({**message, "body": body[at:]} if at else message)
+
+        await self.app(scope, receive, in_pieces if scope["type"] == "http" and place is not None else send)
 
 
 class SpelledOut:
@@ -1298,7 +1353,7 @@ def create_app(core: Core) -> FastAPI:
                 data = store.snapshot(**(coming() if coming is not None else {}))
                 if leaving:
                     data["devices"] = [device for device in data["devices"] if device["id"] not in leaving]
-                await asyncio.to_thread(store.write, data)
+                await done_or_not(store.write, data)
             except OSError:
                 raise
             except Exception as ex:
@@ -2223,6 +2278,9 @@ def create_app(core: Core) -> FastAPI:
 
     async def keep_house() -> None:
         nonlocal moved_to, release_check
+        # What found no thread to be written by, the activity log's entries and who is kept signed in, is tried again.
+        core.audit.catch_up()
+        core.sessions.prune()
         # (Not while the first account is being made: its key is there before anybody is signed in with it,
         # and taken away in that moment, setup would end signed in to a wall whose saved passwords are shut.)
         if core.vault.unlocked and len(core.sessions) == 0 and not keep_unlocked() and not setting_up.locked():
@@ -2610,10 +2668,19 @@ def create_app(core: Core) -> FastAPI:
             with core.backup_copies_lock:
                 core.backup_copies.discard(copy.name)
 
+    def no_path_here(folder: str) -> backup.BackupError | None:
+        """What is wrong with a folder that is no full path on this computer: a data folder brought from Linux to Windows, or
+        back, keeps the one that was set there."""
+        if Path(folder).is_absolute():
+            return None
+        return backup.BackupError("no_folder", f"The folder set for the backups is not a full path on this computer ({folder}): choose one in Settings > Backups")
+
     def folder_fit(folder: str) -> None:
         """BackupError where backups cannot go to this folder, by how it is written (the disk is asked nothing)."""
-        if not folder or not Path(folder).is_absolute():
+        if not folder:
             raise backup.BackupError("no_folder", "No folder is set for the backups")
+        if (elsewhere := no_path_here(folder)) is not None:
+            raise elsewhere
         if backup.spelled_inside(folder, core.data_dir):  # (as a save refuses it: backups there would go with it)
             raise backup.BackupError("no_folder", "The backups' folder is in the data folder, and backups there would go with it: choose a folder elsewhere")
 
@@ -3059,6 +3126,12 @@ def create_app(core: Core) -> FastAPI:
         length = request.headers.get("content-length", "")
         public = path in PUBLIC or path.startswith(PUBLIC_UNDER)
         user, sent = (None, None) if public else asking(request)
+        # Its connection is somebody's from here on, who is signed in: it is counted no more among those that are nobody's, and
+        # so is never let go of to keep them to their number (doors.py). By the session or the token itself, never by there
+        # being one; and on the page's own files too, which nobody signs in for, so that a page being opened is not cut off.
+        place = place_of(request.scope.get("state"))
+        if place is not None and place.counted and (user if not public else asking(request, use=False, ends=False)[0]) is not None:
+            place.known()
         # A cross-site page cannot make a browser send a token: that is no ambient credential like a cookie.
         # So a script is not asked for the headers by which the page's own requests are known.
         if changing and sent is None and not same_origin(request):
@@ -3110,7 +3183,8 @@ def create_app(core: Core) -> FastAPI:
         request.state.user = user
         who = acting.set(user.name if user else "")
         try:
-            if _CHANGES.fullmatch(f"{request.method} {path}"):
+            # (A set-up wall refuses to be set up at once: anybody may ask it to, and waited behind a slow change.)
+            if _CHANGES.fullmatch(f"{request.method} {path}") and not (path == "/api/v1/setup" and core.initialized):
                 async with one_change:
                     # ...and so it may while the request waited for its turn.
                     denied = None if user is None else still_allowed(request)
@@ -3127,6 +3201,8 @@ def create_app(core: Core) -> FastAPI:
         # header, which the sender controls, and so must never decide what counts as public.
         path = request.scope["path"]
         response: Response
+        place = place_of(request.scope.get("state"))
+        by = came_by.set(place)
         try:
             if _NO_PATH.search(path):
                 # The router serves a path with a line feed after it as the path without one (its patterns end
@@ -3141,6 +3217,10 @@ def create_app(core: Core) -> FastAPI:
             # (Not the address of an image mounted on a server, which is that controller's alone: see served.py.)
             log.exception("unhandled error in %s %s", request.method, "/media/..." if path.startswith("/media/") else path)
             response = fail(500, "internal", "Something went wrong inside qKVM. The details are in its log.")
+        finally:
+            came_by.reset(by)
+            if place is not None:
+                place.busy = False
         response.headers.update(SECURITY_HEADERS)
         if is_secure(request):
             response.headers["Strict-Transport-Security"] = "max-age=31536000"
@@ -3148,6 +3228,7 @@ def create_app(core: Core) -> FastAPI:
             response.headers.setdefault("Cache-Control", "no-store")
         return response
 
+    app.add_middleware(InPieces)
     app.add_middleware(SentOnlyWhile)  # (added last: outside the guard, where a piece of an answer goes out)
     app.add_middleware(SpelledOut)  # (outside that: what a served image's answer is headed with, spelled out)
     app.add_middleware(CarriedThrough)  # (outside the guard too: an upload's own way to its body)
@@ -3190,8 +3271,8 @@ def create_app(core: Core) -> FastAPI:
 
     @app.get("/healthz")
     async def health() -> dict[str, Any]:
-        """For monitoring: answers without a login, and says no more than "running", whether it is watching, and whether
-        pictures can be made on this computer at all ("video").
+        """For monitoring: answers without a login, and says no more than "running", whether it is watching, whether
+        pictures can be made on this computer at all ("video"), and whether it can be reached wherever it is to be ("listening").
 
         "locked": it has been restarted and nobody has signed in since, so it cannot reach a single device.
         Nothing is wrong with it, and nothing is being watched: whoever monitors it wants to hear of that.
@@ -3207,6 +3288,10 @@ def create_app(core: Core) -> FastAPI:
             # "video": no video worker can start on this computer (the last that was to could not, and none has since), so
             # tiles that need one show no picture. Said as that alone: why, the tiles say to those signed in, and the log.
             said["video"] = "unavailable"
+        if core.deaf():
+            # "listening": at an address it is to listen on it cannot just now, and goes on trying. Which, and why, the
+            # settings say to an admin, and the log. (A container counts as not healthy meanwhile: healthcheck.py.)
+            said["listening"] = "not everywhere"
         return said
 
     running: dict[str, Any] = {}  # what is running, found out once: the libraries do not change under a running program
@@ -3234,6 +3319,8 @@ def create_app(core: Core) -> FastAPI:
         # collector that was given the wrong one would lock the people at its address out of signing in.
         if not given or not same_text(metrics.kept(given), expected):
             return fail(401, "unauthorized", "This needs the metrics token", **{"WWW-Authenticate": "Bearer"})
+        if (place := place_of(request.scope.get("state"))) is not None:
+            place.known()  # (a collector's, which has the token: see the guard)
         ids = list(manager.devices)
         statuses = dict(zip(ids, await asyncio.gather(*(manager.devices[i].glance() for i in ids)), strict=True))
         text = metrics.render(
@@ -3300,10 +3387,13 @@ def create_app(core: Core) -> FastAPI:
         valid = (t for t in store.tokens if t.kind == kind and (t.expires is None or t.expires > now))
         return next((t for t in valid if same_text(t.kept, kept)), None)
 
-    def current_user(request: Request) -> UserRecord | None:
-        """The account behind this request's session cookie, if it is still a valid one."""
+    def current_user(request: Request, *, use: bool = True, ends: bool = True) -> UserRecord | None:
+        """The account behind this request's session cookie, if it is still a valid one. `use`: this is the person's own request,
+        which keeps the sign-in from ending; not so where it is asked again on the program's own account (see Sessions.get).
+        `ends`: a sign-in that is found not to hold any more is ended; not so where that is asked in passing (the guard, of a
+        request nobody has to be signed in for: a proxy may leave its word about who it is out of those)."""
         token = request.cookies.get(COOKIE)
-        session = core.sessions.get(token)
+        session = core.sessions.get(token, use=use)
         if session is None:
             return None
         if session.sso:
@@ -3313,23 +3403,25 @@ def create_app(core: Core) -> FastAPI:
             named = sso_name(request, core.sso_header) if core.sso_header else None
             said = store.user_named(named) if named else None
             if said is None or said.id != session.user or said.subject:
-                core.sessions.drop(token)
+                if ends:
+                    core.sessions.drop(token)
                 return None
-            session.vouched = time.monotonic()  # (what a live line of this sign-in goes by: see live_standing)
-        request.state.sso = session.sso
+            if use:
+                session.vouched = time.monotonic()  # (what a live line of this sign-in goes by: see live_standing)
+        if ends:  # (not in passing: the answer to a request that signs somebody in by a password would go by it)
+            request.state.sso = session.sso
         if session.user.startswith("token:"):  # a screen on the wall, opened with its display link
             now = time.time()
             shown = next((t for t in store.tokens if t.id == session.user[6:] and t.kind == "display"), None)
             if shown is None or (shown.expires is not None and shown.expires <= now):
-                core.sessions.drop(token)  # the link was taken back, or has run out
+                if ends:
+                    core.sessions.drop(token)  # the link was taken back, or has run out
                 return None
             return token_user(shown)
         user = store.user(session.user)
-        if user is None or user.suspended:  # removed, or put on hold, while this browser was signed in
-            core.sessions.drop(token)
-            return None
-        if user.subject and not provider_holds(session, user):
-            core.sessions.drop(token)
+        if user is None or user.suspended or (user.subject and not provider_holds(session, user)):
+            if ends:  # removed, or put on hold, while this browser was signed in; or its provider's settings hold no more
+                core.sessions.drop(token)
             return None
         return user
 
@@ -3342,9 +3434,9 @@ def create_app(core: Core) -> FastAPI:
         settings = store.oidc
         return settings.enabled and user.issuer == settings.issuer and session.granted == oidc.granted_by(settings)
 
-    def asking(request: Request) -> tuple[UserRecord | None, TokenRecord | None]:
+    def asking(request: Request, *, use: bool = True, ends: bool = True) -> tuple[UserRecord | None, TokenRecord | None]:
         """Who makes this request: a signed-in browser, or else a script by the token it sends (returned as well)."""
-        user = current_user(request)
+        user = current_user(request, use=use, ends=ends)
         if user is not None:
             return user, None
         said = request.headers.get("authorization", "")
@@ -3416,13 +3508,15 @@ def create_app(core: Core) -> FastAPI:
         if why is None:
             return None
         log.error("A sign-out could not be written down: %s", why)
+        # (No thread to be had: no room on the disk helps that, and housekeeping, which comes by every half a minute, tries again.)
+        then = "qKVM tries again every half a minute." if why == NO_THREAD else "Make room where qKVM keeps its settings; the next sign-in or sign-out then puts it right."
         return fail(
             507, "not_saved",
             f"Signed out, but that could not be written down ({why}). If qKVM is restarted before it can be, the sign-in "
-            "that was ended works again for whoever kept a copy of it. Make room where qKVM keeps its settings; the next sign-in or sign-out then puts it right.",
+            f"that was ended works again for whoever kept a copy of it. {then}",
         )  # fmt: skip
 
-    def still_allowed(request: Request, was: UserRecord | None = None) -> JSONResponse | None:
+    def still_allowed(request: Request, was: UserRecord | None = None, *, use: bool = True) -> JSONResponse | None:
         """May whoever sent this request still make it? Asked again whenever time has passed since the last answer.
 
         The guard checks when a request comes in, again once it has arrived in full, and again when
@@ -3434,8 +3528,11 @@ def create_app(core: Core) -> FastAPI:
         It has to be the same one still, not merely somebody: a request that carries a cookie and a token was
         let in as the account, and must not go on as that account, on the strength of the token, once the
         account is gone.
+
+        `use`: whether this counts as a use of the sign-in. Not where work that goes on by itself asks over and over whether it
+        may: that is nobody at the keyboard, and the identity proxy's header it would go by came minutes ago.
         """
-        user, _ = asking(request)
+        user, _ = asking(request, use=use)
         was = was if was is not None else getattr(request.state, "user", None)
         if user is None or (was is not None and user.id != was.id):
             return fail(401, "unauthorized", "Sign in first")
@@ -3488,6 +3585,7 @@ def create_app(core: Core) -> FastAPI:
             raise KvmError("busy", "A password from this address is being checked just now. Try again in a moment.", 429)
         waiting += 1
         checking.add(ip)
+        busy()
         try:
             async with password_checks:
                 if record is None:
@@ -3567,6 +3665,8 @@ def create_app(core: Core) -> FastAPI:
         return token
 
     def with_cookie(response: R, request: Request, token: str, remember: bool) -> R:
+        if (place := place_of(request.scope.get("state"))) is not None:
+            place.known()  # (somebody's who has just signed in: not to be cut off before the answer is with them, see the guard)
         response.set_cookie(
             COOKIE,
             token,
@@ -3627,13 +3727,17 @@ def create_app(core: Core) -> FastAPI:
             core.limiter.fail(ip)
             return fail(403, "bad_setup_code", "That is not the setup code shown in qKVM's terminal")
         async with setting_up:
+            busy()
             if core.initialized:  # someone else finished setting up while this request waited
                 return fail(409, "initialized", "qKVM is already set up")
-            auth = await asyncio.to_thread(core.vault.create, body.password)
+            try:
+                auth = await done_or_not(core.vault.create, body.password)  # (or the key it makes came into the vault later, over another's)
+            except BaseException:
+                core.vault.lock()  # (the key is made before the password's own, which takes 130 MB: opened for no account)
+                raise
             user = UserRecord(id=secrets.token_hex(4), name=body.name, role="admin", auth=auth, created=time.time())
             before = (store.users, store.unlock, store.recovery, store.recovery_created)
             store.users, store.unlock = [user], None  # a new key for everything: nothing made before it opens it
-            recovery_key = await new_recovery()
 
             def not_set_up() -> None:
                 # Set up in memory only, the wall would take this password until the next restart and none after
@@ -3641,6 +3745,11 @@ def create_app(core: Core) -> FastAPI:
                 store.users, store.unlock, store.recovery, store.recovery_created = before
                 core.vault.lock()
 
+            try:
+                recovery_key = await new_recovery()
+            except BaseException:
+                not_set_up()
+                raise
             if refused := await saved("The first account", not_set_up):
                 return refused
         audit.write("setup", ip, user=user.name)
@@ -4213,6 +4322,8 @@ def create_app(core: Core) -> FastAPI:
         if yourself and (body.password or body.totp_off):
             # Here nothing is asked for. A browser left open for a minute would be an account taken over for good.
             return fail(409, "own_account", "Change your own password and second step under Settings > Security, where your current password is asked for")
+        # (Before anything is changed: this can go wrong, and what was changed before it was then in force, neither saved nor said.)
+        auth = await asyncio.to_thread(core.vault.rewrap, body.password) if body.password else user.auth
         before = (user.name, user.role, user.devices, user.groups, user.suspended, user.auth, user.totp, user.totp_codes, user.totp_step, user.totp_changes)
 
         def as_it_was() -> None:
@@ -4222,8 +4333,7 @@ def create_app(core: Core) -> FastAPI:
         was_suspended = user.suspended
         if body.suspended is not None:
             user.suspended = body.suspended
-        if body.password:
-            user.auth = await asyncio.to_thread(core.vault.rewrap, body.password)
+        user.auth = auth
         second_step_off = body.totp_off and user.totp is not None
         if second_step_off:
             user.totp, user.totp_codes, user.totp_step, user.totp_changes = None, [], 0, user.totp_changes + 1
@@ -4468,7 +4578,7 @@ def create_app(core: Core) -> FastAPI:
             if "error" in query:
                 error = oidc.error_word(query.get("error", ""))
                 raise oidc.Refusal("provider_error", "The provider did not sign this person in" + (f" ({error})" if error else ""))
-            found = await provider.provider(settings)
+            found = await provider.provider(settings, began=True)
             said_issuer = query.get("iss")
             if (said_issuer is not None and said_issuer != found.issuer) or (said_issuer is None and found.says_issuer):
                 # (RFC 9207: the browser comes back from another provider than this sign-in went to. A mix-up.)
@@ -5764,7 +5874,7 @@ def create_app(core: Core) -> FastAPI:
             audit.write("action_failed", client_ip(request), error=ex.message, **detail)
             # (No answer in time, or one that broke off on its way: it may have been done, as the page says, and the history
             # keeps that nobody knows.)
-            history_pressed(device_id, action, None if ex.code in ("timeout", "dropped") else False, ex.code, pressed_at)
+            history_pressed(device_id, action, None if ex.code in MAY_BE_DONE else False, ex.code, pressed_at)
             return fail(ex.status, ex.code, ex.message)
         except asyncio.CancelledError:
             # qKVM is being stopped, or its listeners reopened, and this request is cut off. What was sent may
@@ -5963,13 +6073,19 @@ def create_app(core: Core) -> FastAPI:
 
     def media_failed(event: str, ex: KvmError, detail: dict[str, Any], request: Request, record: DeviceRecord, mounted: str = "") -> JSONResponse:
         """A refusal of the device's, written down and said; `mounted`: the image is mounted, and what failed came after it
-        (what was not done, for the sentence: "started from it", "restarted")."""
+        (what was not done, for the sentence: "started from it", "restarted"). Where that may have been done, it is not said that
+        it was not, which would have somebody restart the machine a second time: unless no restart was asked for, or the driver
+        knows that none went out (PRESS_SENT)."""
         if ex is RETIRED:
             # (As for an action: the connection it went out on was taken away meanwhile, and it may have been done.)
             ex = KvmError("timeout", f"{record.name} was being changed while this was under way. It may have been done all the same: look at the machine before trying again.", 504)
         said = scrubbed(ex.message)  # (nothing of a mount's that the controller said back, whatever passed it on)
         audit.write(event, client_ip(request), error=said, **detail)
-        message = f"The image is mounted, and {record.name} was not {mounted}: {said}" if mounted else said
+        message = said
+        if mounted:
+            unknown = ex.code in MAY_BE_DONE and detail["restart"] and PRESS_SENT.get() is not False
+            known = f"whether {record.name} was {mounted} is not known" if unknown else f"{record.name} was not {mounted}"
+            message = f"The image is mounted, and {known}: {said}"
         return JSONResponse({"code": ex.code, "message": message, "mounted": bool(mounted)}, status_code=ex.status)
 
     def media_held(request: Request, device_id: str, record: DeviceRecord, image: str, restart: bool, drops: bool = False) -> JSONResponse | None:
@@ -6082,6 +6198,7 @@ def create_app(core: Core) -> FastAPI:
                 detail["sha256"] = mounted["sha256"]  # (an image qKVM carried there, and still that one)
             audit.write("media_mounted", client_ip(request), **detail, **({"note": note} if note else {}))
             notes += [note] if note else []
+            PRESS_SENT.set(None)  # (for what follows: see media_failed)
             if body.boot != "none":
                 try:
                     note = await device.media_boot(body.boot, restart=restart, still=still_theirs)
@@ -6320,6 +6437,8 @@ def create_app(core: Core) -> FastAPI:
                 lending.refused.add("range")
                 log.info("%s: its controller asked for %s with a range that could not be read as asked (%s), and was refused", record.name, lending.name, asked or "none")
             return Response(status_code=416, headers={"Content-Range": f"bytes */{lending.image.size}", "Accept-Ranges": "bytes"})
+        if (place := place_of(request.scope.get("state"))) is not None:
+            place.known()  # (its controller's, which reads an image for hours: not one of nobody's any more, see the guard)
         # Its place among MOST_AT_ONCE is taken here, before the first wait, by a HEAD as well: reads that come together are
         # counted together (its M1: it was taken after the file was open, and never by a HEAD: 32 at once were all
         # taken). It is given back once, on every road, by the reader thread that lets go of the file: never by this
@@ -6456,7 +6575,7 @@ def create_app(core: Core) -> FastAPI:
 
         if refused := await saved("Its Open in links", undo):
             return refused
-        audit.write("open_in_changed", client_ip(request), device=record.name, device_id=device_id, open_in=links, **({"was": was} if was else {}))
+        audit.write("open_in_changed", client_ip(request), device=record.name, device_id=device_id, open_in=links, **({"open_in_was": was} if was else {}))
         return JSONResponse({"ok": True, "open_in": links})
 
     # --- the live line: one WebSocket per viewer, the picture down, keys and the mouse up (live.py) ---------------
@@ -6679,6 +6798,7 @@ def create_app(core: Core) -> FastAPI:
             "listening": core.listening,
             "missing": core.missing,
             "bind_error": core.bind_error,
+            "not_listening": core.deaf(),  # addresses it was to listen on and cannot just now, each with why: it goes on trying
             "cert_fingerprint": core.cert_fingerprint if core.https else None,
             # Tailscale's certificate for this computer's name (--tls-tailscale): which, until when, or why none. None: not asked for.
             "tailscale_certificate": core.tailscale_cert.view() if core.tailscale_cert is not None and core.https else None,
@@ -6693,6 +6813,8 @@ def create_app(core: Core) -> FastAPI:
             bind = normalize(body.bind)
         except BindError as ex:
             return fail(422, "invalid", str(ex))
+        # (Before anything is changed: it can go wrong, and what was changed before it was then in force, neither saved nor said.)
+        addresses, _ = await asyncio.to_thread(resolve, core.bind_override or bind)
         server = store.server
         was = core.https
         before = (server.bind, server.port, server.https, server.interval)
@@ -6706,21 +6828,27 @@ def create_app(core: Core) -> FastAPI:
             server.bind, server.port, server.https, server.interval = before
             core.cert_fingerprint = shown  # (what is served is the certificate of before: that is the one to show)
 
-        addresses, _ = await asyncio.to_thread(resolve, core.bind)
-        if core.https:
-            # Made before anything is saved: HTTPS that is switched on and has no certificate is a qKVM that
-            # does not start again. And made now so the page can show the fingerprint before the browser's
-            # warning appears.
-            try:
-                await asyncio.to_thread(core.prepare_tls, addresses)
-            except Exception as ex:  # the disk takes none; what it would have to name cannot be named; or whatever else
-                as_it_was()
-                log.error("the certificate for HTTPS could not be made or read: %s", ex)
-                why = ex.strerror if isinstance(ex, OSError) and ex.strerror else ex
-                return fail(507, "no_certificate", f"The certificate for HTTPS could not be made ({why}), so nothing was changed.")
-            # It was made anew (another address to be good for, or its time nearly up): served from now on,
-            # and not only shown. Shown and not served, whoever compares the two sees an attack that is none.
-            restart = restart or (was and core.cert_fingerprint != shown)
+        try:
+            if core.https:
+                # Made before anything is saved: HTTPS that is switched on and has no certificate is a qKVM that
+                # does not start again. And made now so the page can show the fingerprint before the browser's
+                # warning appears.
+                try:
+                    await done_or_not(core.prepare_tls, addresses)
+                except Exception as ex:  # the disk takes none; what it would have to name cannot be named; or whatever else
+                    as_it_was()
+                    log.error("the certificate for HTTPS could not be made or read: %s", ex)
+                    why = ex.strerror if isinstance(ex, OSError) and ex.strerror else ex
+                    return fail(507, "no_certificate", f"The certificate for HTTPS could not be made ({why}), so nothing was changed.")
+                # It was made anew (another address to be good for, or its time nearly up): served from now on,
+                # and not only shown. Shown and not served, whoever compares the two sees an attack that is none.
+                restart = restart or (was and core.cert_fingerprint != shown)
+            # Worked out in a worker thread: finding the Tailscale address means running a program. (And before the save: with no
+            # thread for it after that, what was saved was answered as gone wrong.)
+            urls = await asyncio.to_thread(core.urls, addresses, core.port, core.https)
+        except BaseException:
+            as_it_was()
+            raise
         # (Where qKVM listens, of all things, must not be changed by whatever is saved next, after this was refused.)
         if refused := await saved("These settings", as_it_was):
             return refused
@@ -6729,8 +6857,6 @@ def create_app(core: Core) -> FastAPI:
         if restart:
             # Let this response reach the browser before the listeners are replaced.
             asyncio.get_running_loop().call_later(0.5, core.request_restart)
-        # Worked out in a worker thread: finding the Tailscale address means running a program.
-        urls = await asyncio.to_thread(core.urls, addresses, core.port, core.https)
         return JSONResponse(
             {"restart": restart, "urls": urls, "cert_fingerprint": core.cert_fingerprint if core.https else None}
         )
@@ -6745,7 +6871,11 @@ def create_app(core: Core) -> FastAPI:
     @app.put("/api/v1/settings/media")
     async def put_media_settings(body: MediaSettingsIn, request: Request) -> Response:
         folder, address = body.folder.strip(), body.address.strip()
-        if folder and not (os.path.isabs(folder) and await asyncio.to_thread(os.path.isdir, folder)):
+        try:
+            there = os.path.isabs(folder) and await core.served.there(folder)
+        except NoAnswer as ex:
+            return fail(504, "timeout", f"{ex}: nothing was saved")
+        if folder and not there:
             return fail(422, "invalid", f"{folder} is no folder on the computer qKVM runs on: name the whole path of a folder that is there.")
         if address:
             said = address_of(address)
@@ -6906,8 +7036,10 @@ def create_app(core: Core) -> FastAPI:
             return fail(503 if ex.code == "locked" else 409, ex.code, ex.message)
         # The last backup this wall made, by the name it saved: not a look through the folder (another key's, a name later than
         # now), and read on the folder's own threads, bounded.
-        if not kept.last_name or not kept.folder or not Path(kept.folder).is_absolute():
+        if not kept.last_name or not kept.folder:
             return fail(404, "no_backup", "There is no backup in the folder yet")
+        if (elsewhere := no_path_here(kept.folder)) is not None:
+            return fail(409, elsewhere.code, elsewhere.message)
         if not backup.made_with(kept.last_name, kept.key_id):
             # (The last one made was made with the key before, which this key does not open: none of this key's yet.)
             return fail(404, "no_backup", "No backup has been made with this key yet: the last one was made with the key before, and opens with its kit")
@@ -7420,16 +7552,130 @@ def create_app(core: Core) -> FastAPI:
         own = await own_addresses()
         return tailnet.NetbirdApi(settings.url, token, settings.private, own.addresses, own.ports), None
 
+    looked: list[Looking] = []  # the search under way, or the last one (at the most one)
+
+    def looking_of(request: Request) -> Looking | None:
+        """The search under way or the last one, where whoever asks is who asked for it."""
+        return next((looking for looking in looked if looking.user_id == request.state.user.id), None)
+
+    @app.get("/api/v1/discover")
+    async def what_to_search(request: Request) -> Response:
+        """Which networks a search could look through, and how far the one under way has come. Sends nothing to anybody."""
+        (listed, _, left_out), there = await asyncio.gather(discover.own_networks(), discover.tailnets_there(bool(store.netbird.url and store.netbird.secret)))
+        said: dict[str, Any] | None = None
+        mine = looking_of(request)
+        if mine is not None:
+            mine.seen = time.monotonic()
+        if looked and looked[0].result is None:
+            search = looked[0].search
+            said = {
+                "running": True, "mine": mine is not None, "by": looked[0].by, "id": looked[0].id, "network": search.network,
+                "asked": search.asked, "of": search.of, "seconds": round(time.monotonic() - search.began),
+            }  # fmt: skip
+        elif mine is not None and mine.result is not None and time.monotonic() - mine.ended < Looking.KEPT:
+            said = {"running": False, "mine": True, "by": mine.by, "id": mine.id, "result": placed(mine.result)}
+        return JSONResponse({
+            "networks": [
+                {
+                    "network": str(one.network), "address": str(one.address), "name": one.name, "main": one.main, "virtual": one.virtual, "about": one.about, "part_of": str(one.part_of) if one.part_of else None, "guessed": one.guessed,
+                }
+                for one in listed
+            ],
+            "tailnets": [{"id": word, "name": discover.TAILNETS[word]} for word in there],
+            "container": core.container, "left_out": left_out, "search": said,
+        })  # fmt: skip
+
+    @app.post("/api/v1/discover/count")
+    async def count_addresses(body: DiscoverIn) -> Response:
+        """How many addresses a search of these networks would ask, and of which networks (one that lies in another is that one),
+        or why it may not be made. Asks nobody."""
+        try:
+            kept = networks.chosen(body.networks)
+        except networks.NotAllowed as ex:
+            return fail(422, "invalid", str(ex))
+        own = (await discover.own_networks())[1]
+        return JSONResponse({"networks": [str(network) for network in kept], "addresses": sum(len(networks.asked_of(network, own)) for network in kept)})
+
+    @app.delete("/api/v1/discover")
+    async def stop_search(request: Request, of: str = "") -> Response:
+        """Stop the search under way: what it had found is its answer. Whoever asked for it does, and any other admin who names it
+        (`of`: its id, so that it is never one that has taken its place meanwhile), which is written down."""
+        running = next((looking for looking in looked if looking.result is None), None)
+        if running is None or (of and of != running.id):
+            return fail(404, "not_found", "No search is running" if running is None else "That search is over")
+        user = request.state.user
+        if running.user_id == user.id:
+            running.search.stop(Looking.ON_REQUEST)
+        elif not of:
+            return fail(409, "busy", f"The search under way is {running.by}'s")
+        elif running.search.stop(f"stopped by {user.name}", f"{user.name} stopped it"):  # (and not where it was stopped already)
+            audit.write("search_stopped", client_ip(request), account=running.by)
+        return JSONResponse({"stopped": True})
+
     @app.post("/api/v1/discover")
-    async def find_kvms() -> Response:
-        """Look on this computer's own networks for KVMs that could be added."""
+    async def find_kvms(request: Request, body: DiscoverIn | None = None) -> Response:
+        """Look for KVMs that could be added: on this computer's own network and its tailnets, or where the body says."""
+        choice: discover.Choice | None = None
+        if body is not None and body.model_fields_set:  # (an object that says neither is no choice, as no body is)
+            try:
+                choice = discover.Choice(tuple(networks.chosen(body.networks)), frozenset(body.tailnets))
+            except networks.NotAllowed as ex:
+                return fail(422, "invalid", str(ex))
+            if not choice.networks and not choice.tailnets:
+                return fail(422, "invalid", "Choose a network to look through, or type one")
         if scanning.locked():
             return fail(409, "busy", "A search is already running")
         async with scanning:
-            netbird, unasked = await netbird_api()
-            result = await discover.scan(netbird)
-            if unasked is not None and await asyncio.to_thread(tailnet.netbird_command) is None:
-                result["notes"].append(unasked)
+            looking = Looking(user_id=request.state.user.id, by=request.state.user.name, seen=time.monotonic())
+            looked[:] = [looking]  # (before anything is waited for: a Stop counts from here on)
+            try:
+                netbird, unasked = await netbird_api() if choice is None or "netbird" in choice.tailnets else (None, None)
+                # Beyond this computer's own network and its tailnets a search is one of somebody's choosing, and written down.
+                usual = {one.network for one in (await discover.own_networks())[0] if one.main} if choice is not None and choice.networks else set()
+                chosen = [str(network) for network in choice.networks if network not in usual] if choice is not None else []
+                if refused := still_allowed(request, use=False):
+                    return refused
+                finding = asyncio.create_task(discover.scan(netbird, choice, looking.search))
+                leaving = asyncio.create_task(page_gone(request))
+                result: dict[str, Any] | None = None
+                gone = None
+                try:
+                    while not (await asyncio.wait({finding}, timeout=Looking.LOOK_EVERY))[0]:
+                        if still_allowed(request, use=False):
+                            looking.search.stop("stopped: whoever asked for it may no longer do that")
+                        elif leaving.done():
+                            # Its page was closed, or loaded anew: a hidden one keeps its connection. The next one of the same account
+                            # that asks how far it has come takes it up; nobody's, it is not left to hold up another's search.
+                            gone = gone or time.monotonic()
+                            if time.monotonic() - max(gone, looking.seen) > Looking.LEFT:
+                                looking.search.stop("stopped: its page was closed")
+                        if time.monotonic() - looking.search.began > Looking.LONGEST:
+                            most = f"one search takes {Looking.LONGEST:.0f} seconds at the most"
+                            looking.search.stop(f"stopped: {most}", most)
+                    result = finding.result()
+                finally:
+                    if not finding.done():  # (qKVM is being stopped: the request is let go of, and at its next wait it is over)
+                        looking.search.stop("stopped, as qKVM was")
+                    looking.result, looking.ended = result, time.monotonic()
+                    if chosen:
+                        why = looking.search.stopped or ("it failed: qkvm.log says why" if result is None else "")
+                        audit.write(
+                            "networks_searched", client_ip(request), networks=chosen, asked=looking.search.begun,
+                            found=looking.search.found if result is None else len(result["found"]), **({"note": why} if why else {}),
+                        )  # fmt: skip
+                    await stopped([finding, leaving])
+                if unasked is not None and await asyncio.to_thread(tailnet.netbird_command) is None:
+                    result["notes"].append(unasked)
+            finally:
+                if looking.result is None:  # (it never began, or came to no answer: there is none to hand over later)
+                    looked.clear()
+        if refused := still_allowed(request, use=False):
+            return refused
+        return JSONResponse(placed(result))
+
+    def placed(result: dict[str, Any]) -> dict[str, Any]:
+        """What a search found, with where each of it is on the wall already, as the wall is now."""
+        result = {**result, "found": [dict(entry) for entry in result["found"]]}
         on_wall = {urlsplit(d.url).hostname: d for d in store.devices}
         by_mark = {mark: d for d in store.devices if (mark := identity(d)) is not None}
         for entry in result["found"]:
@@ -7449,24 +7695,27 @@ def create_app(core: Core) -> FastAPI:
             gone = live is not None and (live._status or {}).get("state") == "offline"
             entry["moved_from"] = urlsplit(same.url).netloc if gone and same is not None else None
         # From inside a container the network that can be looked through is the container's: said, not left to be wondered at.
-        return JSONResponse({**result, "container": core.container})
+        return {**result, "container": core.container}
 
     # --- NetBird's management API (tailnet.py, 0.4.0) --------------------------------------------------------------------
     # Asked for the machines of a NetBird network where NetBird's client is not on this computer (qKVM in a container beside
     # NetBird's own). An admin's: the token sealed by the vault, never handed back, sent to the address it was entered for and
     # to no other; settings that do not work are not saved.
 
-    async def netbird_view() -> dict[str, Any]:
+    async def netbird_here() -> bool:
+        return await asyncio.to_thread(tailnet.netbird_command) is not None
+
+    def netbird_view(client: bool) -> dict[str, Any]:
         settings = store.netbird
         return {
             "url": settings.url, "has_token": bool(settings.secret), "private": settings.private,  # (never the token)
             # NetBird's client is on this computer: it is asked, and these settings are not needed.
-            "client": await asyncio.to_thread(tailnet.netbird_command) is not None,
+            "client": client,
         }  # fmt: skip
 
     @app.get("/api/v1/netbird")
     async def get_netbird() -> dict[str, Any]:
-        return await netbird_view()
+        return netbird_view(await netbird_here())
 
     @app.put("/api/v1/netbird")
     async def set_netbird(body: NetbirdIn, request: Request) -> Response:
@@ -7495,6 +7744,7 @@ def create_app(core: Core) -> FastAPI:
             except tailnet.Unasked as ex:
                 return fail(502, "provider_refused", f"{ex}. Nothing was saved.")
             made.secret = core.vault.encrypt(given, tailnet.SEALED_FOR) if given else before.secret
+        client = await netbird_here()  # (before the save: with no thread for it after that, what was saved was answered as gone wrong)
         async with one_change:
             if refused := still_allowed(request):
                 return refused
@@ -7509,7 +7759,7 @@ def create_app(core: Core) -> FastAPI:
                 return refused
         token_was = {"token": "replaced"} if given else {"token": "removed"} if before.secret and not made.secret else {}
         audit.write("netbird_changed", client_ip(request), url=url or None, private=made.private, **token_was)
-        return JSONResponse({**await netbird_view(), "peers": found})
+        return JSONResponse({**netbird_view(client), "peers": found})
 
     @app.post("/api/v1/proxmox/guests")
     async def proxmox_guests(body: ProxmoxIn) -> Response:

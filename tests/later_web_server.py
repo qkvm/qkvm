@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import socket
+import struct
 import sys
 import time
 import types
@@ -120,7 +121,9 @@ def main(what: str) -> None:
         first = [asked(connection) for connection in connections]
         gone = [let_go(connection) for connection in connections]
         again = [None if was_let_go else asked(connection) for connection, was_let_go in zip(connections, gone, strict=True)]
+        # (With a reset: the wall stops the web server's clock then, by its name, where it has that name: cli.Http.)
         for connection in connections:
+            connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("hh" if sys.platform == "win32" else "ii", 1, 0))
             connection.close()
         # Two more, with the time for a request's head and the short keep-alive made 1 s: one that sent a request with the
         # beginning of the next (`ahead`), and one kept between requests (`idle`). How long after its answer each was let go.

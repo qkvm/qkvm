@@ -5,6 +5,9 @@ the note, and the page and the activity log said that it was stopped and had to 
 2026-12-25). It asks before each thing it changes now, and the last step is waited for and said as it ended; where it has
 not ended by then, that it is not known, and nothing else is begun until it has (the merged review, 2). And one that is killed
 over a version that is there already leaves no half of it (3).
+
+Nor does one that failed: where no thread could be started for a step of it, the pool kept that step, and the next thread to come
+free did it. The last one so named a version that was said to have failed, and the next start of qKVM ran it.
 """
 
 from __future__ import annotations
@@ -30,6 +33,7 @@ from qkvm import server, vault
 from qkvm import update as update_module
 from qkvm.update import UpdateError, Updater
 from tests.fake_github import FakeGitHub, make_wheel
+from tests.no_threads import FewThreads
 from tests.test_update import updater
 from tests.test_wall import PASSWORD, wall
 from tests.test_what_an_admin_asked_for_is_not_done_once_they_may_not import an_update_to_install, written
@@ -370,3 +374,35 @@ def test_whatever_the_moment_what_is_said_is_what_came_of_it(github: FakeGitHub,
             assert starter.active_update(data) == data / "updates" / "9.9.8" / "qkvm", (seed, n)
             assert asyncio.run(update.install()) == "9.9.9", (seed, n)
         assert is_whole(data), (seed, n)
+
+
+@pytest.mark.parametrize("step", ["the unpacking", "the last one"])
+def test_a_step_that_found_no_thread_is_not_done_by_the_next_one_that_comes_free(github: FakeGitHub, tmp_path: Path, step: str) -> None:
+    data = tmp_path / "data"
+    update = with_the_one_before(github, data)
+    before = starter.pointer(data)
+
+    async def fails() -> Exception:
+        pool, asked = FewThreads(1), []
+
+        def still() -> bool:  # (asked right before the unpacking, and right before the last step)
+            asked.append(1)
+            if len(asked) == (1 if step == "the unpacking" else 2):
+                pool.hold()
+                asyncio.get_running_loop().set_default_executor(pool)
+            return True
+
+        try:
+            with pytest.raises((UpdateError, RuntimeError)) as failed:
+                await update.install(still)
+            assert pool.refused
+            return failed.value
+        finally:
+            pool.came_free()
+
+    error = asyncio.run(fails())
+    assert starter.pointer(data) == before, "said to have failed, and the next start runs it"
+    assert step == "the last one" or not (data / "updates" / "9.9.9.tmp").exists(), "unpacked after all, maybe into the next install"
+    assert isinstance(error, UpdateError) and update.state == "failed" and "can't start new thread" in (update.error or ""), update.error
+    assert asyncio.run(update.install()) == "9.9.9" and is_whole(data)
+    assert sorted(each.name for each in (data / "updates").iterdir()) == ["9.9.8", "9.9.9", "current.json"]

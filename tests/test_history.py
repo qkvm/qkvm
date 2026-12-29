@@ -1852,7 +1852,8 @@ def test_a_press_is_kept_at_the_moment_it_was_pressed_where_the_wall_waits_to_se
             wait_until(lambda: len(admin.get(hist(one, what="events")).json()["rows"]) >= 2, "the power events never came")
             events = admin.get(hist(one, what="events")).json()["rows"]
             assert [(row["kind"], row["what"]) for row in events] == [("pressed", "power_on"), ("power", "on")]
-            assert events[0]["t"] - pressed_at < 0.5
+            # (By the two events, and not by this test's clock: two seconds lie between the press and the PC that is on.)
+            assert events[1]["t"] - events[0]["t"] >= 1.0, events
     finally:
         pc.stop()
 

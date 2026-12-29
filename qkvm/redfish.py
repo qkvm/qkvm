@@ -57,6 +57,7 @@ from .kvm import (
     LOGIN_RETRY,
     MAX_REPLY,
     NO_SAID,
+    PRESS_SENT,
     REJECTED,
     RETIRED,
     TOKEN,
@@ -86,7 +87,7 @@ from .kvm import (
     ws_error,
 )
 from .netbind import sent_at_once
-from .served import LEND_GRACE, SERVED_PATH, SUFFIX, FolderImage, Lending, Served, Superseded, addresses_of, scrubbed
+from .served import LEND_GRACE, SERVED_PATH, SUFFIX, FolderImage, Lending, NoAnswer, Served, Superseded, addresses_of, scrubbed
 
 if TYPE_CHECKING:
     from .openbmc import OpenBmcScreen  # (made where it is needed: it is a VNC reader's, and that reader uses this file)
@@ -3360,6 +3361,7 @@ class RedfishDevice(Device):
             # Which server answers, at every look, as before a button: what the tile shows of a server is this one's, and
             # another one's power, sensors and name do not go into its history, alerts and metrics.
             system, _ = await self._checked_read(places["system"])
+            self._system_seen(system)  # (as it is read: held back until this look's other answers, it went over a newer reading)
         except KvmError as ex:
             if ex.code == "another_machine":
                 # (Said at once, and not as one of its moments: nothing of the other server's is shown as this one's.)
@@ -3410,7 +3412,7 @@ class RedfishDevice(Device):
         # a setting may have been changed, whoever had the console may have left.
         no_screen = self._no_screen if time.monotonic() < self._console_retry_at else None
         itself = await self._itself()  # (first: it may say there is no console of either kind)
-        await self._media_look(system)  # (its virtual CD-ROM drive: what is in it, said on the tile)
+        await self._media_look()  # (its virtual CD-ROM drive: what is in it, said on the tile)
         has_screen = self._has_console is not False and no_screen is None
         rfb_screen = self._openbmc_screen()
         if rfb_screen is not None:
@@ -3589,6 +3591,10 @@ class RedfishDevice(Device):
                 # qKVM is being stopped: nothing is awaited here (it must not hold the stop up), and whoever reads the log
                 # learns what may be left on the server.
                 log.warning("%s: stopped while %s: its %s boot override may be set for the next boot", self.label, ov.doing, ov.enabled.lower().replace("once", "one-time"))
+            raise
+        except KvmError:
+            if steps.at not in ("restarting", "waiting"):
+                PRESS_SENT.set(False)  # (its override may be set, and nothing was restarted: that is known, and is said so)
             raise
 
     async def _setup_steps(self, still: Callable[[], bool] | None, steps: SetupSteps) -> str | None:
@@ -4149,10 +4155,9 @@ class RedfishDevice(Device):
         self._override_seen = boot_override(system)
         self._system_media = self._own_media(system)
 
-    async def _media_look(self, system: dict[str, Any], urgent: bool = False, force: bool = False) -> None:
+    async def _media_look(self, urgent: bool = False, force: bool = False) -> None:
         """The drive, read at a look at the server (every MEDIA_LOOK_EVERY seconds; `force`: now), for the tile. A read that
         fails leaves what was read before (one of the controller's moments), and is asked again at the next turn."""
-        self._system_seen(system)
         if self.served is None or (not force and time.monotonic() - self._media_at < MEDIA_LOOK_EVERY):
             return
         self._media_at = time.monotonic()
@@ -4295,9 +4300,13 @@ class RedfishDevice(Device):
         served = self._served()
         place = (await self._find(urgent=True))["system"]
         system, _ = await self._checked_read(place, urgent=True)  # (which server answers: what is in its drive is this one's)
+        self._system_seen(system)
         await self._itself(urgent=True)  # (where the controller keeps its virtual media, and AMI's switch for them)
-        await self._media_look(system, urgent=True, force=True)
-        images, unseen, left_out = await served.images()
+        await self._media_look(urgent=True, force=True)
+        try:
+            images, unseen, left_out = await served.images()
+        except NoAnswer as ex:
+            images, unseen, left_out = [], [f"{ex}."], 0
         return {
             "images": [{"id": one.name, "name": one.name, "where": None, "size": one.size, "partial": False, "sha256": None} for one in images],
             "unseen": unseen, "left_out": left_out, "notes": self._media_notes(served), "space": None, "served_from": served.base(),
@@ -4481,7 +4490,10 @@ class RedfishDevice(Device):
         served = self._served()
         if not IMAGE_NAME.fullmatch(image) or not image.lower().endswith(SUFFIX):
             raise KvmError("invalid", "That is not an image of the folder qKVM serves them from", 422)
-        found = await served.image(image)
+        try:
+            found = await served.image(image)
+        except NoAnswer as ex:
+            raise KvmError("action_failed", f"{ex}. Nothing was sent.", 409) from None
         if found is None:
             raise KvmError("changed", f"{image} is not in the folder for server images: look again.", 409)
         base = served.base()

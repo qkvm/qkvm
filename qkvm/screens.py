@@ -35,13 +35,14 @@ import math
 import os
 import re
 import time
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from ._folders import own_folder, private
 from .kvm import Snapshot, picture_size
+from .pool import done_or_not
 
 log = logging.getLogger("qkvm")
 
@@ -333,10 +334,19 @@ class ScreenWatch:
             if each.unchanged:
                 events.extend(self._same(each, found, compared.get(each.device_id), now, paused))
         if any(not event.back and event.picture is not None for event in events):
-            await asyncio.to_thread(self._keep_all, events)
+            await self._or_without(self._keep_all, events)
         if (text := self._to_write()) is not None:
-            await asyncio.to_thread(self._write, text)
+            await self._or_without(self._write, text)
         return events
+
+    async def _or_without(self, work: Callable[[Any], None], given: Any) -> None:
+        """What is kept of a round's events, in a worker thread. Where there is none for it they are told without it: they count as
+        told from here on, and an alert whose picture found no thread was told to nobody. (Which alerts stand is written at
+        the next round then.)"""
+        try:
+            await done_or_not(work, given)
+        except (RuntimeError, MemoryError) as ex:
+            log.warning("what belongs to a screen alert could not be kept: %s", ex or type(ex).__name__)
 
     def _dark(self, each: Watched, machine: _Machine, now: float, paused: bool) -> list[Event]:
         state = each.state

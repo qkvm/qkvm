@@ -44,8 +44,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import itertools
 import json
 import logging
+import queue
 import struct
 import threading
 import time
@@ -877,33 +879,184 @@ def test_e3_the_decoders_queue_says_why_decoding_stopped() -> None:
 
 
 def test_e3_a_decoder_behind_lets_go_of_what_waits_up_to_the_next_key_frame_and_asks_for_one(monkeypatch: pytest.MonkeyPatch) -> None:
-    # (Pulled back from 0.3.0.) Four units waiting to be decoded (a busy computer) ended decoding, and with it the connection:
-    # the keys, the buttons held and the JetKVM's one viewer, made anew. What waits is let go of instead, and what comes
+    # (Pulled back from 0.3.0.) Units waiting to be decoded (a busy computer) ended decoding, and with it the connection: the
+    # keys, the buttons held and the JetKVM's one viewer, made anew. What waits is let go of instead, and what comes
     # after it, up to the next key frame (each picture between needs the ones before it), and the JetKVM is asked for one
     # (at most once a second, while none has come); decoding goes on from it.
     from qkvm import video
 
     asked: list[int] = []
     behind = video.BoundedDecoderQueue(ask_key_frame=lambda: asked.append(behind.qsize()))
-    for data in (KEY_FRAME, P_FRAME, P_FRAME, P_FRAME):
+    for data in (KEY_FRAME, *[P_FRAME] * 7):
         behind.put(unit(data))
-    assert behind.qsize() == 4 and behind.let_go == 0 and asked == []
+    assert behind.qsize() == 8 and behind.let_go == 0 and asked == []
     for data in (P_FRAME, P_FRAME_AFTER_AUD, P_FRAME, P_FRAME):  # (the decoder still behind)
         behind.put(unit(data))
     assert not behind.stopped and behind.ended is None, (behind.stopped, behind.ended)
-    assert behind.qsize() == 0 and behind.let_go == 8 and asked == [0], (behind.qsize(), behind.let_go, asked)
+    assert behind.qsize() == 0 and behind.let_go == 12 and asked == [0], (behind.qsize(), behind.let_go, asked)
     behind.put(unit(KEY_FRAME_SHORT_CODES))
     behind.put(unit(P_FRAME))
-    assert behind.qsize() == 2 and behind.let_go == 8 and asked == [0]
+    assert behind.qsize() == 2 and behind.let_go == 12 and asked == [0]
     assert [task[1].data for task in list(behind.queue)] == [KEY_FRAME_SHORT_CODES, P_FRAME]
     # Behind again, and no key frame for a while: asked again once a second (here, at every unit), and an IDR slice alone
     # (no parameter sets before it) is one too.
     monkeypatch.setattr(video, "KEY_FRAME_ASK_EVERY", 0.0)
-    for data in (P_FRAME, P_FRAME, P_FRAME, P_FRAME):
+    monkeypatch.setattr(video, "KEY_FRAME_ASK_APART", 0.0)
+    for data in [P_FRAME] * 8:
         behind.put(unit(data))
     assert behind.qsize() == 0 and len(asked) == 3, (behind.qsize(), asked)
     behind.put(unit(IDR_ALONE))
     assert behind.qsize() == 1 and not behind.stopped
+
+
+def test_e3_a_decoder_held_up_for_a_tenth_of_a_second_lets_go_of_no_picture() -> None:
+    # A second person signed in while somebody watched a JetKVM: the check of a password takes a processor for a third of a
+    # second, and on a computer with few of them one exchange with the video worker then took 50 to 100 ms in place of 3
+    # (measured with the stand-in at 60 pictures a second). Four units is 67 ms of those: they were let go of, and the
+    # picture stood still up to the next key frame.
+    from qkvm import video
+
+    asked: list[int] = []
+    units = video.BoundedDecoderQueue(ask_key_frame=lambda: asked.append(1))
+    held_up, go_on = threading.Event(), threading.Event()
+    decoded: list[bytes] = []
+
+    class HeldUpOnce:
+        def __init__(self, worker: Any) -> None:
+            self.worker = SimpleNamespace(close=lambda: None)
+
+        def decode(self, encoded: Any) -> list[Any]:
+            if not decoded:
+                held_up.set()
+                assert go_on.wait(20)
+            decoded.append(encoded.data)
+            return []
+
+    loop = asyncio.new_event_loop()
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(video, "H264Decoder", HeldUpOnce)
+        decoding = threading.Thread(target=video.decoder_worker, args=(loop, units, queue.Queue()), daemon=True)
+        decoding.start()
+        try:
+            sent = [KEY_FRAME, *(P_FRAME + bytes([n]) for n in range(7))]  # (the first is held up; seven more are 117 ms)
+            units.put(unit(sent[0]))
+            assert held_up.wait(20)
+            for data in sent[1:]:
+                units.put(unit(data))
+            assert units.let_go == 0 and asked == [] and not units.awaiting_key_frame, (units.let_go, asked)
+            go_on.set()
+            until = time.monotonic() + 20
+            while len(decoded) < len(sent) and time.monotonic() < until:
+                time.sleep(0.01)
+            assert decoded == sent  # every one of them, and in the order they came
+        finally:
+            go_on.set()
+            units.put(None)
+            decoding.join(20)
+            loop.close()
+
+
+def test_e3_a_decoder_that_falls_behind_again_once_a_key_frame_came_does_not_wait_out_the_second_for_the_next(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The second between two asks is for one that got no answer (it goes over UDP). It was counted from an ask that had
+    # been answered as well: decoding that fell behind twice within a second (during one sign-in) left the picture standing
+    # for the rest of the second, 0.8 s as measured.
+    from qkvm import video
+
+    clock = [100.0]
+    monkeypatch.setattr(video, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    asked: list[float] = []
+    behind = video.BoundedDecoderQueue(ask_key_frame=lambda: asked.append(clock[0]))
+
+    def falls_behind() -> None:
+        while not behind.awaiting_key_frame:
+            behind.put(unit(P_FRAME))
+
+    falls_behind()
+    assert asked == [100.0]
+    clock[0] = 100.1
+    behind.put(unit(KEY_FRAME))  # the answer
+    clock[0] = 100.2
+    falls_behind()
+    clock[0] = 100.26  # (a quarter of a second after the ask before, at the soonest: see the next test)
+    behind.put(unit(P_FRAME))
+    assert asked == [100.0, 100.26]
+    for later in (100.6, 101.2, 101.3, 102.2, 102.4):  # (no answer to this one: asked again after each second)
+        clock[0] = later
+        behind.put(unit(P_FRAME))
+    assert asked == [100.0, 100.26, 101.3, 102.4], asked
+
+
+def test_e3_a_decoder_behind_for_an_hour_asks_for_no_more_than_four_key_frames_a_second(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A computer too busy for its video all day long, whose JetKVM answers every ask at once: a key frame is many times the
+    # size of another picture, and the way to a JetKVM may be a slow one. (60 units a second, none ever decoded.)
+    from qkvm import video
+
+    clock = [1000.0]
+    monkeypatch.setattr(video, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    asked: list[float] = []
+    behind = video.BoundedDecoderQueue(ask_key_frame=lambda: asked.append(clock[0]))
+    answered = 0
+    for n in range(3600 * 60):
+        clock[0] = 1000.0 + n / 60
+        if len(asked) > answered:
+            answered = len(asked)
+            behind.put(unit(KEY_FRAME))
+        else:
+            behind.put(unit(P_FRAME))
+        assert behind.qsize() <= 8
+    apart = [later - sooner for sooner, later in itertools.pairwise(asked)]
+    assert min(apart) >= 0.25 - 1e-6 and max(apart) < 0.3, (min(apart), max(apart))
+    assert 3600 * 3 < len(asked) <= 3600 * 4 + 1, len(asked)
+
+
+def test_e3_a_key_frame_that_is_let_go_of_itself_is_asked_for_again_and_nothing_is_decoded_without_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The key frame that was asked for came, and waited: the decoder was still held up, and what came after it filled the
+    # queue again. It goes with the rest, and the picture goes on from the next one, never from a picture that needs it.
+    from qkvm import video
+
+    clock = [100.0]
+    monkeypatch.setattr(video, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    asked: list[float] = []
+    behind = video.BoundedDecoderQueue(ask_key_frame=lambda: asked.append(clock[0]))
+    for _ in range(9):
+        behind.put(unit(P_FRAME))
+    assert asked == [100.0] and behind.qsize() == 0
+    clock[0] = 100.1
+    for data in (KEY_FRAME, *[P_FRAME] * 7):
+        behind.put(unit(data))
+    assert behind.qsize() == 8 and not behind.awaiting_key_frame
+    before = behind.let_go
+    behind.put(unit(P_FRAME))  # one too many: the key frame, not decoded yet, is let go of with the seven after it
+    assert behind.qsize() == 0 and behind.awaiting_key_frame and behind.let_go == before + 9, (behind.qsize(), behind.let_go)
+    assert asked == [100.0]  # (a tenth of a second after the ask before: not yet)
+    for later in (100.2, 100.24):
+        clock[0] = later
+        behind.put(unit(P_FRAME))
+    assert behind.qsize() == 0 and asked == [100.0]
+    clock[0] = 100.26  # ...and the next unit that comes asks: nothing else has to happen first
+    behind.put(unit(P_FRAME))
+    assert asked == [100.0, 100.26]
+    # The one unit too many may be a key frame itself: it is kept, and nothing has to be asked for.
+    for data in (KEY_FRAME, *[P_FRAME] * 7, KEY_FRAME_SHORT_CODES, P_FRAME):
+        behind.put(unit(data))
+    assert [task[1].data for task in list(behind.queue)] == [KEY_FRAME_SHORT_CODES, P_FRAME] and not behind.awaiting_key_frame
+    assert asked == [100.0, 100.26]
+
+
+def test_e3_what_waits_to_be_decoded_holds_no_more_memory_than_four_of_the_largest_units() -> None:
+    from qkvm import video
+
+    asked: list[int] = []
+    behind = video.BoundedDecoderQueue(ask_key_frame=lambda: asked.append(1))
+    largest = P_FRAME + bytes(video.MAX_COMPRESSED - len(P_FRAME))  # (one object, put again and again)
+    for _ in range(4):
+        behind.put(unit(largest))
+    assert behind.qsize() == 4 and behind.let_go == 0 and asked == []
+    behind.put(unit(P_FRAME))  # (one small unit more is too much, though eight may wait)
+    assert behind.qsize() == 0 and behind.let_go == 5 and asked == [1], (behind.qsize(), behind.let_go, asked)
+    behind.put(unit(KEY_FRAME))
+    behind.put(unit(largest))
+    assert behind.qsize() == 2 and not behind.stopped
 
 
 def test_e3_a_decoder_that_falls_behind_keeps_the_connection_and_a_button_held_and_its_picture_goes_on(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -924,11 +1077,11 @@ def test_e3_a_decoder_that_falls_behind_keeps_the_connection_and_a_button_held_a
         real_keyframe(self)
 
     monkeypatch.setattr(rtcrtpsender.RTCRtpSender, "_send_keyframe", send_keyframe)
-    slow_until = [0.0]
+    slow = threading.Event()  # (set until decoding has fallen behind, and for three seconds at the least)
     real_decode = video.H264Decoder.decode
 
     def decode(self: Any, encoded: Any) -> Any:
-        if time.monotonic() < slow_until[0]:
+        if slow.is_set():
             time.sleep(0.3)  # (ten frames a second come; three of them while one is decoded)
         return real_decode(self, encoded)
 
@@ -945,8 +1098,10 @@ def test_e3_a_decoder_that_falls_behind_keeps_the_connection_and_a_button_held_a
         wall.say("absMouseReport", {"x": 10, "y": 20, "buttons": 1}, on=held)
         await settled(lambda: jet.state.buttons == 1)
         asked.clear()
-        slow_until[0] = time.monotonic() + 3.0
+        slow.set()
         await asyncio.sleep(3.0)
+        await settled(lambda: getattr(held.decoding, "let_go", 0) > 0 or held.done.is_set(), within=60)
+        slow.clear()
         assert not held.done.is_set() and held.lost is None, held.lost
         assert getattr(held.decoding, "let_go", 0) > 0, "decoding never fell behind: the decoder was not made slow enough"
         then = time.monotonic()
@@ -1406,11 +1561,23 @@ def test_r13_a_live_lines_key_is_not_kept_alive_once_its_connection_is_marked_to
         wall.say("keyboardReport", dict(PRESS_A), on=held)
         await settled(lambda: jet.state.keep_alives >= 10, within=10)
         assert jet.state.down == [0x04] and jet.state.keep_alives >= 10, f"the key was not held and kept alive: {jet.state.down}, {jet.state.keep_alives}"
-        kept_alive = jet.state.keep_alives
+        # (Counted as the wall sends them. As they arrived, those already on their way counted as sent after the end: one was
+        # allowed for, and a JetKVM that stood still for a moment, on a busy computer, had two.)
+        send, kept_alive = held.hid.send, []
+
+        def sending(data: Any) -> None:
+            if data == b"\x09":
+                kept_alive.append(time.monotonic())
+            send(data)
+
+        monkeypatch.setattr(held.hid, "send", sending)
+        await settled(lambda: len(kept_alive) >= 3, within=10)
+        assert len(kept_alive) >= 3, "the keep-alives were not seen as they went"
+        kept_alive.clear()
         wall._make_anew(held, "a test")
         await settled(lambda: nothing_down(jet), within=10)  # (and four tenths of a second more: a dozen keep-alives' time)
         assert nothing_down(jet), "the key was kept down after the connection was marked to end"
-        assert jet.state.keep_alives <= kept_alive + 1, "kept alive after the connection was marked to end"  # (one on its way)
+        assert kept_alive == [], "kept alive after the connection was marked to end"
         looked.set()
 
     run(jet, test)
@@ -1664,7 +1831,7 @@ def test_a_jetkvm_deaf_to_key_frame_requests_is_made_anew_less_and_less_often(mo
         real_anew(self, session, why)
 
     monkeypatch.setattr(jetkvm.JetKvmDevice, "_make_anew", anew)
-    jet = FakeJetKvm(JetState(width=640, height=360)).start()
+    jet = FakeJetKvm(JetState(width=640, height=360, still=True)).start()
 
     async def test(wall: jetkvm.JetKvmDevice) -> None:
         held = await wall.input_ready()

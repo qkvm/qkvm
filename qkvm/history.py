@@ -209,13 +209,19 @@ class History:
     # --- the event loop's side: nothing here waits ---------------------------------------------------
 
     def start(self) -> None:
-        """Start the writer, which opens the file. Done once; a second call changes nothing."""
+        """Start the writer, which opens the file. Done once; a second call changes nothing. Where no thread is to be had for
+        it, that is said in the log, and the next row noted tries again."""
         if self._writer is not None:
             return
         with self._starting:
             if self._writer is None:
-                self._writer = threading.Thread(target=self._run, name="history", daemon=True)
-                self._writer.start()
+                try:
+                    writer = threading.Thread(target=self._run, name="history", daemon=True)
+                    writer.start()
+                except (RuntimeError, MemoryError) as ex:
+                    self._say("thread", "the history cannot be written just now: no thread could be started for it (%s)", ex)
+                    return
+                self._writer = writer  # (once it runs: one that never did was taken for one, and nothing was written any more)
 
     def _put(self, row: tuple[Any, ...]) -> None:
         try:
@@ -334,6 +340,9 @@ class History:
             log.error(line, *values)
 
     def _run(self) -> None:
+        with self._starting:
+            if self._writer is not threading.current_thread():
+                return  # (its start was said to have failed, though it runs: another is started in its place)
         last_trim = float("-inf")
         try:
             while not self._stopping:

@@ -47,14 +47,12 @@ from contextlib import asynccontextmanager
 import asyncio
 import base64
 import datetime
-import functools
 import hashlib
 import json
 import socket
 import struct
 import time
 import uuid
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
@@ -124,6 +122,9 @@ class JetState:
     app_version: str = "0.5.9"
     colour: tuple[int, int, int] = (150, 60, 40)
     signal: bool = True
+    # Why there is no picture while there is none, as its state of the video says it (`error`): "no_signal", "no_lock" (there is
+    # a signal, and it cannot lock on to it) or "out_of_range"; "" before the first report since its start. (JetKVM's source.)
+    no_picture_for: str = "no_signal"
     # How long after its signal came back (`FakeJetKvm.say_signal`) the first picture comes. A real one said "ready" a
     # moment before its first picture, and once a computer woke said it and sent none on the connection it had.
     frames_after_signal: float = 0.0
@@ -137,9 +138,11 @@ class JetState:
     width: int = 640
     height: int = 360
     extension: str = ""  # "atx-power" when the ATX board is switched on
-    atx_power: bool = True  # the computer's power light, as its ATX board reads it (where the board is switched on)
+    atx_power: bool | None = True  # the computer's power light, as its ATX board reads it (where the board is switched on; None: null)
     atx_disk: bool = False  # ...and its disk light
     atx_unanswered: bool = False  # it leaves the question for them unanswered
+    gone_at_a_press: bool = False  # it presses its board's button, and loses its power before it answers (`frozen`, from then on)
+    wakes_as_lights_are_asked: bool = False  # the computer's screen comes back, and the viewer is told so, before they are answered
     switched_on_in_a_mount: bool = False  # somebody switches the computer on while an image is being mounted
     wol: list[dict[str, str]] = field(default_factory=list)
     layout: str = "en-US"  # the keyboard layout its computer uses, as set on its own page
@@ -484,7 +487,7 @@ def make_fake_jetkvm(state: JetState) -> FastAPI:
         elif method == "getVideoState":
             result = {
                 "ready": state.signal, "streaming": 1, "width": state.width, "height": state.height, "fps": 60,
-                **({} if state.signal else {"error": "no_signal"}),
+                **why_no_picture(state.signal),
             }  # fmt: skip
             if not state.video_state_says_ready:
                 result = {key: value for key, value in result.items() if key not in ("ready", "error")}
@@ -499,6 +502,9 @@ def make_fake_jetkvm(state: JetState) -> FastAPI:
             result = {"power": state.atx_power and state.extension == "atx-power", "hdd": state.atx_disk and state.extension == "atx-power"}
             if state.atx_unanswered:
                 silent.add(call.get("id"))
+            if state.wakes_as_lights_are_asked:
+                state.signal = True
+                tell_video(True)
         elif method == "getWakeOnLanDevices":
             result = state.wol
         elif method == "getKeyboardLayout":
@@ -518,13 +524,17 @@ def make_fake_jetkvm(state: JetState) -> FastAPI:
             state.actions.append(f"jiggler {params['enabled']}")
         elif method == "setATXPowerAction":
             state.actions.append(f"atx {params['action']}")
+            if state.gone_at_a_press:
+                state.frozen = True
+                return
         elif method == "sendWOLMagicPacket":
             state.actions.append(f"wol {params['macAddress']}")
         elif method == "reboot":
             state.actions.append("reboot")
         elif method in MEDIA_METHODS and state.storage:
             result, error = media_call(method, params)
-            state.atx_power = state.atx_power or (method == "mountWithStorage" and state.switched_on_in_a_mount)
+            if method == "mountWithStorage" and state.switched_on_in_a_mount:
+                state.atx_power = True
         else:
             error = {"code": -32601, "message": "Method not found"}
         reply = {"jsonrpc": "2.0", "id": call.get("id")}
@@ -770,11 +780,15 @@ def make_fake_jetkvm(state: JetState) -> FastAPI:
         if current["hid"] is not None:
             current["hid"].close()
 
+    def why_no_picture(ready: bool) -> dict[str, str]:
+        """The `error` of its state of the video, in an answer and in an event alike."""
+        return {} if ready or not state.no_picture_for else {"error": state.no_picture_for}
+
     def tell_video(ready: bool) -> None:
         """The computer's screen came or went: said to the viewer as it changes, as a real one says it (`videoInputState`)."""
         rpc = current["rpc"]
         if rpc is not None and rpc.readyState == "open" and not state.frozen:
-            params = {"ready": ready, "width": state.width, "height": state.height, "fps": 60}
+            params = {"ready": ready, "width": state.width, "height": state.height, "fps": 60, **why_no_picture(ready)}
             rpc.send(json.dumps({"jsonrpc": "2.0", "method": "videoInputState", "params": params}))
 
     told = asyncio.Lock()  # (what the screen did is said in the order it did it)
@@ -922,7 +936,7 @@ def make_fake_jetkvm(state: JetState) -> FastAPI:
                     for method, params in (
                         ("otaState", {"updating": False, "appUpdatePending": False, "systemUpdatePending": False}),
                         ("localVersion", {"appVersion": state.app_version, "systemVersion": "0.2.7"}),
-                        ("videoInputState", {"ready": state.signal, "width": state.width, "height": state.height, "fps": 60}),
+                        ("videoInputState", {"ready": state.signal, "width": state.width, "height": state.height, "fps": 60, **why_no_picture(state.signal)}),
                         ("usbState", "configured"),
                     ):  # fmt: skip
                         channel.send(json.dumps({"jsonrpc": "2.0", "method": method, "params": params}))
@@ -956,28 +970,12 @@ def make_fake_jetkvm(state: JetState) -> FastAPI:
 
 
 def goodbye_leaves_first(pc: RTCPeerConnection) -> None:
-    """What the stand-in says last leaves its sockets before they are closed, a second later at the most: on Windows, Python
+    """What the stand-in says last leaves its sockets before they are closed, as the wall sees to for its own: on Windows, Python
     threw it away where a few datagrams waited, and the wall, which had heard the video end and not the connection, waited its two
     seconds for the reason (a red in 1 of 30 there, 2026-12-26). A real JetKVM is no Python on Windows."""
+    from qkvm import jetkvm
 
-    def waits(sock: Any) -> bool:
-        line = sock.transport  # (something is in line, or on Windows given to the system and not said sent)
-        return line.get_write_buffer_size() > 0 or getattr(line, "_write_fut", None) is not None
-
-    async def close(sock: Any, as_before: Callable[[], Any]) -> None:
-        began, turns = time.monotonic(), 0
-        while waits(sock):
-            if turns >= 100 and time.monotonic() - began >= 1.0:
-                sock.transport.abort()  # (what waits still is lost; the loop closes the socket now, and says so)
-                break
-            turns += 1
-            await asyncio.sleep(0.01)
-        await as_before()
-
-    over = [one.receiver.transport for one in pc.getTransceivers()] + ([] if pc.sctp is None else [pc.sctp.transport])
-    for way in {id(one.transport): one.transport for one in over}.values():
-        for sock in way._connection._protocols:
-            sock.close = functools.partial(close, sock, sock.close)
+    jetkvm._leave_first(pc)
 
 
 def no_long_handshake(monkeypatch: Any, hidrpc: bool) -> None:

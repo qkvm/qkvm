@@ -27,6 +27,9 @@ classifiers = [
 dependencies = [
     "fastapi>=0.148",  # the first that is told, by telemetry=, to configure and send nothing (0.142 configured OpenTelemetry by itself)
     "starlette>=1.3.1",  # older ones rebuild a request's address from its Host header without checking it
+    # qKVM's own door (doors.py) uses eight things of uvicorn's Server that uvicorn does not promise to keep: startup, shutdown,
+    # started, server_state, lifespan.state, config.http_protocol_class, config.ssl and config.backlog. One that lacks any of
+    # them listens by itself, and the connections nobody signed in on are held to no number (test_the_walls_own_door.py).
     "uvicorn>=0.54",
     "httpx>=0.28",
     "packaging>=24.2",  # verifies an in-app update's Python and dependency requirements before activation

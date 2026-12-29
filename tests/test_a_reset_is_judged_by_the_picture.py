@@ -6,7 +6,8 @@ look at that signal made a reset that worked look like one that did nothing. The
 the screen and shows the maker's logo or the firmware's in much of it. A reset is done once the screen is seen to change
 (its signal goes or comes, its size changes, or the picture changes in much of it); where it is not, within the time a
 press is looked for, the answer says it was pressed and the restart not seen, never that it was not carried out. Where the
-screen cannot be compared (no picture before the press that the wall can read), nothing is looked for, as before.
+screen cannot be compared (no picture before the press that the wall can read, or no video worker to compare it), nothing is
+looked for, and the answer says that qKVM did not see what became of it (0.6.1).
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ import pytest
 
 from qkvm import kvm, video
 from tests.fake_kvm import FakeKvm, FakeState
+from tests.no_threads import few_threads
 from tests.standstills import Standstills
 from tests.test_live import a_jpeg
 from tests.test_wall import add, wait_until, wall
@@ -50,8 +52,8 @@ def seen_in_time(monkeypatch: pytest.MonkeyPatch) -> None:
 @pytest.fixture(autouse=True)
 def compared_by_a_worker_that_runs(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """The first video session a reset asks for has its worker running already. (The program starts one with the first picture,
-    within the time a reset is looked for, and where there is none by then nothing is looked for and nothing said. Of the three
-    seconds here a busy computer had none left, and the reset was said done: a loaded Windows took 2.6 to 5.6 s for it.) The
+    within the time a reset is looked for, and where there is none by then nothing is looked for. Of the three seconds here a
+    busy computer had none left, and the reset was said done: a loaded Windows took 2.6 to 5.6 s for it.) The
     pictures of these tests are made by the program too, in a worker that is not that one: made without a session of their own,
     the first of them took the one meant for the reset, and closed it."""
     drawing, make = video.VideoSession(), video.encode_jpeg
@@ -184,24 +186,83 @@ def test_a_reset_of_a_dark_screen_is_seen_when_a_picture_comes_and_said_where_no
         fake.stop()
 
 
-def test_a_screen_the_wall_cannot_compare_is_not_looked_at(tmp_path: Path) -> None:
+DID_NOT_SEE = "pressed; qKVM did not see what became of it: look at the machine before pressing again"
+
+
+def test_a_screen_the_wall_cannot_compare_is_not_looked_at_and_that_is_said(tmp_path: Path, seen_in_time: None) -> None:
     # A picture that is no JPEG (no KVM sends one of a screen with a signal: the stand-in's own): nothing to compare it by,
-    # so nothing is looked for, and the press is done once the board has let go of the button, as before.
+    # so nothing is looked for, and the press is done once the board has let go of the button. Until 0.6.1 it was a plain
+    # "done", as where the restart was seen.
     fake = FakeKvm(FakeState(atx=True)).start()
     try:
         with wall(tmp_path) as client:
             device = add(client, fake.url)
             took, reply = press(client, device)
-            assert (reply.status_code, reply.json()) == (200, {"ok": True, "note": None}), reply.text
+            assert (reply.status_code, reply.json()) == (200, {"ok": True, "note": DID_NOT_SEE}), reply.text
             assert took < kvm.SEEN_WITHIN
+            assert fake.state.actions == ["atx reset"]
     finally:
         fake.stop()
 
 
-def test_a_restart_for_virtual_media_whose_picture_stays_says_pressed_not_restarted(tmp_path: Path) -> None:
-    # The media box's "Restart it now" presses reset where the machine is on: said "restarted" only once that is seen.
+@pytest.mark.parametrize("why", ["none can be started", "none is up in time"])
+def test_a_reset_no_video_worker_compared_says_that_nobody_saw_what_became_of_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, why: str) -> None:
+    # The pictures are compared in a video worker, which the first comparison starts: seconds on a busy Windows. Where none was
+    # up in the time a reset is looked for, the answer was a plain "done", though nobody had looked. The computer behind this
+    # stand-in shows no change either: "done" was no word of a restart.
+    in_time = threading.Event()
+
+    def no_worker(*_: Any) -> bytes:
+        if why == "none is up in time":
+            in_time.wait(300)
+        raise video.VideoError("no video worker")
+
+    monkeypatch.setattr(video, "decode_jpeg", no_worker)
+    fake = a_comet()
+    try:
+        with wall(tmp_path) as client:
+            device = add(client, fake.url)
+            try:
+                _, reply = press(client, device)
+            finally:
+                in_time.set()
+            assert (reply.status_code, reply.json()) == (200, {"ok": True, "note": DID_NOT_SEE}), reply.text
+            assert fake.state.actions == ["atx reset"]  # (pressed once, and only once)
+            # The activity log says the same: done, with the word.
+            entry = next(one for one in client.get("/api/v1/audit?kind=action").json()["entries"] if one.get("action") == "atx_reset")
+            assert (entry["event"], entry.get("note")) == ("action", DID_NOT_SEE), entry
+    finally:
+        fake.stop()
+
+
+def test_a_reset_that_was_pressed_is_said_to_be_where_no_thread_can_be_started(tmp_path: Path) -> None:
+    # (Neither to compare the picture nor to end the video worker: the press was answered as gone wrong, and stood in no log.)
+    fake = a_comet()
+    try:
+        with wall(tmp_path) as client:
+            device = add(client, fake.url)
+            with few_threads(client, 1) as pool:
+                _, reply = press(client, device)
+                assert pool.refused
+                pool.came_free()
+            assert (reply.status_code, reply.json()) == (200, {"ok": True, "note": DID_NOT_SEE}), reply.text
+            assert fake.state.actions == ["atx reset"]
+            entry = next(one for one in client.get("/api/v1/audit?kind=action").json()["entries"] if one.get("action") == "atx_reset")
+            assert (entry["event"], entry.get("note")) == ("action", DID_NOT_SEE), entry
+    finally:
+        fake.stop()
+
+
+@pytest.mark.parametrize("whether_on", ["said", "not said"])
+def test_a_restart_for_virtual_media_whose_picture_stays_says_pressed_not_restarted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, whether_on: str) -> None:
+    # The media box's "Restart it now" presses reset where the machine is on: said "restarted" only once that is seen. And where
+    # its board does not say whether it is on, reset is pressed too, which does nothing to a machine that is off: said (0.6.1).
     from tests.test_virtual_media_on_a_kvm import DEBIAN, a_kvm, images, mount
 
+    unknown = ""
+    if whether_on == "not said":
+        monkeypatch.setattr(kvm, "power_said", lambda atx: None)
+        unknown = " (whether it was on was not known: if it was off, it is off still)"
     fake = a_comet(msd=True, msd_images=images({DEBIAN: 700_000}))
     try:
         with wall(tmp_path) as admin:
@@ -210,10 +271,29 @@ def test_a_restart_for_virtual_media_whose_picture_stays_says_pressed_not_restar
             assert reply.status_code == 200, reply.text
             assert reply.json()["note"] == (
                 "Its reset button was pressed; its screen was not seen to change within 3 seconds, and some machines keep their "
-                "picture a while through a restart: look at it before pressing again; then pick the KVM's drive in its boot menu "
-                "where it does not start from it by itself."
+                f"picture a while through a restart: look at it before pressing again{unknown}; then pick the KVM's drive in its "
+                "boot menu where it does not start from it by itself."
             ), reply.json()["note"]
             assert fake.state.actions.count("atx reset") == 1
+    finally:
+        fake.stop()
+
+
+def test_a_machine_that_stays_off_is_not_said_switched_on_for_virtual_media(tmp_path: Path) -> None:
+    # (It was said "switched on with its power button (pressed, but the computer is still off)".)
+    from tests.test_virtual_media_on_a_kvm import DEBIAN, a_kvm, images, mount
+
+    fake = FakeKvm(FakeState(atx=True, computer_on=False, signal=False, msd=True, msd_images=images({DEBIAN: 700_000}))).start()
+    try:
+        with wall(tmp_path) as admin:
+            device = a_kvm(admin, fake)
+            reply = mount(admin, device, restart=True)
+            assert reply.status_code == 200, reply.text
+            assert reply.json()["note"] == (
+                "Its power light was out, and its power button was pressed, but its power light stays out; then pick the KVM's drive in its "
+                "boot menu where it does not start from it by itself."
+            ), reply.json()["note"]
+            assert fake.state.actions.count("atx power") == 1 and "atx reset" not in fake.state.actions, fake.state.actions
     finally:
         fake.stop()
 

@@ -20,6 +20,7 @@ import pytest
 from qkvm import jetkvm, kvm, update, vault, video
 from qkvm.kvm import DeviceSpec, KvmError
 from tests.fake_jetkvm import FakeJetKvm, JetState
+from tests.no_threads import FewThreads
 from tests.test_wall import add, wall
 
 
@@ -226,5 +227,38 @@ def test_a_text_over_json_rpc_stops_at_the_next_key_where_the_wall_begins_to_clo
         assert (said.code, said.status) == ("action_failed", 502), (said.code, said.message)
         assert said.message.startswith("Typing was stopped after") and "edited or removed" in said.message, said.message
         assert typed < 10 and state.down == [] and state.modifier == 0
+    finally:
+        jet.stop()
+
+
+def test_a_video_worker_that_found_no_thread_to_be_started_in_is_not_started_later(monkeypatch: pytest.MonkeyPatch) -> None:
+    # (The next thread to come free started it, for a connection that had been given up: it was nobody's.)
+    jet, started = FakeJetKvm(JetState(extension="atx-power")).start(), list[int]()
+
+    class Counted(video.Worker):
+        def __init__(self, *_: Any, **__: Any) -> None:
+            started.append(1)
+            raise video.VideoError("counted, and not started")
+
+    monkeypatch.setattr(video, "Worker", Counted)
+
+    async def run() -> KvmError:
+        device = jetkvm.JetKvmDevice(DeviceSpec("j9", "jet", jet.url, "", "secret", kind="jetkvm"))
+        pool = FewThreads(1)
+        pool.hold()
+        asyncio.get_running_loop().set_default_executor(pool)
+        try:
+            with pytest.raises(KvmError) as refused:
+                await device.act("text", text="ok")
+            assert pool.refused
+            return refused.value
+        finally:
+            await device.close()
+            pool.came_free()
+
+    try:
+        said = asyncio.run(run())
+        assert said.code == "action_failed" and said.message.startswith("Nothing was typed"), said.message
+        assert started == []
     finally:
         jet.stop()

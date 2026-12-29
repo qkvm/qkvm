@@ -203,6 +203,7 @@ class Core:
         self.ports: list[int] = []  # ...and the ports: what an alert is never sent to on this computer (egress.Own)
         self.missing: list[str] = []  # bind names that had no address at startup
         self.bind_error: str | None = None
+        self.deaf: Callable[[], list[str]] = list  # where it was to listen and cannot just now, and why (doors.Server.deaf)
         self.cert_fingerprint: str | None = None if tls_files is None else certificate_fingerprint(tls_files[0])
         self.restart_requested = False
         self.stop: Callable[[], None] | None = None  # set by the runner; ends the current listener
@@ -709,6 +710,7 @@ class DeviceManager:
             retired.forget_several()
         self._install(device, record if record is not None else self.core.store.device(device.spec.id))  # first, so that the KVM is never missing from the wall in between
         if retired is not None:
+            self._off_the_wall([retired])  # (where it was edited to another address)
             await self._retire(retired)
 
     async def _retire(self, device: Device) -> None:
@@ -760,6 +762,7 @@ class DeviceManager:
             if isinstance(device, KvmDevice):
                 device.forget_several()  # (its tile removed: a tile added at its address starts afresh)
             self._session_gone(device)
+            self._off_the_wall([device])
             await self._retire(device)
 
     def take(self, device_ids: Iterable[str]) -> list[Device]:
@@ -769,7 +772,18 @@ class DeviceManager:
             if isinstance(device, KvmDevice):
                 device.forget_several()  # (removed: a tile added at its address starts afresh)
             self._session_gone(device)
+        self._off_the_wall(taken)
         return taken
+
+    def _off_the_wall(self, gone: list[Device]) -> None:
+        """These clients are the wall's no more: what was left down at an address that no tile is at now is forgotten
+        (vncdevice.forget_left_down)."""
+        from .vncdevice import forget_left_down
+
+        still = {(device.spec.kind, device.spec.base_url) for device in self.devices.values()}
+        for device in gone:
+            if (device.spec.kind, device.spec.base_url) not in still:
+                forget_left_down(device.spec)
 
     def _session_gone(self, device: Device) -> None:
         """Its tile was removed: so is the session a two-factor code got for it, unless another tile is signed in the same way."""

@@ -26,6 +26,7 @@ from tests.fake_kvm import FakeKvm, FakeState
 from tests.fake_m365 import CLIENT, MAILBOX, SECRET, TENANT, FakeM365
 from tests.fake_smtp import Behaviour, FakeSmtp
 from tests.settings_file import settings_text
+from tests.test_alerts import baseline
 from tests.test_screens_on_a_wall import picture
 from tests.test_screens_on_a_wall import shown as on_a_screen
 from tests.test_users import OTHER, account, visitor
@@ -52,6 +53,23 @@ def services(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeSe
     fake = FakeService(tmp_path / "services", monkeypatch)
     yield fake
     fake.close()
+
+
+def gathering_for(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
+    """What changes together is gathered for `seconds` before a person is told, and the wall still looks as often as before.
+
+    (In the program the time between two looks and the time of gathering come from one number, the second a second longer than
+    the first. With a larger number both grow, and that one second is still all a slow computer may lose.)"""
+
+    class Patient:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(asyncio, name)
+
+        @staticmethod
+        async def sleep(delay: float) -> None:
+            await asyncio.sleep(seconds if delay == alerts.CHECK_EVERY + 1.0 else delay)
+
+    monkeypatch.setattr(alerts, "asyncio", Patient())
 
 
 SLACK_URL = f"https://{SLACK}/services/T0/B0/S3CRETslackTOKEN"
@@ -446,7 +464,7 @@ def test_a_change_goes_to_each_destination_that_asked_for_it_and_a_saved_secret_
             assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
             for device in admin.get("/api/v1/wall").json()["devices"]:
                 assert admin.get(snap(device["id"])).status_code == 200
-            time.sleep(0.6)
+            baseline(admin)
             rack.state.signal = desk.state.signal = False  # a picture lost: a warning
             def slack_said() -> str:
                 return " ".join(json.loads(each.body)["text"] for each in services.at(SLACK))
@@ -497,7 +515,7 @@ def test_a_destination_edited_to_send_elsewhere_starts_with_nothing_known(tmp_pa
             monkeypatch.setattr(backup, "make", backup_failing)
             assert admin.post("/api/v1/backups/run").json()["ok"] is False
             assert admin.get(snap(device)).status_code == 200
-            time.sleep(0.6)
+            baseline(admin)
             fake.state.signal = False
             wait_until(lambda: at("/old-room")[:2] == ["backup", "no_signal"], "the old room was never told", 20)
             if edit == "its address":
@@ -796,7 +814,7 @@ def test_a_service_that_is_away_is_tried_again_one_that_says_no_is_not_and_the_a
             services.answers[DISCORD] = [Answer(400, b'{"message":"Invalid Webhook Token","code":50027}')]
             assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
             assert admin.get(snap(admin.get("/api/v1/wall").json()["devices"][0]["id"])).status_code == 200
-            time.sleep(0.6)
+            baseline(admin)
             fake.state.signal = False
             wait_until(lambda: any(each["ok"] for each in admin.get(f"/api/v1/alerts/destinations/{busy}/log").json()["deliveries"]), "never delivered", timeout=20)
             [done] = admin.get(f"/api/v1/alerts/destinations/{busy}/log").json()["deliveries"]
@@ -862,7 +880,7 @@ def test_what_waits_to_be_tried_again_is_not_sent_once_alerts_are_switched_off(t
     # The second outside review of 0.4.0, M4: a delivery waiting to be tried again asked before each try only whether its
     # destination was still there and its secrets opened: switched off, it was sent all the same. Switched off (the
     # destination, or alerts), what waits is dropped, and its delivery log says why; nothing of it is told later.
-    monkeypatch.setattr(alerts, "RETRY_AFTER", (1.0,))
+    monkeypatch.setattr(alerts, "RETRY_AFTER", (6.0,))  # (switched off before it is tried again, on a slow computer too)
     services.answers[HOOKS] = [Answer(503, b"busy"), Answer(200, b"ok")]
     fake = FakeKvm().start()
     try:
@@ -871,11 +889,11 @@ def test_what_waits_to_be_tried_again_is_not_sent_once_alerts_are_switched_off(t
             hook = added(admin, kind="webhook", url=f"https://{HOOKS}/qkvm")["destination"]["id"]
             assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
             assert admin.get(snap(admin.get("/api/v1/wall").json()["devices"][0]["id"])).status_code == 200
-            time.sleep(0.6)
+            baseline(admin)
             fake.state.signal = False
             services.wait_for(HOOKS, 1, timeout=20)
             stopped(admin, hook, how)
-            wait_until(lambda: admin.get(f"/api/v1/alerts/destinations/{hook}/log").json()["deliveries"], "the delivery was never said", timeout=10)
+            wait_until(lambda: admin.get(f"/api/v1/alerts/destinations/{hook}/log").json()["deliveries"], "the delivery was never said", timeout=30)
             time.sleep(0.3)
             assert len(services.at(HOOKS)) == 1, f"tried again after {how}"
             [said] = admin.get(f"/api/v1/alerts/destinations/{hook}/log").json()["deliveries"]
@@ -917,7 +935,7 @@ def test_what_waited_when_a_switch_was_turned_off_goes_no_more_though_it_is_on_a
             hook = added(admin, kind="webhook", url=f"https://{HOOKS}/qkvm")["destination"]["id"]
             assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
             assert admin.get(snap(device)).status_code == 200
-            time.sleep(0.6)
+            baseline(admin)
             fake.state.signal = False
             assert answering.wait(20), "the alert was never sent"
             stopped(admin, hook, how)
@@ -952,7 +970,7 @@ def test_a_trouble_a_switch_dropped_is_not_followed_by_back_to_normal_or_a_remin
     # switched on again the destination was reminded of it, and told the machine was back to normal, of a trouble it never
     # heard of (PagerDuty: a resolve with no incident). Dropped, it knows of the machine what it knew before: nothing of it
     # is told there until the machine is in trouble again, and that trouble, and its end, are told as any other.
-    monkeypatch.setattr(alerts, "RETRY_AFTER", (1.0,))
+    monkeypatch.setattr(alerts, "RETRY_AFTER", (6.0,))  # (switched off before it is tried again, on a slow computer too)
     monkeypatch.setattr(server, "REMINDER_MINUTE", 0.01)  # (a reminder after 30 minutes: a third of a second here)
     services.answers[HOOKS] = [Answer(503, b"busy"), Answer(200, b"ok")]
     fake = FakeKvm().start()
@@ -962,12 +980,12 @@ def test_a_trouble_a_switch_dropped_is_not_followed_by_back_to_normal_or_a_remin
             hook = added(admin, kind="webhook", url=f"https://{HOOKS}/qkvm", remind=30)["destination"]["id"]
             assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
             assert admin.get(snap(device)).status_code == 200
-            time.sleep(0.6)
+            baseline(admin)
             fake.state.signal = False
             services.wait_for(HOOKS, 1, timeout=20)  # (503: it waits to be tried again)
             stopped(admin, hook, how)
             log = f"/api/v1/alerts/destinations/{hook}/log"
-            wait_until(lambda: any(dropped_said(each) for each in admin.get(log).json()["deliveries"]), "it was never dropped", timeout=10)
+            wait_until(lambda: any(dropped_said(each) for each in admin.get(log).json()["deliveries"]), "it was never dropped", timeout=30)
             if how == "the destination switched off":
                 on = admin.put(f"/api/v1/alerts/destinations/{hook}", json={"kind": "webhook", "enabled": True, "remind": 30})
             else:
@@ -995,7 +1013,7 @@ def test_back_to_normal_waiting_behind_a_trouble_a_switch_dropped_goes_no_more(
     # (M1, its end on its way.) A machine back while its trouble waits to be tried again: its "back to normal" waits behind
     # the trouble. A switch drops the trouble at its next try; switched on again before the end's turn came, the end went
     # there alone. It is dropped too: nothing of that trouble was told there.
-    monkeypatch.setattr(alerts, "RETRY_AFTER", (3.0,))
+    monkeypatch.setattr(alerts, "RETRY_AFTER", (8.0,))  # (seen back, and switched off, before it is tried again, on a slow computer too)
     monkeypatch.setitem(destinations.SPACING, "webhook", 3.0)  # (room between the two, as a kind a person reads has)
     services.answers[HOOKS] = [Answer(503, b"busy"), Answer(200, b"ok")]
     fake = FakeKvm().start()
@@ -1005,18 +1023,18 @@ def test_back_to_normal_waiting_behind_a_trouble_a_switch_dropped_goes_no_more(
             hook = added(admin, kind="webhook", url=f"https://{HOOKS}/qkvm")["destination"]["id"]
             assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
             assert admin.get(snap(device)).status_code == 200
-            time.sleep(0.6)
+            baseline(admin)
             fake.state.signal = False
-            services.wait_for(HOOKS, 1, timeout=20)  # (503: it waits three seconds to be tried again)
+            services.wait_for(HOOKS, 1, timeout=20)  # (503: it waits to be tried again)
             fake.state.signal = True
             wait_until(lambda: admin.core.watcher.state(device) == "online", "it was never seen back", 10)  # type: ignore[attr-defined]
             stopped(admin, hook, how)
             log = f"/api/v1/alerts/destinations/{hook}/log"
-            wait_until(lambda: admin.get(log).json()["deliveries"], "the trouble's try was never said", timeout=10)
+            wait_until(lambda: admin.get(log).json()["deliveries"], "the trouble's try was never said", timeout=30)
             [first] = admin.get(log).json()["deliveries"]
             assert first["attempts"] == 1 and dropped_said(first), f"the machine was seen back only after the trouble's retry: {first}"
             switched_on(admin, hook, how)
-            wait_until(lambda: len(admin.get(log).json()["deliveries"]) == 2 or len(services.at(HOOKS)) > 1, "its end never had its turn", timeout=10)
+            wait_until(lambda: len(admin.get(log).json()["deliveries"]) == 2 or len(services.at(HOOKS)) > 1, "its end never had its turn", timeout=20)
             time.sleep(0.3)
             assert len(services.at(HOOKS)) == 1, f"back to normal told where its trouble never arrived: {events_told(services)}"
             end = admin.get(log).json()["deliveries"][0]
@@ -1030,7 +1048,7 @@ def test_a_trouble_dropped_while_alerts_are_switched_off_stays_untold_over_a_res
     # round, and there is no look while alerts are switched off: a trouble they dropped was taken back out of it in memory
     # alone. Restarted before they were switched on again, the wall took that trouble for told there, and its "back to
     # normal" went there alone. It is written down whatever the switches say, and once more as qKVM stops.
-    monkeypatch.setattr(alerts, "RETRY_AFTER", (1.0,))
+    monkeypatch.setattr(alerts, "RETRY_AFTER", (6.0,))  # (switched off before it is tried again, on a slow computer too)
     monkeypatch.setattr(alerts, "STARTING", 0.5)
     services.answers[HOOKS] = [Answer(503, b"busy"), Answer(200, b"ok")]
     data = tmp_path / "data"
@@ -1041,12 +1059,12 @@ def test_a_trouble_dropped_while_alerts_are_switched_off_stays_untold_over_a_res
             hook = added(admin, kind="webhook", url=f"https://{HOOKS}/qkvm")["destination"]["id"]
             assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
             assert admin.get(snap(device)).status_code == 200
-            time.sleep(0.6)
+            baseline(admin)
             fake.state.signal = False
             services.wait_for(HOOKS, 1, timeout=20)  # (503: it waits to be tried again)
             assert admin.put("/api/v1/alerts", json={"enabled": False}).status_code == 200
             log = f"/api/v1/alerts/destinations/{hook}/log"
-            wait_until(lambda: any(dropped_said(each) for each in admin.get(log).json()["deliveries"]), "it was never dropped", timeout=10)
+            wait_until(lambda: any(dropped_said(each) for each in admin.get(log).json()["deliveries"]), "it was never dropped", timeout=30)
         with wall(data) as admin:  # (restarted at once, alerts still switched off)
             known = dict(admin.core.watcher.heard.get(hook) or {})  # type: ignore[attr-defined]
             assert known.get(device) == "", f"the trouble dropped came back as told there: {known}"
@@ -1114,7 +1132,7 @@ def test_a_screen_watchs_alert_a_switch_dropped_is_followed_there_by_no_reminder
     # its start was handed over and not dropped, and a start dropped takes its reminders with it. The next time the screen
     # goes dark, that is told there, and its end, as any other.
     monkeypatch.setattr(screens, "MINUTE", 0.5)  # (a minute is half a second here)
-    monkeypatch.setattr(alerts, "RETRY_AFTER", (1.5,))
+    monkeypatch.setattr(alerts, "RETRY_AFTER", (6.0,))  # (switched off before it is tried again, on a slow computer too)
     monkeypatch.setattr(server, "REMINDER_MINUTE", 0.02)  # (a reminder after 30 minutes: 0.6 s here)
     services.answers[HOOKS] = [Answer(503, b"busy"), Answer(200, b"ok")]
     fake = FakeKvm(FakeState(picture=picture(90), picture_type="image/jpeg")).start()
@@ -1125,11 +1143,11 @@ def test_a_screen_watchs_alert_a_switch_dropped_is_followed_there_by_no_reminder
             assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
             seen_lit(admin, office)
             fake.state.signal = False
-            services.wait_for(HOOKS, 1, timeout=20)  # (the watch's alert, refused: tried again in a second and a half)
+            services.wait_for(HOOKS, 1, timeout=20)  # (the watch's alert, refused: it waits to be tried again)
             assert titles_told(services) == ["Office PC has had no video signal for 1 min"], titles_told(services)
             switched(admin, hook, how, on=False)
             log = f"/api/v1/alerts/destinations/{hook}/log"
-            wait_until(lambda: any(dropped_said(each) for each in admin.get(log).json()["deliveries"]), "it was never dropped", timeout=10)
+            wait_until(lambda: any(dropped_said(each) for each in admin.get(log).json()["deliveries"]), "it was never dropped", timeout=30)
             switched(admin, hook, how, on=True)
             time.sleep(1.5)  # (still dark: a reminder of what was told would be due twice by now)
             assert len(services.at(HOOKS)) == 1, f"reminded of a dark screen it never heard of: {titles_told(services)}"
@@ -1245,7 +1263,7 @@ def test_a_pagerduty_change_whose_first_event_went_goes_whole_whatever_a_switch_
             pd = added(admin, kind="pagerduty", key=PD_KEY)["destination"]["id"]
             assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
             assert admin.get(snap(device)).status_code == 200
-            time.sleep(0.6)
+            baseline(admin)
             services.answers[PAGERDUTY] = [Answer(202, b'{"status":"success"}')]
             fake.state.signal = False
             services.wait_for(PAGERDUTY, 1, timeout=20)  # (no picture: its incident ".../down" triggered)
@@ -1335,7 +1353,7 @@ def test_a_reminder_waiting_behind_a_trouble_a_switch_dropped_goes_no_more(
                 dest = added(admin, kind="pagerduty", key=PD_KEY, remind=30)["destination"]["id"]
             assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
             assert admin.get(snap(device)).status_code == 200
-            time.sleep(0.6)
+            baseline(admin)
             fake.stop()  # (offline: a trigger to PagerDuty, and so is each reminder of it)
             assert answering.wait(20), "the trouble was never tried"
             wait_until(lambda: len(behind) >= 2, "no reminders were put behind it", timeout=15)
@@ -1386,7 +1404,7 @@ def test_what_waits_to_be_tried_again_when_a_pause_or_quiet_hours_begin_is_deliv
             hook = added(admin, kind="webhook", url=f"https://{HOOKS}/qkvm")["destination"]["id"]
             assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
             assert admin.get(snap(device)).status_code == 200
-            time.sleep(0.6)
+            baseline(admin)
             fake.state.signal = False
             services.wait_for(HOOKS, 1, timeout=20)  # (503: it waits to be tried again)
             stopped(admin, hook, how)
@@ -1442,7 +1460,7 @@ def test_a_send_that_waited_for_its_address_is_not_made_once_alerts_are_switched
             hook = added(admin, kind="webhook", url=f"https://{HOOKS}/qkvm")["destination"]["id"]
             assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
             assert admin.get(snap(admin.get("/api/v1/wall").json()["devices"][0]["id"])).status_code == 200
-            time.sleep(0.6)
+            baseline(admin)
             fake.state.signal = False
             assert looking.wait(20), "the alert was never sent"
             stopped(admin, hook, how)
@@ -1463,7 +1481,7 @@ def test_a_send_that_waited_for_its_address_is_not_made_once_alerts_are_switched
 def test_a_change_being_gathered_when_quiet_hours_begin_is_sent_when_its_gathering_ends(tmp_path: Path, services: FakeService, monkeypatch: pytest.MonkeyPatch) -> None:
     # (The rule above, with no service away at all.) A kind a person reads waits a look and a second to gather what changes
     # with it: quiet hours that begin in those seconds stop nothing of what it gathers (they held it once: N2, then M1 to M5).
-    monkeypatch.setattr(alerts, "CHECK_EVERY", 1.0)  # (the gathering: a look and a second, two seconds here)
+    gathering_for(monkeypatch, 6.0)  # (long enough for quiet hours to begin meanwhile, on a slow computer too)
     fake = FakeKvm().start()
     try:
         with wall(tmp_path) as admin:
@@ -1471,14 +1489,14 @@ def test_a_change_being_gathered_when_quiet_hours_begin_is_sent_when_its_gatheri
             slack = added(admin, kind="slack", url=SLACK_URL)["destination"]["id"]
             assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
             assert admin.get(snap(admin.get("/api/v1/wall").json()["devices"][0]["id"])).status_code == 200
-            time.sleep(1.2)
+            baseline(admin)
             fake.state.signal = False
             wait_until(lambda: any(each["event"] == "alert" for each in admin.core.audit.tail(50)), "no alert", 10)  # type: ignore[attr-defined]
             now = time.localtime()
             minute = now.tm_hour * 60 + now.tm_min
             assert admin.put(f"/api/v1/alerts/destinations/{slack}", json={"kind": "slack", "quiet_from": minute, "quiet_to": (minute + 120) % 1440}).status_code == 200
             assert services.at(SLACK) == []  # (its quiet hours began while it was being gathered)
-            services.wait_for(SLACK, 1, timeout=15)
+            services.wait_for(SLACK, 1, timeout=30)
             assert "Build server" in json.loads(services.at(SLACK)[0].body)["text"]
             wait_until(lambda: admin.get(f"/api/v1/alerts/destinations/{slack}/log").json()["deliveries"], "the delivery was never said", timeout=10)
             [said] = admin.get(f"/api/v1/alerts/destinations/{slack}/log").json()["deliveries"]
@@ -1748,7 +1766,10 @@ def test_the_api_of_0_3_2_speaks_of_the_first_destination(tmp_path: Path, servic
         assert admin.get("/api/v1/alerts").json()["format"] == "pagerduty"
 
 
-def test_many_machines_at_once_are_one_message_where_a_person_reads_and_each_change_where_a_program_does(tmp_path: Path, services: FakeService) -> None:
+def test_many_machines_at_once_are_one_message_where_a_person_reads_and_each_change_where_a_program_does(
+    tmp_path: Path, services: FakeService, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gathering_for(monkeypatch, 6.0)  # (two of them are seen to go some looks later: a slow computer makes seconds of that)
     machines = [FakeKvm().start() for _ in range(6)]
     try:
         with wall(tmp_path) as admin:
@@ -1759,15 +1780,21 @@ def test_many_machines_at_once_are_one_message_where_a_person_reads_and_each_cha
             assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
             for device in admin.get("/api/v1/wall").json()["devices"]:
                 assert admin.get(snap(device["id"])).status_code == 200
-            time.sleep(0.6)
-            for fake in machines:
+            baseline(admin)
+            known = admin.core.watcher.state
+            racks = [each.id for each in admin.core.store.devices]
+            for fake in machines[:4]:
                 fake.state.signal = False  # the power strip of their rack goes: all of them in the same moment
+            wait_until(lambda: all(known(rack) == "no_signal" for rack in racks[:4]), "the first four were never seen to go", timeout=30)
+            for fake in machines[4:]:
+                fake.state.signal = False  # (and two whose look was under way as it went: they are seen to go after the others)
             wait_until(lambda: len(services.at(HOOKS)) >= 6, "the webhook was not told each one", timeout=30)
-            time.sleep(1.5)
-            said = [json.loads(each.body)["text"] for each in services.at(SLACK)]
+            said = [json.loads(each.body)["text"] for each in services.wait_for(SLACK, 1, timeout=30)]
             assert len(said) == 1 and said[0].startswith("*6 changes on the wall*"), said
             assert all(f"Rack {number} has no video signal" in said[0] for number in range(6))
             assert sorted(json.loads(each.body)["device"] for each in services.at(HOOKS)) == [f"Rack {number}" for number in range(6)]
+            time.sleep(1.5)
+            assert len(services.at(SLACK)) == 1  # (and none has come after it)
     finally:
         for fake in machines:
             fake.stop()
@@ -1786,7 +1813,7 @@ def test_quiet_hours_hold_what_happens_and_tell_what_is_still_so_when_they_end(t
             assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
             for device in admin.get("/api/v1/wall").json()["devices"]:
                 assert admin.get(snap(device["id"])).status_code == 200
-            time.sleep(0.6)
+            baseline(admin)
             flaky.state.signal = down.state.signal = False
             wait_until(lambda: len(services.at(DISCORD)) >= 1, "the destination without quiet hours was not told", timeout=20)
             flaky.state.signal = True  # put right within the quiet hours: nobody's news there afterwards
@@ -1812,7 +1839,7 @@ def test_a_reminder_only_where_asked_and_only_while_it_is_still_so(tmp_path: Pat
             added(admin, kind="discord", url=f"https://{DISCORD}/api/webhooks/1/abc")  # (no reminders: the default)
             assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
             assert admin.get(snap(admin.get("/api/v1/wall").json()["devices"][0]["id"])).status_code == 200
-            time.sleep(0.6)
+            baseline(admin)
             fake.state.signal = False
             wait_until(lambda: any("Still" in json.loads(each.body)["text"] for each in services.at(SLACK)), "no reminder", timeout=20)
             assert all("Still" not in json.loads(each.body)["content"] for each in services.at(DISCORD))
@@ -1873,7 +1900,7 @@ def test_after_a_power_cut_the_incident_is_resolved_and_a_picture_lost_told_wher
             added(admin, kind="discord", url=f"https://{DISCORD}/api/webhooks/1/abc", events=["no_signal", "recovered"])
             assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
             assert admin.get(snap(device)).status_code == 200
-            time.sleep(0.6)
+            baseline(admin)
             fake.stop()
             wait_until(lambda: len(services.at(PAGERDUTY)) >= 1, "PagerDuty was not told", timeout=20)
             fake.state.signal = False
@@ -1905,7 +1932,7 @@ def test_an_unexpected_error_in_a_delivery_is_said_where_a_delivery_is(tmp_path:
             assert tried.status_code == 502 and "RuntimeError" in tried.json()["message"], tried.text
             assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
             assert admin.get(snap(admin.get("/api/v1/wall").json()["devices"][0]["id"])).status_code == 200
-            time.sleep(0.6)
+            baseline(admin)
             fake.state.signal = False
             wait_until(lambda: any(each["event"] == "alert_not_delivered" for each in admin.get("/api/v1/audit").json()["entries"]), "nothing in the activity log", timeout=20)
             deliveries = admin.get(f"/api/v1/alerts/destinations/{place}/log").json()["deliveries"]

@@ -202,33 +202,51 @@ def test_an_older_jetkvm_without_storage_offers_nothing(tmp_path: Path) -> None:
         fake.stop()
 
 
-def test_a_jetkvm_with_its_atx_extension_is_restarted_for_the_image(tmp_path: Path) -> None:
-    fake = FakeJetKvm(JetState(extension="atx-power", files=files({DEBIAN: 7_000_000}))).start()
+@pytest.mark.parametrize(("on", "button", "sent"), [
+    (True, "Its reset button", "atx reset"), (False, "Its power light was out, and its power button", "atx power-short"), (None, "Its reset button", "atx reset"),
+])  # fmt: skip
+def test_a_jetkvm_with_its_atx_extension_is_restarted_for_the_image(tmp_path: Path, on: bool | None, button: str, sent: str) -> None:
+    # (Said "It was restarted", or "was switched on", until 0.6.1: the JetKVM says that it pressed, and nobody looked further.)
+    # (One that is off has no picture.)
+    fake = FakeJetKvm(JetState(extension="atx-power", atx_power=on, signal=on is not False, files=files({DEBIAN: 7_000_000}))).start()
     try:
         with wall(tmp_path) as admin:
             device = a_jetkvm(admin, fake)
             wait_until(lambda: admin.get(media(device)).json()["offers"]["restart"] is True, "the ATX extension was never found", 20)
             reply = mount(admin, device, restart=True)
             assert reply.status_code == 200, reply.text
-            assert fake.state.actions[-1] == "atx reset" and "boot menu" in reply.json()["note"]
+            assert fake.state.actions[-1] == sent, fake.state.actions
+            note = (
+                f"{button} was pressed; qKVM did not see what became of it: look at the machine before pressing again"
+                f"{' (whether it was on was not known: if it was off, it is off still)' if on is None else ''}; then pick the JetKVM's drive in its boot menu where it does not start from it by itself."
+            )
+            assert reply.json()["note"] == note, reply.json()["note"]
             assert [entry["event"] for entry in entries(admin, "media_mounted", "media_restarted")] == ["media_mounted", "media_restarted"]
+            assert entries(admin, "media_restarted")[0]["note"] == note
     finally:
         fake.stop()
 
 
 UNSEEN = "pressed; qKVM did not see what became of it: look at the machine before pressing again"
 THEN = "then pick the JetKVM's drive in its boot menu where it does not start from it by itself."
-# What its ATX extension says once an image is mounted (its power light was dark at the last look), the button that is
-# pressed, and what is said.
-RESTARTS: dict[str, tuple[dict[str, Any], str, str]] = {
-    "switched on during the mount": ({"switched_on_in_a_mount": True}, "atx reset", f"Its reset button was {UNSEEN}; {THEN}"),
-    "its disk light is lit": ({"atx_disk": True}, "atx reset", f"Its reset button was {UNSEEN}; {THEN}"),
-    "it does not answer": (
-        {"atx_unanswered": True}, "atx reset",
-        f"Its reset button was {UNSEEN} (whether it was on was not known: if it was off, it is off still); {THEN}",
-    ),
-    # (Beside a picture too, unlike a kvmd KVM's: the owner's decision of 2026-11-19. The Desktop App does the same.)
-    "it is off": ({}, "atx power-short", f"It was off, and its power button was {UNSEEN}; {THEN}"),
+ON = f"Its reset button was {UNSEEN}; {THEN}"
+UNKNOWN = f"Its reset button was {UNSEEN} (whether it was on was not known: if it was off, it is off still); {THEN}"
+# Whether there was a picture at the last look (its power light was dark), how the JetKVM is by the time an image is mounted,
+# the button that is pressed, and what is said.
+RESTARTS: dict[str, tuple[bool, dict[str, Any], str, str]] = {
+    "switched on during the mount": (False, {"switched_on_in_a_mount": True}, "atx reset", ON),
+    "its disk light is lit": (False, {"atx_disk": True}, "atx reset", ON),
+    "it does not answer": (False, {"atx_unanswered": True}, "atx reset", UNKNOWN),
+    "it is off": (False, {}, "atx power-short", f"Its power light was out, and its power button was {UNSEEN}; {THEN}"),
+    # (Beside a picture its power light is no witness, as a kvmd KVM's is not. Until 0.6.1 its power button was pressed.)
+    "it runs, its light not wired": (True, {}, "atx reset", UNKNOWN),
+    "its screen woke during the mount": (False, {"signal": True}, "atx reset", UNKNOWN),
+    "its screen wakes as its lights are asked": (False, {"wakes_as_lights_are_asked": True}, "atx reset", UNKNOWN),
+    "it says nothing of its picture": (False, {"video_state_says_ready": False}, "atx reset", UNKNOWN),
+    # (A machine that sends what the JetKVM cannot show runs; and before its first report the JetKVM gives no reason at all.)
+    "it cannot lock on to its signal": (False, {"no_picture_for": "no_lock"}, "atx reset", UNKNOWN),
+    "its signal is out of range": (False, {"no_picture_for": "out_of_range"}, "atx reset", UNKNOWN),
+    "it has not said yet why there is no picture": (False, {"no_picture_for": ""}, "atx reset", UNKNOWN),
 }  # fmt: skip
 
 
@@ -236,12 +254,17 @@ RESTARTS: dict[str, tuple[dict[str, Any], str, str]] = {
 def test_a_restart_for_an_image_goes_by_what_the_jetkvm_says_of_the_machine_then(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, then: str) -> None:
     # Its power button shuts a running machine down. It went by the last look, from before the mount, which may take half a
     # minute: a machine switched on meanwhile was pressed off. (Found in the review of 0.6.1; since 0.3.0.)
-    how, button, note = RESTARTS[then]
-    fake = FakeJetKvm(JetState(extension="atx-power", atx_power=False, files=files({DEBIAN: 7_000_000}))).start()
+    picture, how, button, note = RESTARTS[then]
+    fake = FakeJetKvm(JetState(extension="atx-power", atx_power=False, signal=picture, files=files({DEBIAN: 7_000_000}))).start()
     try:
         with wall(tmp_path) as admin:
             device = a_jetkvm(admin, fake)
-            wait_until(lambda: (state_of(admin, device).get("atx") or {}).get("power") is False, "the wall never saw the machine off", 20)
+
+            def seen() -> bool:
+                now = state_of(admin, device)
+                return bool(now.get("atx") and now["atx"]["power"] is False and now["video"]["signal"] is picture)
+
+            wait_until(seen, "the wall never saw the machine so", 20)
             monkeypatch.setattr(kvm, "STATUS_TTL", 3600)  # (what the last look saw stays what is known, until the mount)
             for name, value in how.items():
                 setattr(fake.state, name, value)
@@ -250,6 +273,25 @@ def test_a_restart_for_an_image_goes_by_what_the_jetkvm_says_of_the_machine_then
             assert [one for one in fake.state.actions if one.startswith("atx")] == [button], fake.state.actions
             assert reply.json()["note"] == note
             assert entries(admin, "media_restarted")[-1]["note"] == note
+    finally:
+        fake.stop()
+
+
+def test_a_jetkvms_power_light_found_not_wired_is_no_word_of_the_power_once_the_screen_is_dark(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # As a kvmd KVM's (test_virtual_media_on_a_kvm.py): the looks found its light out beside a picture, and then its screen went
+    # to sleep, or its cable came out. Its power button was pressed, which shut the running machine down.
+    monkeypatch.setattr(kvm, "LIGHT_OUT_FOR", 0.5)
+    fake = FakeJetKvm(JetState(extension="atx-power", atx_power=False, files=files({DEBIAN: 7_000_000}))).start()
+    try:
+        with wall(tmp_path) as admin:
+            device = a_jetkvm(admin, fake)
+            wait_until(lambda: state_of(admin, device) is not None and bool(kvm.UNWIRED_LIGHTS), "its light was never found to be not wired", 20)
+            fake.say_signal(False)
+            wait_until(lambda: state_of(admin, device)["state"] == "no_signal", "the dark screen was never seen", 20)
+            reply = mount(admin, device, restart=True)
+            assert reply.status_code == 200, reply.text
+            assert [one for one in fake.state.actions if one.startswith("atx")] == ["atx reset"], fake.state.actions
+            assert reply.json()["note"] == UNKNOWN
     finally:
         fake.stop()
 

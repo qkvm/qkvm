@@ -50,7 +50,7 @@ from fastapi.responses import JSONResponse
 from playwright.sync_api import Browser, Page, expect
 from websockets.sync.client import connect as ws_connect
 
-from qkvm import cli
+from qkvm import cli, doors
 from qkvm import live as live_module
 from qkvm.core import Core
 from qkvm.server import create_app
@@ -174,7 +174,7 @@ class LiveStandIn(LiveWall):
         self.url = f"http://127.0.0.1:{self.port}"
         app = create_app(Core(data))
         self._wire(app)
-        self._server = uvicorn.Server(uvicorn.Config(app, **{**cli.SERVER_OPTIONS, "log_level": "error"}))  # (served as the program serves: cli.Line)
+        self._server = doors.Server(uvicorn.Config(app, **{**cli.SERVER_OPTIONS, "log_level": "error"}))  # (served as the program serves: cli.Line)
         # (Started and waited for as LiveWall starts its own, by the shared starter: LiveWall.__enter__ has used it since a34acefd.)
         self._serving = ServerThread("the wall", lambda: self._server.run(sockets=[self._sock]), lambda: self._server.started)
 
@@ -348,7 +348,7 @@ class WallBeforeTheLine(LiveWall):
             kept = {name: value for name, value in answer.headers.items() if name.lower() != "content-length"}
             return JSONResponse(said, status_code=200, headers=kept)
 
-        self._server = uvicorn.Server(uvicorn.Config(app, **{**cli.SERVER_OPTIONS, "log_level": "error"}))  # (served as the program serves: cli.Line)
+        self._server = doors.Server(uvicorn.Config(app, **{**cli.SERVER_OPTIONS, "log_level": "error"}))  # (served as the program serves: cli.Line)
         # (Started and waited for as LiveWall starts its own, by the shared starter: LiveWall.__enter__ has used it since a34acefd.)
         self._serving = ServerThread("the wall", lambda: self._server.run(sockets=[self._sock]), lambda: self._server.started)
 

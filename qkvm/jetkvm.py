@@ -44,6 +44,7 @@ import time
 import zlib
 from collections import deque
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -80,9 +81,10 @@ from .kvm import (
     KvmError,
     Listening,
     MediaOffer,
+    NotSeen,
+    PowerLight,
     Snapshot,
     UploadCut,
-    _HowItWent,
     _dig,
     _looked_at,
     _transport_error,
@@ -94,6 +96,7 @@ from .kvm import (
     number,
     other_way,
     plain,
+    power_known,
     read_json,
     restart_pressed,
     said_cookie,
@@ -109,6 +112,7 @@ from .kvm import (
 )
 from .layouts import LAYOUTS
 from .layouts import NAMES as LAYOUT_NAMES
+from .pool import done_or_not
 
 log = logging.getLogger("qkvm")
 
@@ -193,6 +197,8 @@ MOST_HID_MESSAGE = 64  # what the JetKVM says on hidrpc is a handful of bytes; a
 MOST_RPC_MESSAGE = 65536
 LET_GO_WAIT = 0.5  # before the wall closes a connection with something down: how long it waits for the letting go to leave
 LET_GO_SETTLE = 0.05  # ...and then, for the JetKVM to have done it (it does each message within milliseconds)
+SOCKET_EMPTY_WITHIN = 1.0  # as a connection's socket is closed: how long what was handed to it is given to leave (see `_leave_first`)
+_HELD_OTHERWISE: list[bool] = []  # (whether it was said that the sockets are not held as this program knows: `_held_otherwise`)
 NOTHING_DOWN = (0, ())  # the keyboard with nothing down: (modifier bits, keys)
 # The connection, and with it the JetKVM's one viewer, is given back this long after nobody has asked for its picture
 # (the owner's standard for such holds). A JetKVM nobody has watched for a minute sends its first picture some five
@@ -605,6 +611,14 @@ def _video_said(session: _Session, video: dict[str, Any]) -> None:
     session.video = video
 
 
+def _picture_said(video: Any) -> bool | None:
+    """Whether the machine sends a picture, for a press of its power button: by what the JetKVM said of its input. "None" only
+    where it says that there is no signal: with "no_lock" and "out_of_range" there is one it cannot show, and right after its own
+    start it gives no reason yet. That is not known (None), as is an answer that says nothing."""
+    ready = flag(_dig(video, "ready"))
+    return None if ready is False and _dig(video, "error") != "no_signal" else ready
+
+
 def _from_before(session: _Session, at: float) -> bool:
     """Whether a picture stamped `at` (time.monotonic()) is from before the JetKVM last said its screen was back. A picture
     stamped in the same tick of the clock as that counts as from before: on a clock of coarse ticks (Windows before Python
@@ -646,6 +660,7 @@ class JetKvmDevice(Device):
         self._task: asyncio.Task[None] | None = None
         self._displaced = False  # someone took the picture; wait to be asked back
         self._told: str | None = None  # what a connection last showed it to be: with a picture, without, not letting us in
+        self._light = PowerLight(spec.base_url)  # whether its power light is wired to its ATX board, as the looks found it
         # The last video connection offered came to nothing (see `_note_offer`): what a tile says, and offers no other before
         # `_offer_again_at` (a person who asks for the JetKVM does: `_connected`'s `asked`), until a connection comes about;
         # and how many came to nothing in a row (the pause before the next grows with them).
@@ -795,24 +810,6 @@ class JetKvmDevice(Device):
     def _cookie(self, token: str | None) -> dict[str, str]:
         return {"Cookie": f"authToken={token}"} if token else {}
 
-    async def _ask(self, path: str, limit: int, within: float | None = None, token: str | None = None) -> httpx.Response:
-        """The answer to a question that changes nothing (a GET). Asked again where it went out on a connection kept from before
-        and nothing came back on it: one the JetKVM closed as it sat idle, or as it restarted, which says nothing of how it is
-        now (as KvmDevice._request has it; seen on Windows over HTTPS, where the HTTP library does not notice such an end by
-        itself). No more times than connections are kept: then it goes out on one made for it, and what comes of that is the
-        answer. A sign-in, an upload and the offer of a connection do not go this way: they are never sent twice."""
-        again = self.LIMITS.max_keepalive_connections or 0
-        while True:
-            client = await self._http()
-            request = client.build_request("GET", path, headers=self._cookie(token))
-            went = _HowItWent(request)
-            try:
-                return await self._send(client, request, limit, within)
-            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError):
-                if not went.on_a_kept_one_closed() or not again:
-                    raise
-                again -= 1
-
     async def _said_to_anybody(self, within: float | None = None) -> dict[str, Any] | None:
         """What it says of itself with no sign-in (/device/status): nothing where it has no such answer, and None where it was
         not heard (no answer came, or the word that it cannot give one just now)."""
@@ -872,7 +869,7 @@ class JetKvmDevice(Device):
         older one that has no /device). _SessionRefused where it does not take the token; KvmError where it could not be
         asked."""
         try:
-            reply = await self._ask("/device", MAX_REPLY, token=token)
+            reply = await self._ask("/device", MAX_REPLY, headers=self._cookie(token))
         except httpx.HTTPError as ex:
             raise _transport_error(ex, self.spec.tls) from ex
         if reply.status_code == 401:
@@ -1344,7 +1341,7 @@ class JetKvmDevice(Device):
             # Establish isolation before negotiating video, so startup cannot fill
             # the bounded decoder queue while the first frames arrive.
             session.video_starting = True
-            session.video_worker = await asyncio.to_thread(Worker)
+            session.video_worker = await done_or_not(Worker)  # (refused a thread and started later, it was nobody's)
             session.video_started_at = time.monotonic()
         except VideoUnavailable as unable:  # no video worker can start on this computer: said as that, and why
             if not unable.lasting:  # (or only not yet: see `_read_status`)
@@ -1388,6 +1385,7 @@ class JetKvmDevice(Device):
             pc.on("track", lambda track: self._on_track(session, track))
 
             await pc.setLocalDescription(await pc.createOffer())
+            _leave_first(pc)
             offer = {"type": "offer", "sdp": pc.localDescription.sdp}
             await ws.send(json.dumps({"type": "offer", "data": {"sd": _pack(offer)}}))
             session.offered = True
@@ -2133,6 +2131,10 @@ class JetKvmDevice(Device):
         if not wait or channel is None:
             return
         await _drained(channel, LET_GO_WAIT)
+        try:
+            await _left(_sockets(session.pc), LET_GO_WAIT)
+        except (AttributeError, TypeError) as ex:  # (see `_leave_first`)
+            _held_otherwise(ex)
         await asyncio.sleep(LET_GO_SETTLE)
 
     def _let_go_at_hand_over(self, session: _Session) -> None:
@@ -2512,6 +2514,8 @@ class JetKvmDevice(Device):
             if session.taken:  # (its own page took the viewer while the extension was asked about: not pressed)
                 raise IN_USE.with_traceback(None)
             await self._press(session, action, "setATXPowerAction", {"action": press})
+            if action == "atx_reset":
+                raise NotSeen(NOT_LOOKED_AT)  # (it says that it pressed; nobody looks at what the machine did: no plain "done")
         elif action == "reboot":
             try:
                 await self._press(session, action, "reboot", {"force": True})
@@ -2958,15 +2962,24 @@ class JetKvmDevice(Device):
         if "reset" not in self.abilities():
             raise KvmError("invalid", "This JetKVM has no ATX power extension switched on to restart the machine with", 422)
         # Asked now, and not as the last look saw it: the mount may have taken half a minute (MOUNT_WITHIN), and a machine
-        # switched on at its front panel meanwhile would be shut down by its power button. A lit disk light is a machine that is
-        # on, whatever its power light says. Where it says neither plainly, or nothing in time, it is not known, and reset is
-        # pressed. (As the Desktop App does it. A picture beside a dark light holds a kvmd KVM's press back, and not a
-        # JetKVM's: the owner's decision of 2026-11-19.)
+        # switched on at its front panel meanwhile would be shut down by its power button. Its picture first and its lights last,
+        # right before the press. A lit disk light is a machine that is on, whatever its power light says; and that one's "off"
+        # counts only where there is no picture, and where it was not found to be not wired (power_known). Where the JetKVM does
+        # not say so plainly, or not in time, it is not known, and reset is pressed. (As the Desktop App does it. A picture held no
+        # press back on a JetKVM until 0.6.1.)
+        video: Any = None
         atx: Any = None
         with contextlib.suppress(KvmError):  # (what stands in the way of the press as well, `act` says)
-            atx = await self._call(await self._connected(urgent=True), "getATXState")
-        on = True if flag(_dig(atx, "hdd")) is True else flag(_dig(atx, "power"))
-        await self.act("atx_power" if on is False else "atx_reset", still=still)
+            session = await self._connected(urgent=True)
+            events = session.video_events
+            with contextlib.suppress(KvmError):
+                video = await self._call(session, "getVideoState")
+            atx = await self._call(session, "getATXState")
+            if session.video_events != events:
+                video = session.video  # (what it said of its screen in an event meanwhile is newer than the answer)
+        on = power_known(True if flag(_dig(atx, "hdd")) is True else flag(_dig(atx, "power")), _picture_said(video), self._light)
+        with contextlib.suppress(NotSeen):  # (a reset's own word, which is said below of either button)
+            await self.act("atx_power" if on is False else "atx_reset", still=still)
         # (The JetKVM says that it pressed, and nobody looks at what the machine did: not "restarted", nor "switched on".)
         return restart_pressed(NOT_LOOKED_AT, on, "JetKVM")
 
@@ -3193,9 +3206,11 @@ class JetKvmDevice(Device):
         self._answered()
         self._vm_said(media)
         atx: Any = None
+        light: bool | None = None  # its power light, as this look heard it
         if extension == "atx-power":
             try:
                 atx = await self._call(session, "getATXState")
+                light = flag(_dig(atx, "power"))
             except KvmError:
                 atx = session.atx
             if session.taken:
@@ -3211,6 +3226,7 @@ class JetKvmDevice(Device):
             ready = session.ready_said
         if ready is None:  # the device has never said: believe the picture
             ready = session.frame is not None
+        self._light.seen(light, ready, time.monotonic())
         attached = None if not isinstance(usb, str) else usb == "configured"
         self._told = "online" if ready else "no_signal"
         has_atx = extension == "atx-power"
@@ -3330,6 +3346,69 @@ async def _drained(channel: Any, within: float) -> None:
                 await left.wait()
     finally:
         channel.remove_listener("bufferedamountlow", gone)
+
+
+def _sockets(pc: Any) -> list[Any]:
+    """The sockets a video connection goes over, each as its ICE library (aioice) holds it: one for each address of the wall's."""
+    over = [one.receiver.transport for one in pc.getTransceivers()] + ([] if pc.sctp is None else [pc.sctp.transport])
+    ways = {id(one.transport): one.transport for one in over}
+    return [each for way in ways.values() for each in way._connection._protocols]
+
+
+def _waits(sock: Any) -> bool:
+    """Whether something handed to that socket has not left it: in line, or (on Windows) given to the system and not said sent."""
+    line = sock.transport
+    return line.get_write_buffer_size() > 0 or getattr(line, "_write_fut", None) is not None
+
+
+async def _left(sockets: list[Any], within: float) -> bool:
+    """Wait until what was handed to these sockets has left them, `within` at the most; at once where nothing waits. (Or a hundred
+    turns of the loop, where the loop itself stood still for that long: a socket sends in its turns, and had none. Three times
+    `within` in all: on a loop whose every turn is slow, a hundred of them were ten seconds.)"""
+    began, turns = time.monotonic(), 0
+    while any(map(_waits, sockets)):
+        waited = time.monotonic() - began
+        if waited >= (within if turns >= 100 else 3 * within):
+            return False
+        turns += 1
+        await asyncio.sleep(0.01)
+    return True
+
+
+def _leave_first(pc: Any) -> None:
+    """Have each socket of this connection closed only once what was handed to it has left, whoever closes it and why.
+
+    Windows' event loop sends one datagram a turn. Closed while some wait, a socket of its throws them away, and never says that
+    it is closed (the loop's writing stops at its first question, in every Python up to 3.14). Thrown away were the letting go
+    of a mouse button, which a JetKVM keeps down for good (dragging, on a busy computer), and the connection's goodbye; and the
+    library waited for good for the word that the socket was closed, which stayed open.
+
+    The sockets are found by names of the libraries' own (aioice's, and the event loop's), which another version of theirs may
+    not have. Then nothing is waited for, and the connection is made, used and closed as it would be without this."""
+
+    async def close(sock: Any, as_before: Callable[[], Any]) -> None:
+        try:
+            if not await _left([sock], SOCKET_EMPTY_WITHIN):
+                sock.transport.abort()  # (what waits still is lost; the loop closes the socket now, and says so)
+        except Exception as ex:  # (whatever it is: the socket is closed)
+            _held_otherwise(ex)
+        await as_before()
+
+    try:
+        for sock in _sockets(pc):
+            sock.close = partial(close, sock, sock.close)
+    except (AttributeError, TypeError) as ex:
+        _held_otherwise(ex)
+
+
+def _held_otherwise(ex: Exception) -> None:
+    """A JetKVM's sockets are not held as `_leave_first` knows it: said in the log, once a start."""
+    if not _HELD_OTHERWISE:
+        _HELD_OTHERWISE.append(True)
+        log.warning(
+            "the video connection of a JetKVM closes without waiting for what was said last: a library of qKVM's (aioice) is of a "
+            "version it does not know (%s: %s)", type(ex).__name__, ex,
+        )  # fmt: skip
 
 
 def _retrieved(future: asyncio.Future[None]) -> None:

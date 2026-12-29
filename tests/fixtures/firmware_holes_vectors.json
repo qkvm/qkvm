@@ -1,6 +1,6 @@
 {
   "about": "What firmware_holes.json says of a device, for each program that ships it: kind, model and version as /api/v1/status has them (kind, about.model, about.version), the ids of the holes in the order they are told, and the version to update to in the words that are shown. [] and null: nothing is told. Written by hand from the makers' notices, never made by the program.",
-  "for_file": {"format": 1, "read": "2026-12-22"},
+  "for_file": {"format": 1, "read": "2026-12-26"},
   "vectors": [
     {"kind": "kvmd", "model": "RM1", "version": "V1.7.1 release1", "holes": ["glinet-2026-11", "glinet-2026-04"], "update_to": "1.10.3", "why": "two holes: the higher fixed version is the one to update to"},
     {"kind": "kvmd", "model": "RM1", "version": "V1.8.1 release1", "holes": ["glinet-2026-11", "glinet-2026-04"], "update_to": "1.10.3", "why": "the last version the April notice names for it"},

@@ -154,6 +154,10 @@ def test_an_admin_sets_them_an_operator_sees_them_and_a_viewer_does_not(tmp_path
         # Left out, or empty: none of that kind.
         assert set_links(admin, device, rustdesk="").json()["open_in"] == {}
         assert links_of(admin, device) is None
+        # What they were stands under a name of its own: `was` is a text in every entry about a machine, and the Desktop Apps before
+        # 0.6.1 show nothing at all of what was done to one with an entry where it is not.
+        entry = admin.get("/api/v1/audit?q=open_in_changed").json()["entries"][0]
+        assert (entry["open_in"], entry["open_in_was"]) == ({}, LINKS) and "was" not in entry
 
 
 def test_one_that_is_no_link_is_refused_and_nothing_is_changed(tmp_path: Path, fake: FakeKvm) -> None:

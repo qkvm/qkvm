@@ -127,7 +127,6 @@ def test_the_search_asks_both_tailnets_and_each_machine_once(monkeypatch: pytest
     async def netbird(api: object = None) -> list[tuple[str, str]]:
         return [("100.92.0.7", "office-kvm"), ("100.64.0.8", "the same address")]
 
-    monkeypatch.setattr(discover, "_own_addresses", lambda: [])
     monkeypatch.setattr(tailnet, "tailscale_peers", tailscale)
     monkeypatch.setattr(tailnet, "netbird_peers", netbird)
     wanted = asyncio.run(discover.targets())

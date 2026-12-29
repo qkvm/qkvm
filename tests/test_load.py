@@ -649,7 +649,7 @@ def test_an_alert_is_sent_again_when_the_service_was_away(tmp_path: Path, fake: 
             device = add(admin, fake.url, name="NAS")
             admin.put("/api/v1/alerts", json={"enabled": True, "webhook": inbox.url})
             assert admin.get(snap(device)).status_code == 200
-            baseline()
+            baseline(admin)
             fake.state.signal = False
             wait_until(lambda: len(inbox.received) == 3, "the alert was not tried again")
             assert inbox.titles() == ["NAS has no video signal"] * 3  # refused twice, taken the third time
@@ -668,7 +668,7 @@ def test_an_alert_the_service_refuses_is_not_sent_over_and_over(tmp_path: Path, 
             device = add(admin, fake.url, name="NAS")
             admin.put("/api/v1/alerts", json={"enabled": True, "webhook": inbox.url})
             assert admin.get(snap(device)).status_code == 200
-            baseline()
+            baseline(admin)
             fake.state.signal = False
             wait_until(lambda: "HTTP 404" in (admin.get("/api/v1/alerts").json()["last_error"] or ""), "the refusal was not noted")
             time.sleep(0.5)

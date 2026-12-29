@@ -324,7 +324,7 @@ def test_stop_is_not_taken_for_done_in_the_moment_between_two_runs(tmp_path: Pat
     # A wall that is being started again (an update, a restart asked for a moment ago) holds no lock for a
     # moment, and the copy that comes up throws away what was asked of the one before. "qKVM stopped", said in
     # that moment, was said of a wall that then went on running.
-    monkeypatch.setattr(cli, "GONE_FOR", 1.0)
+    monkeypatch.setattr(cli, "GONE_FOR", 4.0)  # (ten times the moment: a computer that stands still in it does not make it this long)
     lock = InstanceLock(tmp_path)
     assert lock.acquire()
     lock.say(pid=os.getpid(), since=1_700_000_000.0, version="0.1.0", listening=["http://127.0.0.1:8787/"])

@@ -10,11 +10,13 @@ have passed over, said with the same lines; every folder a start runs an update 
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import os
 import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
@@ -215,6 +217,10 @@ def test_where_a_start_runs_no_update_none_is_downloaded(github: FakeGitHub, tmp
     pointer = (data / "updates" / "current.json").read_bytes()
     update = updater(github, data)
     asyncio.run(update.check())
+    # Said as it is found, and not offered: before, somebody typed a password first, and read it then.
+    before = update.view()
+    assert before["in_place"] is False and before["command"] is None and before["error"] is None, before
+    assert why in before["unfit"] and str(data) in before["unfit"] and before["unfit"].endswith(". Then check for updates again."), before
     asked = list(github.asked)
     with pytest.raises(UpdateError) as refused:
         asyncio.run(update.install())
@@ -245,8 +251,25 @@ def test_the_refusal_gives_the_starts_own_line_and_once_it_is_run_the_update_is_
         asyncio.run(update.install())
     assert line in str(refused.value), refused.value  # and the update's
     assert run_printed(line).returncode == 0
+    asyncio.run(update.check())
+    assert update.in_place is True  # (offered from the next look on)
     assert asyncio.run(update.install()) == "9.9.9"
     assert update.view()["error"] is None and starter.active_update(data) == data / "updates" / "9.9.9" / "qkvm"
+
+
+def test_a_place_that_cannot_be_asked_about_holds_no_offer_back(github: FakeGitHub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def fails(self: Updater, *args: Any, **how: Any) -> None:
+        raise OSError("not now")
+
+    data = found(tmp_path, monkeypatch)
+    update = updater(github, data)
+    with monkeypatch.context() as patched:
+        patched.setattr(Updater, "_alone", fails)
+        asyncio.run(update.check())
+    assert update.in_place is True and update.view()["error"] is None  # (the installation asks again)
+    update = updater(github, tmp_path / "not made yet")
+    asyncio.run(update.check())
+    assert update.in_place is True and not (tmp_path / "not made yet").exists()
 
 
 def test_the_app_says_why_and_what_to_do(github: FakeGitHub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -279,6 +302,7 @@ def test_an_updates_folder_that_is_a_link_is_refused_and_nothing_is_written_wher
     link(data / "updates", elsewhere)
     update = updater(github, data)
     asyncio.run(update.check())
+    assert update.in_place is False and "is a link" in update.view()["unfit"], update.view()
     asked = list(github.asked)
     with pytest.raises(UpdateError, match="is a link") as refused:
         asyncio.run(update.install())
@@ -334,6 +358,28 @@ def placed(file: Path) -> None:
 
 def no_trial(*args: Any, **how: Any) -> Any:
     raise AssertionError("a trial was started")
+
+
+@windows
+@pytest.mark.parametrize(("characters", "said"), [(200, True), (0, False)], ids=["a long path", "a short one"])
+def test_a_path_too_long_for_the_updates_files_is_said_in_words(
+    github: FakeGitHub, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, characters: int, said: bool
+) -> None:
+    # (Where Windows is not set to take long paths, which a test cannot rely on: its answer is planted.)
+    def not_taken(*given: Any) -> None:
+        raise ctypes.WinError(3)
+
+    data = of_length(tmp_path, characters) if characters else Path(tempfile.mkdtemp())
+    data.mkdir(parents=True, exist_ok=True)
+    update = updater(github, data)
+    asyncio.run(update.check())
+    monkeypatch.setattr(update_module, "_staged", not_taken)
+    with pytest.raises(UpdateError) as refused:
+        asyncio.run(update.install())
+    assert (f"is too long ({characters} characters" in str(refused.value)) is said, refused.value
+    assert ("What to do: with qKVM stopped, move that folder" in str(refused.value)) is said and update.installed is None
+    if not characters:
+        shutil.rmtree(data)
 
 
 @windows

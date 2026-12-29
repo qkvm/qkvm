@@ -20,6 +20,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from qkvm import kvm, update, vault
+from qkvm.store import Store
 from qkvm.vault import Vault, tidy_recovery_key
 from tests.test_meanwhile import in_background
 from tests.test_totp import switch_on
@@ -121,6 +122,31 @@ def test_an_accounts_own_password_being_checked_holds_up_nobody_elses_change(
             answers = check.held(lambda: olga.post(path, json=body))
             assert status(check.meanwhile(an_admins_change(admin))) == 201, f"an admin's change waited for olga's password to be checked for {path}"
         assert answers[0].status_code == 200, answers[0].text
+
+
+def test_a_wall_that_is_set_up_refuses_to_be_set_up_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Anybody may ask it to. Each such request waited behind a change whose save takes its time, and kept its place meanwhile."""
+    holding, go_on = threading.Event(), threading.Event()
+    real_write = Store.write
+
+    def write_and_wait(self: Store, data: dict[str, Any]) -> None:
+        if not go_on.is_set():
+            holding.set()
+            go_on.wait(20)
+        real_write(self, data)
+
+    with wall(tmp_path) as admin:
+        monkeypatch.setattr(Store, "write", write_and_wait)
+        changing, changed = in_background(an_admins_change(admin))
+        assert holding.wait(10)
+        asking, answers = in_background(lambda: stranger(admin, "203.0.113.11").post("/api/v1/setup", json={"password": "somebody else's own"}))
+        asking.join(PATIENCE)
+        at_once = bool(answers) and not changed
+        go_on.set()
+        changing.join(20)
+        asking.join(20)
+        assert at_once and (answers[0].status_code, answers[0].json()["code"]) == (409, "initialized")
+        assert changed[0].status_code == 201
 
 
 def test_a_recovery_key_replaced_while_it_was_checked_changes_no_password(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

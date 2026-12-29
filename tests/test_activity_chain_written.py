@@ -382,11 +382,12 @@ def test_the_end_cut_off_while_the_wall_runs_is_caught_by_its_writers_head(tmp_p
 def test_a_seal_is_written_every_so_often_while_lines_come_and_not_while_none_do(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(store, "SEAL_EVERY", 0.3)
     log = a_log(tmp_path, 3)
-    deadline = time.monotonic() + 10
-    while not any(entry.get("why") == "hourly" for entry in written(tmp_path / "audit.log")):
+    deadline = time.monotonic() + 30
+    # (Until a seal is the last line: on a busy disk the three take longer than SEAL_EVERY, and one comes between them as well.)
+    while (entries := written(tmp_path / "audit.log"))[-1].get("why") != "hourly":
         assert time.monotonic() < deadline, "no seal was written after lines were"
         time.sleep(0.05)
-    count = len(written(tmp_path / "audit.log"))
+    count = len(entries)
     time.sleep(1.0)
     assert len(written(tmp_path / "audit.log")) == count  # (nothing written since: no seal)
     assert check(log).intact
@@ -423,6 +424,7 @@ def test_a_wall_that_writes_all_the_time_is_sealed_every_so_often_too(tmp_path: 
 def test_a_seal_the_disk_refuses_is_tried_again_at_its_next_time_and_not_at_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(store, "SEAL_EVERY", 0.3)
     log = a_log(tmp_path, 3)
+    assert log.sealed("daily", 30) is not None  # (the writer rests from here on: nothing was written since a seal)
     real = store.private
 
     def full(path: Any, mode: str = "w", **how: Any) -> Any:
@@ -431,9 +433,15 @@ def test_a_seal_the_disk_refuses_is_tried_again_at_its_next_time_and_not_at_once
         return real(path, mode, **how)
 
     monkeypatch.setattr(store, "private", full)
-    time.sleep(1.5)
+    began = time.monotonic()
+    log._since_seal = True  # (as if a line had come: a real one is refused too, or sealed at once where it took long to be written)
+    while (log.missing or {"count": 0})["count"] < 4:
+        assert time.monotonic() < began + 30, f"it was not tried again: {log.missing}"
+        time.sleep(0.02)
     # One try a SEAL_EVERY at the most (each counted as an entry not written): not one every few hundredths of a second.
-    assert log.missing is not None and 1 <= log.missing["count"] <= 6, log.missing
+    assert log.missing is not None
+    tries, most = log.missing["count"], (time.monotonic() - began) / 0.3 + 1.5
+    assert tries <= most, (log.missing, most)
     monkeypatch.setattr(store, "private", real)
     log.close()
 

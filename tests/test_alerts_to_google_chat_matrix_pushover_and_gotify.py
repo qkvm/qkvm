@@ -21,6 +21,7 @@ from qkvm.destinations import Post
 from tests.fake_alerts import GOOGLE_CHAT, GOTIFY, HOOKS, MATRIX, PUSHOVER, TOOK, Answer, FakeService
 from tests.fake_kvm import FakeKvm
 from tests.settings_file import settings_text
+from tests.test_alerts import baseline
 from tests.test_wall import PASSWORD, add, snap, wait_until, wall
 
 # (Made up, each with a letter that makes it none of the service's own shapes a scanner knows.)
@@ -572,7 +573,7 @@ def test_quiet_hours_reminders_and_back_to_normal_as_for_any_other(tmp_path: Pat
                 added(admin, kind, name="Night" if kind in ("matrix", "pushover") else "Always", remind=30 if kind in ("matrix", "gotify") else 0)
             assert admin.put("/api/v1/alerts", json={"enabled": True}).status_code == 200
             assert admin.get(snap(device)).status_code == 200
-            time.sleep(0.6)
+            baseline(admin)
             fake.state.signal = False
             wait_until(lambda: "no video signal" in told("googlechat") and "Still" in told("gotify"), "those without quiet hours were not told", timeout=20)
             assert services.at(MATRIX) == [] and services.at(PUSHOVER) == []

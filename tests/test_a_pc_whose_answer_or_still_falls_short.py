@@ -159,8 +159,8 @@ def test_a_still_that_gives_up_while_its_sign_in_is_on_its_way_lets_the_session_
 
 
 def test_a_bios_setup_that_runs_out_of_time_sends_nothing_more_and_clears_what_it_armed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(amt, "SETUP_WITHIN", 1.0)
-    pc = FakeAmt(AmtState(boot_put_takes=1.5)).start()
+    monkeypatch.setattr(amt, "SETUP_WITHIN", 5.0)
+    pc = FakeAmt(AmtState(boot_put_takes=7.5)).start()
     try:
         with wall(tmp_path) as client:
             device = add(client, pc.url)

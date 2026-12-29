@@ -53,8 +53,10 @@ from dataclasses import dataclass
 from typing import Any, ClassVar
 
 from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
+from websockets.exceptions import WebSocketException
 
 from .core import DeviceManager
+from .doors import place_of
 from .kvm import (
     BACKOFF_MAX,
     ERROR_HOLD,
@@ -161,6 +163,7 @@ FIRST_KEY, LAST_KEY = 0x04, 0xE7
 NOT_SENT = frozenset({0x66})
 MOST_KEYS = 6  # keys a keyboard report holds, beside the modifiers
 SAY_AGAIN = 60.0  # seconds between two lines in the log about a picture source of one machine that keeps failing
+STEADY = 10.0  # seconds of pictures after which a source that fails is tried again as soon as at its first failure
 # Seconds the wall waits for what the lines still owe a device (the keys they let go of) before that device's connection is
 # closed: at the wall's end, and when a tile is edited or removed. Longer than a letting go is given (LET_GO_WITHIN), so
 # that one under way is never cut off by the connection it goes through being closed under it.
@@ -1022,6 +1025,7 @@ class Source:
     async def _run(self) -> None:
         pause = ERROR_HOLD
         while self.viewers:
+            begun, before = time.monotonic(), self.counter
             try:
                 await self.run()
                 pause = ERROR_HOLD
@@ -1043,6 +1047,8 @@ class Source:
                     log.info("%s: no live picture for the moment: %s", self.machine.device.label, ex.message)
             except Exception as ex:  # (a bug here must not end the line, nor the wall)
                 self.machine.device._unexpected("the live picture failed", ex)
+            if self.counter > before and time.monotonic() - begun >= STEADY:
+                pause = ERROR_HOLD
             await asyncio.sleep(max(pause, 0.05))
             pause = min(BACKOFF_MAX, pause * 2)
 
@@ -1222,7 +1228,7 @@ class H264Source(Source):
 
     def __init__(self, machine: Machine) -> None:
         super().__init__(machine)
-        self.started = False  # the KVM's stream is there: until then nothing is said of it (the KVM may turn out to have none)
+        self.started = False  # this connection's stream is there: until then nothing is said of it (the KVM may turn out to have none)
         # The size of the picture is what the KVM says of its video (the stream carries it as well, for a decoder).
         video = (machine.device._status or {}).get("video")
         if isinstance(video, dict) and type(video.get("width")) is int and type(video.get("height")) is int:
@@ -1238,6 +1244,9 @@ class H264Source(Source):
     async def run(self) -> None:
         device = self.machine.device
         assert isinstance(device, KvmDevice)
+        # Each connection begins anew. (Kept from the one before, a KVM whose line was cut once, as when it restarts, was never told to
+        # start again: the picture stood still for every viewer, until the last of them had left.)
+        self.started = False
         ws = await device.media_line()
         try:
             heard = Listening(ws, MOST_UNIT)
@@ -1250,6 +1259,8 @@ class H264Source(Source):
                     message = await heard.message(1.0)
                 except TimeoutError:
                     continue
+                except WebSocketException as ex:
+                    raise KvmError("dropped", f"The KVM's media line ended ({type(ex).__name__})") from None
                 if isinstance(message, str):
                     if self.started:
                         continue
@@ -2178,6 +2189,8 @@ class Lines:
         log.debug("%s: a live line for %s", device.label, holder.name)
         # Who looked at a machine's screen, and for how long, is in the activity log: a screen can show what a keyboard
         # never typed (a password manager open, a document), and after an incident that is asked.
+        if (place := place_of(ws.scope.get("state"))) is not None:
+            place.known()  # (a connection of somebody signed in from here on, by its pass: see doors.py, and the guard)
         opened = time.monotonic()
         seen = {"user": holder.name, "device": device.spec.name, "device_id": device_id}
         self.said_live("live_opened", holder, **seen)

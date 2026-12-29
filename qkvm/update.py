@@ -60,6 +60,7 @@ from . import _libraries, _libs
 from ._folders import COMPILED, GENERAL, folder_judged, judged, longest_path, not_ours, open_private, own_folder
 from ._version import __version__
 from .kvm import public_context
+from .pool import done_or_not
 from .store import _settle
 
 log = logging.getLogger("qkvm")
@@ -92,6 +93,9 @@ TRIAL_WITHIN = 300.0  # seconds the trial of a new version may take (the first l
 # (The trial's own way of starting a process, kept at import: what the starter's tests put in place of the module's, for the
 # wall's child, is not what the updater runs.)
 _Popen = subprocess.Popen
+# Characters in a data folder's path from which on an update's files in it can have paths longer than Windows takes where it is
+# not set to take long ones (259 characters). Seen from 171 on, with 0.5.0; more may come with a later version.
+LONG_FOLDER = 150
 SPARE = 100_000_000  # bytes left free on the data folder's disk beyond twice what an install unpacks
 # Seconds the newest release's description may take to come, as a whole (each read has 20 s: one that came a piece at a time
 # held a check, and every other check and installation, as long as it came). With JUDGE_WITHIN after it, a check's bound.
@@ -131,6 +135,15 @@ class Unfit(UpdateError):
     def __init__(self, reason: str, *, pip: bool = True) -> None:
         super().__init__(f"{reason} Install the new version with pip instead: {upgrade_command()}" if pip else reason)
         self.reason, self.pip = reason, pip
+
+
+class NoPlace(UpdateError):
+    """The data folder is no place a start would run an update from. `reason`: the same, said where nothing was asked for yet
+    (as the update is found, Updater._judge)."""
+
+    def __init__(self, why: str, to_do: str) -> None:
+        super().__init__(f"{why}, so nothing was installed. What to do: {to_do}. Then install the update again.")
+        self.reason = f"{why}. What to do: {to_do}. Then check for updates again."
 
 
 class NoLongerAllowed(Exception):
@@ -258,6 +271,7 @@ def check_startup_requirements(package: Path, version: str) -> None:
 
 
 PLACE_WAITS = (0.1, 0.2, 0.4, 0.8, 1.6)  # seconds between the tries of a rename Windows refuses while another program reads there
+CUT_OFF_SEEN = 0.5  # seconds after which a trial under way looks whether its install was cut off
 LAST_STEP_WITHIN = 3.0  # seconds an install that is cut off in its last step waits for how that ends
 CUT_OFF = "It was stopped before it was done (qKVM was stopped, or its listeners opened again): install it again."
 
@@ -403,7 +417,7 @@ def _named(staging: Path, destination: Path, cut_off: threading.Event, again: Ca
     _settle(destination.parent)
 
 
-def _not_alone(data: Path, updates: Path, place: Path, why: str, staged: Path | None) -> UpdateError:
+def _not_alone(data: Path, updates: Path, place: Path, why: str, staged: Path | None) -> NoPlace:
     """The refusal of an install where a start would run no update: what is open (`place`, and `why` in the starter's words), and
     what to do about it, by the lines a start gives. (`data` as it was given; `updates` by its true path.)"""
     from . import cli  # (which imports this module; every wall has it loaded)
@@ -426,7 +440,20 @@ def _not_alone(data: Path, updates: Path, place: Path, why: str, staged: Path | 
     else:
         to_do = f"as root, {'; '.join(cli._take_over(place))} makes it the account qKVM runs as here; or run qKVM as the account that owns it"
     rule = "qKVM follows no link there" if why == "is a link" else "qKVM runs no update from a folder others may write"
-    return UpdateError(f"{place} {why}. {rule}, so nothing was installed. What to do: {to_do}. Then install the update again.")
+    return NoPlace(f"{place} {why}. {rule}", to_do)
+
+
+def _too_long(error: BaseException, data: Path) -> str | None:
+    """What an error of Windows' says that means a path longer than it takes, below a data folder whose own path is long (its
+    words were "[WinError 3] The system cannot find the path specified" alone), and what to do; None for any other."""
+    if getattr(error, "winerror", None) not in (3, 206) or len(str(data)) < LONG_FOLDER:
+        return None
+    to = data.anchor + "qkvm"
+    return (
+        f"the path of the data folder is too long ({len(str(data))} characters: {data}), and Windows does not take the paths of the update's files in it. "
+        f"What to do: with qKVM stopped, move that folder to a shorter path, {to} say, and {data.name}.keys beside it, which holds its storage key, "
+        f"to {to}.keys; then start qKVM with the new path in --data-dir"
+    )
 
 
 class Updater:
@@ -624,8 +651,11 @@ class Updater:
                     self._metadata = (release, await asyncio.to_thread(metadata_of, wheel, release.version), lock)
             # (What it brings is worked out without fetching any library: a daily check never downloads one.)
             self.plan = await asyncio.to_thread(self._fit, self._metadata[1], self._metadata[2])
+            await asyncio.to_thread(self._has_a_place, release.version)
         except Unfit as ex:
             self.judged, self.unfit, self.by_pip = release.version, ex.reason, ex.pip
+        except NoPlace as ex:  # (no pip command beside it: what to do is said, and then it is offered)
+            self.judged, self.unfit, self.by_pip = release.version, ex.reason, False
         except UpdateError as ex:
             self.error = f"Version {release.version} could not be checked against this copy: {ex}"
             log.warning("update: %s", self.error)
@@ -829,7 +859,7 @@ class Updater:
                     "--allow-unsigned-updates."
                 )
             self.directory = await asyncio.to_thread(self._lies_in)
-            await asyncio.to_thread(self._place, release.version)
+            await done_or_not(self._place, release.version)
             async with await self._client() as client:
                 wheel, lock = await self._fetch_verified(client, release)
                 metadata = await asyncio.to_thread(metadata_of, wheel, release.version)
@@ -837,15 +867,15 @@ class Updater:
                 if still is not None and not still():
                     raise NoLongerAllowed("It was not installed: whoever asked for it may no longer do that")
                 staging = self.directory / f"{release.version}.tmp"
-                await asyncio.to_thread(self._stage, release.version, wheel, plan)
+                await done_or_not(self._stage, release.version, wheel, plan)
                 if plan is not None:
                     await self._bring(client, plan, staging)
             self.progress = f"Trying version {release.version} on this computer"
-            await asyncio.to_thread(self._try, release.version, staging, plan)
+            await done_or_not(self._try, release.version, staging, plan)
             if still is not None and not still():
                 raise NoLongerAllowed("It was not installed: whoever asked for it may no longer do that")
             self.progress = f"Installing version {release.version}"
-            last = asyncio.ensure_future(asyncio.to_thread(last_step, staging))
+            last = asyncio.ensure_future(done_or_not(last_step, staging))
             last.add_done_callback(lambda step: step.cancelled() or step.exception())  # (heard, also where nobody waits any more)
             await asyncio.wait({last})  # (which does not cut it off with this)
             last.result()
@@ -889,16 +919,19 @@ class Updater:
         except (OSError, ValueError, zipfile.BadZipFile, zlib.error, NotImplementedError, RuntimeError) as ex:
             # (A package that passed its checksum and is broken inside all the same: said like any other failure.)
             await self._discard(staging)
-            self._failed(UpdateError(f"The update could not be unpacked: {ex}"))
+            self._failed(UpdateError(f"The update could not be unpacked: {_too_long(ex, self.directory.parent) or ex}"))
         except Exception as ex:
             # (Any other: a library's error of a kind not named above, a slip. It left the update "installing" for good.)
             log.warning("update: the installation failed (%s)", type(ex).__name__, exc_info=True)
             await self._discard(staging)  # (as every other failure: what it began in <version>.tmp goes)
             self._failed(UpdateError(f"The update could not be installed ({type(ex).__name__})"))
+        else:
+            self._ready(release.version, plan)
         finally:
+            if self.state == "installing":  # (cut off while a failure cleared up what it had begun)
+                self.state, self.error = "failed", CUT_OFF
             self._running = False
             self.progress = None
-        self._ready(release.version, plan)
         return release.version
 
     def _ready(self, version: str, plan: _libraries.Plan | None) -> None:
@@ -909,7 +942,8 @@ class Updater:
 
     async def _discard(self, staging: Path | None) -> None:
         if staging is not None:
-            await asyncio.to_thread(shutil.rmtree, staging, True)
+            with contextlib.suppress(RuntimeError, MemoryError):  # (no thread for it: the next install removes it, and why this one failed is said)
+                await done_or_not(shutil.rmtree, staging, True)
 
     def _alone(self, version: str, *inside: Path, staged: Path | None = None) -> None:
         """UpdateError, with what to do about it, where a start would not run `version` from here: unless the way to the data folder
@@ -931,7 +965,24 @@ class Updater:
             other = rules.not_by_its_path(self.data, str(self.directory.parent), longest)
             if other is not None:
                 place, why, to_do = other
-                raise UpdateError(f"{place} {why}. No update can be loaded safely from there, so nothing was installed. What to do: {to_do}. Then install the update again.")
+                raise NoPlace(f"{place} {why}. No update can be loaded safely from there", to_do)
+
+    def _has_a_place(self, version: str) -> None:
+        """NoPlace where the installation would refuse the data folder, or updates/ in it, as they are now (_place): said as the
+        update is found, not first once somebody has typed a password for it. Nothing is made or changed here, and what cannot
+        be asked now is left to the installation, which asks all of it again. Blocking."""
+        try:
+            self.directory = self._lies_in()
+            if not self.directory.parent.is_dir():
+                return
+            self._alone(version)
+            # (An updates/ of this account's that others may write is closed by the installation, on POSIX.)
+            if os.path.lexists(self.directory) and (os.name != "posix" or not_ours(self.directory) is not None):
+                self._alone(version, self.directory)
+        except NoPlace:
+            raise
+        except Exception as ex:
+            log.warning("update: whether the data folder takes one could not be asked (%s)", type(ex).__name__)
 
     def _place(self, version: str) -> None:
         """Before anything is downloaded, and again before anything is unpacked: _alone, of the data folder and of updates/ where
@@ -965,7 +1016,7 @@ class Updater:
         running version's folder where that holds the very wheel (every file held to its record; one that differs has the
         wheel fetched instead), every other one fetched by the list's address, held to its hash and size, and unpacked."""
         placed = _libraries.Placed(staging / "lib")
-        await asyncio.to_thread(placed.folder, [])
+        await done_or_not(placed.folder, [])
         wheels = staging / ".wheels"
         entries: list[dict[str, Any]] = []
         total, done = plan.size, 0
@@ -974,26 +1025,26 @@ class Updater:
             if step.how == "copy" and plan.reuse is not None:
                 self.progress = f"Copying {name} from the running version"
                 try:
-                    entries.append(await asyncio.to_thread(_libraries.copy, step, plan.reused[step.library.name], plan.reuse, placed))
+                    entries.append(await done_or_not(_libraries.copy, step, plan.reused[step.library.name], plan.reuse, placed))
                     continue
                 except _libraries.Damaged:
                     log.warning("update: %s in the running version's folder is not what its wheel held; it is fetched instead", name)
                     total += step.wheel.size
             self.progress = f"Downloading {name} ({_libraries.in_words(done)} of {_libraries.in_words(total)})"
-            await asyncio.to_thread(own_folder, wheels)
+            await done_or_not(own_folder, wheels)
             path = wheels / step.wheel.file
             await self._fetch_wheel(client, step.wheel, path)
             done += step.wheel.size
             self.progress = f"Unpacking {name}"
-            entries.append(await asyncio.to_thread(_libraries.unpack, path, step, placed))
-            await asyncio.to_thread(path.unlink)
-        await asyncio.to_thread(shutil.rmtree, wheels, True)
-        await asyncio.to_thread(_write_private, staging / _libraries.NOTE, _libraries.note(plan, entries))
+            entries.append(await done_or_not(_libraries.unpack, path, step, placed))
+            await done_or_not(path.unlink)
+        await done_or_not(shutil.rmtree, wheels, True)
+        await done_or_not(_write_private, staging / _libraries.NOTE, _libraries.note(plan, entries))
 
     async def _fetch_wheel(self, client: httpx.AsyncClient, wheel: _libraries.Wheel, path: Path) -> None:
         """Stream the wheel at its address into a new private file at `path`, hashed as it comes and cut off past its size,
         written and hashed off the event loop; refused, and removed, unless it is the very file the list names."""
-        stream = os.fdopen(await asyncio.to_thread(open_private, path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)), "wb")
+        stream = os.fdopen(await done_or_not(open_private, path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)), "wb")
         digest, size = hashlib.sha256(), [0]
 
         def write(chunk: bytes) -> None:
@@ -1018,7 +1069,7 @@ class Updater:
             if digest.hexdigest() != wheel.sha256 or size[0] != wheel.size:
                 raise UpdateError(f"{wheel.file} is not the file the release names: its checksum differs")
         except BaseException:
-            await asyncio.to_thread(path.unlink, True)
+            await done_or_not(path.unlink, True)
             raise
 
     def _try(self, version: str, staging: Path, plan: _libraries.Plan | None) -> None:
@@ -1029,6 +1080,7 @@ class Updater:
         and nothing is named. Blocking: off the event loop."""
         import qkvm
 
+        cut_off = self._cut_off
         self._alone(version, self.directory, staged=staging)
         modules = _libraries.extension_modules(staging / "lib") if plan is not None and (staging / "lib").is_dir() else []
         if plan is not None and not (staging / "qkvm" / "_libs.py").is_file():
@@ -1041,13 +1093,19 @@ class Updater:
             command, cwd=staging, env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         ) as trial:  # fmt: skip
-            try:
-                out, _ = trial.communicate(timeout=TRIAL_WITHIN)
-            except subprocess.TimeoutExpired:
-                trial.kill()
-                trial.communicate()
+            until = time.monotonic() + TRIAL_WITHIN
+            while True:
+                try:
+                    out, _ = trial.communicate(timeout=max(0.0, min(CUT_OFF_SEEN, until - time.monotonic())))
+                    break
+                except subprocess.TimeoutExpired:  # (nothing of what it wrote is lost by asking again)
+                    if not cut_off.is_set() and time.monotonic() < until:
+                        continue
+                    trial.kill()
+                    trial.communicate()
+                _goes_on(cut_off)  # (cut off: whoever stops qKVM, or opens its listeners anew, waited for the trial's end)
                 log.warning("update: the trial of version %s did not end within %g s", version, TRIAL_WITHIN)
-                raise Unfit(f"Version {version} could not be tried on this computer: loading it did not end within {TRIAL_WITHIN:g} s.") from None
+                raise Unfit(f"Version {version} could not be tried on this computer: loading it did not end within {TRIAL_WITHIN:g} s.")
         said = out.decode("utf-8", "replace")[-4000:].strip()
         if trial.returncode != 0:
             last = (said.splitlines() or ["no word"])[-1][:300]

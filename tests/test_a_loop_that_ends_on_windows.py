@@ -14,6 +14,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import pytest
@@ -113,7 +114,7 @@ def test_which_pythons_have_the_fault(version: tuple[int, int, int], lacks: bool
 
 @pytest.mark.skipif(here, reason="this Python has the fault")
 def test_any_other_python_has_its_own_loop_and_nothing_is_said() -> None:
-    assert _loop.factory() is None and _loop.options() == {} and _loop.said() is None
+    assert _loop.factory() is None and _loop.options() == {"loop": "asyncio"} and _loop.said() is None
 
 
 @only_there
@@ -155,14 +156,32 @@ def test_a_python_whose_loop_is_another_one_is_left_as_it_is_and_that_is_said(tm
 
     monkeypatch.setattr(_loop, "lacks_it", lambda platform, version: True)
     monkeypatch.setattr(windows_events.IocpProactor, "_unregister", lambda self, ov: self._unregistered.add(ov))  # type: ignore[attr-defined,unused-ignore]
-    assert _loop.factory() is None and _loop.options() == {}
+    assert _loop.factory() is None and _loop.options() == {"loop": "asyncio"}
     served: list[uvicorn.Config] = []
     monkeypatch.setattr(uvicorn.Server, "run", lambda self, sockets=None: served.append(self.config))
     core = Core(tmp_path / "data", bind_override=["local"], port_override=port_to_listen_on())
     core.unlock_at_start()
     assert cli.serve(core) == 0
     assert "qKVM could not work around it here" in capsys.readouterr().out
-    assert served[0].loop == "auto"
+    assert served[0].loop == "asyncio"
+
+
+def test_the_wall_runs_on_pythons_own_loop_whatever_is_installed_beside_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # As it comes, the web server takes uvloop where that is installed in the same environment, for something else say. qKVM was
+    # never run on it. On Windows it is the Proactor loop, as before: the selector one there can start no process.
+    beside: Any = ModuleType("uvloop")
+    beside.Loop = beside.new_event_loop = lambda: pytest.fail("the wall would run on uvloop")
+    monkeypatch.setitem(sys.modules, "uvloop", beside)
+    served: list[uvicorn.Config] = []
+    monkeypatch.setattr(uvicorn.Server, "run", lambda self, sockets=None: served.append(self.config))
+    core = Core(tmp_path / "data", bind_override=["local"], port_override=port_to_listen_on())
+    core.unlock_at_start()
+    assert cli.serve(core) == 0
+    loop = served[0].get_loop_factory()()  # type: ignore[misc]
+    try:
+        assert isinstance(loop, asyncio.ProactorEventLoop if sys.platform == "win32" else asyncio.SelectorEventLoop)  # type: ignore[attr-defined,unused-ignore]
+    finally:
+        loop.close()
 
 
 @only_there

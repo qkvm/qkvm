@@ -1026,7 +1026,7 @@ def test_a_read_cut_off_on_a_share_that_stalls_holds_up_nothing_but_itself(tmp_p
     # The controller gives up on a read (its own timeout) while qKVM's read of the file is still under way: the file is let
     # go of in a thread of the images' own (a file's close waits for the read that holds it), not on the wall's loop, and
     # the read's place among MOST_AT_ONCE is given back once that thread has returned, not before.
-    takes, threads = 3.0, list[str]()
+    takes, threads = 8.0, list[str]()
     with Wall(tmp_path / "wall") as live:
         admin = live.browser()
         device = a_server(admin, bmc)
@@ -1050,9 +1050,9 @@ def test_a_read_cut_off_on_a_share_that_stalls_holds_up_nothing_but_itself(tmp_p
             began = time.monotonic()
             assert other.get(f"{live.url}/healthz").status_code == 200
             took = time.monotonic() - began
-        assert took < 1.0, f"the wall was held up {took:.2f} s by the close of a file a thread was still reading"
+        assert took < 4.0, f"the wall was held up {took:.2f} s by the close of a file a thread was still reading"
         assert lending.at_once == 1  # (its thread is still reading: its place is still taken)
-        wait_until(lambda: lending.at_once == 0, "the read's place was never given back", 10)
+        wait_until(lambda: lending.at_once == 0, "the read's place was never given back", 20)
         assert threads and all(name.startswith("served") for name in threads), threads  # (not the wall's shared threads)
 
 

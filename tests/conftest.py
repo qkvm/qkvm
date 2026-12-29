@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 import uvicorn.loops.asyncio
 
-from qkvm import _loop, activity, amt, devicecode, egress, history, jetkvm, kvm, netbind, redfish, tailnet, video, vncdevice
+from qkvm import _loop, activity, amt, devicecode, discover, egress, history, jetkvm, kvm, netbind, networks, redfish, tailnet, video, vncdevice
 from tests import stand_ins
 
 # Where qKVM looks for the tailnets of the computer it runs on, as the program has it: kept for the tests of the lookups
@@ -111,6 +111,14 @@ def no_tailnet_of_the_computer(monkeypatch: pytest.MonkeyPatch) -> None:
     for module in (tailnet, netbind):
         monkeypatch.setattr(module, "tailscale_command", lambda: None)
         monkeypatch.setattr(module, "netbird_command", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def no_network_of_the_computer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No search of a test looks through the networks of the computer it runs on: it is on none, as far as a search is told. A
+    test that wants networks says which (stand-ins of its own over these); the one of the lookup itself undoes this."""
+    monkeypatch.setattr(networks, "interfaces", lambda: [])
+    monkeypatch.setattr(discover, "lan_ip", lambda: None)
 
 
 @pytest.fixture(autouse=True)
@@ -255,9 +263,11 @@ def nothing_paced_before() -> None:
     KVM's address and its pinned certificate, for as long as the program runs (kvm.PACED): the stand-in of one test, at the port
     another one's had, or a KVM with the same certificate, is not to find that one's press still held. (And a JetKVM's
     connections made anew in a row for a key frame it did not send, jetkvm._DEAF, by address too; and which KVMs have shown
-    several inputs, kvm.SEVERAL_SEEN: a stand-in of one input at a port another test's switch had is not to be said to have several.)"""
+    several inputs, kvm.SEVERAL_SEEN: a stand-in of one input at a port another test's switch had is not to be said to have several;
+    and whose power light is not wired, kvm.UNWIRED_LIGHTS.)"""
     kvm.PACED.clear()
     kvm.SEVERAL_SEEN.clear()
+    kvm.UNWIRED_LIGHTS.clear()
     jetkvm._DEAF.clear()
 
 
